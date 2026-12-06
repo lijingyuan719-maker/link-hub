@@ -28,8 +28,8 @@ type rdpPreset struct {
 
 var rdpPresets = map[string]rdpPreset{
 	"eco":      {Name: "eco", MaxW: 960, Quality: 48, MinInterval: 140 * time.Millisecond},
-	"balanced": {Name: "balanced", MaxW: 1280, Quality: 62, MinInterval: 75 * time.Millisecond},
-	"hd":       {Name: "hd", MaxW: 1600, Quality: 76, MinInterval: 60 * time.Millisecond},
+	"balanced": {Name: "balanced", MaxW: 1280, Quality: 60, MinInterval: 90 * time.Millisecond},
+	"hd":       {Name: "hd", MaxW: 1600, Quality: 74, MinInterval: 85 * time.Millisecond},
 }
 
 func resolveRdpPreset(name string) rdpPreset {
@@ -242,6 +242,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	curDisplay := initDisplay
 	paused := false
 	needKeyframe := true
+	var cfgGen uint64
 	var curFetchCancel context.CancelFunc
 
 	ackCh := make(chan struct{}, 1)
@@ -357,11 +358,13 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					if head.RequestKeyframe {
 						needKeyframe = true
 					}
-					if curFetchCancel != nil {
-						curFetchCancel()
-					}
+					cfgGen++
+					cancelFn := curFetchCancel
 					stateMu.Unlock()
 					notifyCfg()
+					if cancelFn != nil {
+						cancelFn()
+					}
 				case "mouse":
 					// 为未显式带 display 的鼠标事件自动补齐当前显示器编号
 					cp := append([]byte(nil), data...)
@@ -406,6 +409,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		disp := curDisplay
 		kf := needKeyframe
 		needKeyframe = false
+		loopGen := cfgGen
 		stateMu.Unlock()
 
 		if isPaused {
@@ -430,29 +434,41 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		url := fmt.Sprintf("%s/rdp/frame?display=%d&maxW=%d&q=%d&keyframe=%s&sid=%s&waitMs=1200",
 			cfg.RDPURL, disp, preset.MaxW, preset.Quality, kfFlag, sid)
 
-		fetchCtx, fetchCancel := context.WithTimeout(ctx, 8*time.Second)
+		// 注意：fetchCancel 必须在 io.ReadAll(resp.Body) 完成后再调用，否则会截断 >32KB 的大帧！
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, 10*time.Second)
 		stateMu.Lock()
 		curFetchCancel = fetchCancel
 		stateMu.Unlock()
 
+		clearFetch := func() {
+			fetchCancel()
+			stateMu.Lock()
+			curFetchCancel = nil
+			stateMu.Unlock()
+		}
+
 		req, _ := http.NewRequestWithContext(fetchCtx, http.MethodGet, url, nil)
 		req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		resp, ferr := p.client.Do(req)
-		fetchCancel()
-
-		stateMu.Lock()
-		curFetchCancel = nil
-		stateMu.Unlock()
 
 		if ferr != nil {
+			clearFetch()
 			if ctx.Err() != nil {
 				return
 			}
-			// 若是被 config 变更主动打断，立即按新配置拉帧
-			select {
-			case <-cfgWakeCh:
+			// 若是被 config 变更主动打断，立即按新配置拉帧，绝不误报断线
+			stateMu.Lock()
+			changed := (cfgGen != loopGen)
+			if kf {
+				needKeyframe = true
+			}
+			stateMu.Unlock()
+			if changed {
+				select {
+				case <-cfgWakeCh:
+				default:
+				}
 				continue
-			default:
 			}
 			_ = sendJSON(map[string]any{
 				"type":    "rdp.error",
@@ -464,6 +480,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 		if resp.StatusCode == http.StatusNoContent {
 			resp.Body.Close()
+			clearFetch()
 			// 画面静止无变化：不向客户端发任何画面字节，仅按需维持心跳
 			select {
 			case <-pingTicker.C:
@@ -477,9 +494,15 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
+		clearFetch()
 		if rerr != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			if kf {
+				stateMu.Lock()
+				needKeyframe = true
+				stateMu.Unlock()
 			}
 			continue
 		}
