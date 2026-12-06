@@ -1006,13 +1006,17 @@
       const effortBtn = $("pill-effort");
       const hasEfforts = family.variants.some((v) => Boolean(v.effort));
       if (effortWrap && effortBtn) {
-        effortWrap.classList.remove("hidden");
-        if (hasEfforts) {
-          $("pill-effort-text").textContent = `思考：${EFFORT_LABELS[effort] || effort}`;
-          effortBtn.title = "点击切换当前模型思考深度";
+        if (isMobile) {
+          effortWrap.classList.add("hidden");
         } else {
-          $("pill-effort-text").textContent = "思考：固定";
-          effortBtn.title = "CLI 模式下 Orchestrator 思考深度为固定预设，暂不支持单独调节";
+          effortWrap.classList.remove("hidden");
+          if (hasEfforts) {
+            $("pill-effort-text").textContent = `思考：${EFFORT_LABELS[effort] || effort}`;
+            effortBtn.title = "点击切换当前模型思考深度";
+          } else {
+            $("pill-effort-text").textContent = "思考：固定";
+            effortBtn.title = "CLI 模式下 Orchestrator 思考深度为固定预设，暂不支持单独调节";
+          }
         }
       }
     } else {

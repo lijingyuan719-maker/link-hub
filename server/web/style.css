@@ -2030,7 +2030,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
     font-size: 11px;
   }
 
-  /* 拇指操作区：电脑 / 目录 / 模型 / 思考深度直接放在输入栏上方 */
+  /* 拇指操作区：电脑 / 目录 / 模型（已内含当前思考深度）直接放在输入栏上方 */
   .mobile-context-slot {
     display: block;
     width: 100%;
@@ -2052,7 +2052,10 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
     border: 1px solid var(--border);
     gap: 5px;
   }
-  .effort-pill-wrap { display: inline-flex; }
+  .mobile-context-slot .pill-model {
+    max-width: 210px;
+  }
+  .effort-pill-wrap { display: none !important; }
 
   /* 手机端所有下拉菜单化身为原生弹簧 Bottom Sheet */
   .popover-menu {
