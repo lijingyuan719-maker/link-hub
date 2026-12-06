@@ -1075,6 +1075,48 @@ func (a *AGYAdapter) persistAssistantParts(sessionID, newConvID, assistantMsgID 
 	_ = a.saveLocked(rec)
 }
 
+// FlushActiveTurnsOnShutdown 在服务收到退出信号热重启前，将内存中的进行中回复刷盘保存，避免前端刷新后整轮消失
+func (a *AGYAdapter) FlushActiveTurnsOnShutdown() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now().UnixMilli()
+	for sid, live := range a.activeTurns {
+		rec, ok := a.sessions[sid]
+		if !ok {
+			delete(a.activeTurns, sid)
+			continue
+		}
+		if live != nil && len(live.Parts) > 0 {
+			cp := cloneHubMessage(live)
+			for i := range cp.Parts {
+				if cp.Parts[i].Type == "tool" && cp.Parts[i].Status == "running" {
+					cp.Parts[i].Status = "error"
+				}
+			}
+			exists := false
+			for _, existing := range rec.Messages {
+				if existing.ID == cp.ID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				rec.Messages = append(rec.Messages, cp)
+			}
+		}
+		rec.Messages = append(rec.Messages, HubMessage{
+			ID:        newSessionID(),
+			Role:      "error",
+			CreatedAt: now,
+			Text:      "服务已热更新重启，本轮执行已中断（已自动保留中断前进度，可继续追问）",
+		})
+		rec.UpdatedAt = now
+		rec.Busy = false
+		delete(a.activeTurns, sid)
+		_ = a.saveLocked(rec)
+	}
+}
+
 func (a *AGYAdapter) finishTurnError(sessionID, newConvID string, parts []HubPart, errMsg string, interrupted bool) {
 	a.persistAssistantParts(sessionID, newConvID, newSessionID(), parts, errMsg)
 	if interrupted {

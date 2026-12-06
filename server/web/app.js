@@ -1973,9 +1973,43 @@
     for (const m of mergePreviewUrls(incoming)) {
       if (m.id && byId.has(m.id)) {
         state.messages[byId.get(m.id)] = m;
-      } else {
-        state.messages.push(m);
+        continue;
       }
+      if (m.role === "user") {
+        let localIdx = -1;
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const x = state.messages[i];
+          if (x && x.role === "user" && x.id && x.id.startsWith("local-") && (x.text || "").trim() === (m.text || "").trim()) {
+            localIdx = i;
+            break;
+          }
+        }
+        if (localIdx >= 0) {
+          const prev = state.messages[localIdx];
+          state.messages[localIdx] = {
+            ...m,
+            previewUrls: (m.previewUrls && m.previewUrls.length) ? m.previewUrls : prev.previewUrls,
+          };
+          if (m.id) byId.set(m.id, localIdx);
+          continue;
+        }
+      } else if (m.role === "assistant") {
+        let pendingIdx = -1;
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const x = state.messages[i];
+          if (x && x.role === "assistant" && (x.pending || (x.id && x.id.startsWith("pending-")))) {
+            pendingIdx = i;
+            break;
+          }
+        }
+        if (pendingIdx >= 0) {
+          state.messages[pendingIdx] = m;
+          if (m.id) byId.set(m.id, pendingIdx);
+          continue;
+        }
+      }
+      state.messages.push(m);
+      if (m.id) byId.set(m.id, state.messages.length - 1);
     }
   }
 
@@ -2008,8 +2042,11 @@
         } else {
           state.messages = mergePreviewUrls(d.messages);
         }
-        state.streaming = Boolean(d.busy);
-        syncSessionBusy(d.sessionID, Boolean(d.busy));
+        const busy = Boolean(d.busy);
+        state.streaming = busy;
+        if (busy) startLiveTimer(); else stopLiveTimer();
+        syncSessionBusy(d.sessionID, busy);
+        updateSendButton();
         scheduleRenderMessages("none", null);
       }
       return;

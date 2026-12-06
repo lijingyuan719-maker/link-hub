@@ -12,10 +12,12 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -605,8 +607,27 @@ func main() {
 		_, _ = w.Write(indexBytes)
 	})
 
-	log.Printf("AgentHub 薄中枢启动在 http://%s (大脑适配器: %s -> %s)", listenAddr, brain.Name(), opencodeURL)
-	if err := http.ListenAndServe(listenAddr, gzipMiddleware(mux)); err != nil {
-		log.Fatalf("服务启动失败: %v", err)
+	srv := &http.Server{
+		Addr:    listenAddr,
+		Handler: gzipMiddleware(mux),
 	}
+	log.Printf("AgentHub 薄中枢启动在 http://%s (大脑适配器: %s -> %s)", listenAddr, brain.Name(), opencodeURL)
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("服务启动失败: %v", err)
+		}
+	}()
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	<-sigCtx.Done()
+
+	log.Printf("收到退出信号，正在将进行中的会话记录落盘并优雅关闭服务...")
+	if agy, ok := brain.(*AGYAdapter); ok {
+		agy.FlushActiveTurnsOnShutdown()
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutCtx)
 }
