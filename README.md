@@ -1,12 +1,12 @@
-# MeshPilot
+# Link（林克 / link-hub）
 
-**轻量级多端协同 AI Agent 个人工作台** —— 统一串联 **Linux 云端大脑**、**macOS**、**Windows** 与 **Android（含 ADB 手机控制）**，通过单二进制 Go 中枢 + PWA/原生壳客户端实现全天候异步多任务协同、实时流式状态感知、断点续连与多端同步。
+**个人全终端互联与 AI 协同工作台** —— 把你的 **Linux 云端大脑**、**macOS**、**Windows** 与 **手机** 统一串联起来。既是 24/7 云端多端 AI Agent 协同中枢，也内置了低带宽 **DXGI + H.264 硬件远程桌面、WebRTC P2P 直连打洞、WASAPI 音频回传、隐私黑屏防窥、Windows ↔ Mac 跨机文件直传、AI 画中画标点提问**，实现真正的“AI 托管 + 人工随时接管”。
 
 ## 整体架构
 
 ```mermaid
 flowchart LR
-  subgraph Clients["多端客户端"]
+  subgraph Clients["多端客户端 (Link)"]
     Web["Web / PWA 浏览器"]
     MacApp["macOS 原生端 (Swift WKWebView)"]
     WinApp["Windows 原生端 (WinForms WebView2)"]
@@ -14,17 +14,18 @@ flowchart LR
   end
 
   subgraph Cloud["Linux 云端中枢 (Go Single Binary)"]
-    Hub["MeshPilot Server (:4100)<br/>WebSocket + SSE + REST + Gzip"]
+    Hub["Link Server (:4100)<br/>WebSocket + H.264/JPEG RDP + Cross-File + P2P Signal"]
     Brain["Agent Runtime Adapter<br/>(agy CLI / OpenCode API)"]
   end
 
-  subgraph Nodes["受控设备节点 (SSH Reverse Tunnel + MCP Proxy)"]
-    MacNode["macOS 节点 (:18101)<br/>desktop-commander / peekaboo / chrome"]
-    WinNode["Windows 节点 (:18102)<br/>desktop-commander / win_gui / chrome / ADB"]
+  subgraph Nodes["受控设备节点 (SSH Reverse Tunnel + MCP/RDP/P2P)"]
+    MacNode["macOS 节点 (:18101 / :18201)<br/>MCP Proxy + ScreenCaptureKit RDP + P2P"]
+    WinNode["Windows 节点 (:18102 / :18202)<br/>MCP Proxy + DXGI/H.264/WASAPI RDP + P2P"]
     LinuxNode["Linux 本机工作区"]
   end
 
   Clients <-->|"HTTPS + WSS / Bearer & HttpOnly Cookie"| Hub
+  Clients -.->|"WebRTC UDP P2P Direct (0 云流量)"| Nodes
   Hub <-->|"Streaming RPC / JSONL Tail"| Brain
   Brain -->|"MCP HTTP Proxy"| MacNode
   Brain -->|"MCP HTTP Proxy"| WinNode
@@ -34,6 +35,7 @@ flowchart LR
 ## 核心特性
 
 - **四端覆盖，零前端构建依赖**：纯 Go `embed.FS` 内嵌 HTML/CSS/JS 前端，单二进制部署到 Linux 云主机，配套 Swift (`macOS`)、.NET WinForms + WebView2 (`Windows`) 与 Kotlin WebView (`Android`) 轻量桌面/移动外壳。
+- **内置自适应低带宽远程桌面 (`feat/remote-desktop`)**：Windows 支持 DXGI + 硬件 H.264 (`h264_amf`/`nvenc`/`qsv`/`x264`) 30~45fps 流（60 KB/s 起）、自动降级 8×6 脏瓦片 JPEG、WebRTC P2P STUN/ICE 尝试打洞、WASAPI 系统音频回传、物理屏防窥隐私黑屏、Windows ↔ Mac 零云落盘跨机传文件、AI 画中画与标点/圈选直接问 AI、完整粘滞修饰键软键盘。
 - **0ms 即时反馈与实时心跳**：消息发出瞬间生成乐观占位卡片，实时展示连接阶段（上传图片 → 建立云端连接 → 唤醒 Agent → Thinking / Working）、0.2s 精度计时器、顶栏流光进度条及 WebSocket RX 脉冲指示。
 - **真正的多会话并发**：基于会话级订阅（`subscribe` / `unsubscribe`）与 WebSocket 复用，支持在同一时间向多个不同设备或项目发起并行任务，互不阻塞或误中断。
 - **Markdown 与工具调用时间轴**：支持完整 GFM 表格（可横向滚动）、Callout 高亮块、代码块高亮复制、推理与工具步骤可折叠时间轴与按需详情拉取（`?limit=24&lite=1`），长历史秒开。
@@ -42,15 +44,18 @@ flowchart LR
 ## 目录结构
 
 ```text
-meshpilot/
-├── server/          # Go 中枢服务端与内嵌 Web 工作台
+link-hub/
+├── server/          # Go 中枢服务端与内嵌 Web 工作台 (含 RDP 代理与跨机文件直传)
 │   ├── main.go      # HTTP 服务、Gzip、静态资源与 API 路由
 │   ├── ws.go        # WebSocket 多会话事件分发中心
+│   ├── rdp.go       # H.264/JPEG 远程桌面、音频、隐私黑屏与 P2P 信令代理
+│   ├── rdp_files.go # 双向与跨设备零落盘流式文件传输
 │   ├── nodes.go     # 节点注册、健康探测与环境变量配置
 │   ├── adapter*.go  # Agent 运行时适配器
 │   └── web/         # 零打包依赖 PWA 前端 (HTML/CSS/JS)
-├── macos/           # macOS 原生外壳 (Swift + WKWebView + 菜单栏状态)
-├── windows/         # Windows 原生外壳 (.NET 10 WinForms + WebView2 + 托盘)
+├── p2p-agent/       # 跨平台 WebRTC P2P 打洞伴生进程 (Go + pion/webrtc)
+├── macos/           # macOS 原生外壳 + ScreenCaptureKit RDP 守护进程
+├── windows/         # Windows 原生外壳 + DXGI/H.264/WASAPI/隐私黑屏 RDP 守护进程
 ├── android/         # Android 原生外壳 (Kotlin WebView + 状态栏主题桥接)
 └── deploy/          # .env.example / mcp-proxy 示例 / systemd 模板
 ```

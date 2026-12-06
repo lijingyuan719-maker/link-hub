@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace MeshPilot;
 
-// MeshPilot Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘节点/隧道自动重连）
+// Link (link-hub) Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘节点/隧道自动重连）
 internal static class Program
 {
     private const string MutexName = @"Local\MeshPilot_Win_SingleInstance_v1";
@@ -148,7 +148,7 @@ internal sealed class HubForm : Form
         _restartScript = Environment.GetEnvironmentVariable("MESHPILOT_RESTART_SCRIPT") ?? ReadConfigValue("restartScript", "");
         _tunnelPidFile = Environment.GetEnvironmentVariable("MESHPILOT_TUNNEL_PID_FILE") ?? ReadConfigValue("tunnelPidFile", "");
 
-        Text = "MeshPilot";
+        Text = "Link";
         MinimumSize = new Size(760, 540);
         ApplyInitialWindowBounds();
 
@@ -319,7 +319,7 @@ internal sealed class HubForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add(_nodeStatusItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("打开 MeshPilot", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("打开 Link", null, (_, _) => ShowMainWindow());
         menu.Items.Add("开启新对话", null, (_, _) =>
         {
             ShowMainWindow();
@@ -337,10 +337,10 @@ internal sealed class HubForm : Form
         });
         menu.Items.Add("重启本机节点与隧道", null, (_, _) => _ = RestartLocalNodeAsync(silent: false));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出 MeshPilot", null, (_, _) => ExitApp());
+        menu.Items.Add("退出 Link", null, (_, _) => ExitApp());
 
         _trayIcon.Icon = Icon ?? SystemIcons.Application;
-        _trayIcon.Text = "MeshPilot · Windows 节点";
+        _trayIcon.Text = "Link · Windows 节点";
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.MouseClick += (_, e) =>
         {
@@ -368,7 +368,7 @@ internal sealed class HubForm : Form
             await _webView.EnsureCoreWebView2Async(env);
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-            _webView.CoreWebView2.Settings.UserAgent += " MeshPilotWindows/1.0";
+            _webView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 var msg = e.TryGetWebMessageAsString();
@@ -398,7 +398,7 @@ internal sealed class HubForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"初始化 WebView2 失败：{ex.Message}", "MeshPilot", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show($"初始化 WebView2 失败：{ex.Message}", "Link", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
@@ -551,7 +551,7 @@ internal sealed class HubForm : Form
         {
             if (!silent)
             {
-                MessageBox.Show("请在 config.json 中配置 restartScript 路径", "MeshPilot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show("请在 config.json 中配置 restartScript 路径", "Link", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             return;
         }

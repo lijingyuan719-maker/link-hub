@@ -986,7 +986,7 @@
     const sess = currentSession();
     const mobileTitle = $("mobile-topbar-title");
     if (mobileTitle) {
-      mobileTitle.textContent = (sess && sess.title) ? sess.title : "MeshPilot";
+      mobileTitle.textContent = (sess && sess.title) ? sess.title : "Link";
     }
     const dot = $("pill-node-dot");
     dot.className = "dot " + (node.online ? "online" : "offline");
@@ -3763,7 +3763,7 @@
   // 检测 Windows/macOS 原生桌面壳，去掉与系统标题栏重复的品牌栏，改为 Codex 风格单行侧边栏头部
   function initNativeDesktopChrome() {
     const ua = navigator.userAgent || "";
-    const isNativeDesktop = /MeshPilotWindows|AgentHubWindows|AgentHubDesktop|MeshPilotMac|AgentHubMac/i.test(ua);
+    const isNativeDesktop = /LinkWindows|LinkMac|MeshPilotWindows|AgentHubWindows|AgentHubDesktop|MeshPilotMac|AgentHubMac/i.test(ua);
     if (!isNativeDesktop) return;
     document.body.classList.add("native-desktop");
     const head = document.querySelector(".sidebar-head");

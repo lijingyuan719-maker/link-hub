@@ -69,7 +69,7 @@ class MainActivity : Activity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             allowFileAccess = true
-            userAgentString = "$userAgentString MeshPilotAndroid/1.0"
+            userAgentString = "$userAgentString LinkAndroid/1.0"
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -99,7 +99,7 @@ class MainActivity : Activity() {
                           button{margin-top:12px;background:#1664ff;color:#fff;border:none;padding:10px 20px;border-radius:10px;font-size:14px;}
                           .ghost{background:#eef1f6;color:#333;margin-left:8px;}
                         </style></head><body><div class="card">
-                          <h3>暂未连接到 MeshPilot 中枢</h3>
+                          <h3>暂未连接到 Link 中枢</h3>
                           <p style="font-size:13px;color:#687082;">请检查当前网络或服务端地址设置</p>
                           <button onclick="location.replace('$hub')">重新连接</button>
                           <button class="ghost" onclick="MeshPilotSetup.reset()">重设地址</button>
@@ -162,8 +162,8 @@ class MainActivity : Activity() {
               input{width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid #d7dde8;border-radius:10px;font-size:14px;margin-bottom:12px;}
               button{width:100%;padding:12px;background:#1664ff;color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:600;}
             </style></head><body><div class="card">
-              <h2>MeshPilot</h2>
-              <p>请输入你部署的 MeshPilot HTTPS 服务端地址。</p>
+              <h2>Link</h2>
+              <p>请输入你部署的 Link (link-hub) HTTPS 服务端地址。</p>
               <input id="url" type="url" placeholder="https://your-meshpilot.example.com" />
               <button onclick="save()">连接工作台</button>
             </div><script>

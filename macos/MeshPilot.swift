@@ -1,7 +1,7 @@
 import AppKit
 import WebKit
 
-// MeshPilot macOS 原生桌面客户端（窗口尺寸记忆 + WKWebView + 菜单栏节点/隧道守护与唤醒重连）
+// Link (link-hub) macOS 原生桌面客户端（窗口尺寸记忆 + WKWebView + 菜单栏节点/隧道守护与唤醒重连）
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -83,10 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "关于 MeshPilot", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        appMenu.addItem(NSMenuItem(title: "关于 Link", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "隐藏窗口", action: #selector(hideMainWindow), keyEquivalent: "w"))
-        appMenu.addItem(NSMenuItem(title: "退出 MeshPilot", action: #selector(quitApp), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "退出 Link", action: #selector(quitApp), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -114,9 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
-            btn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "MeshPilot")
+            btn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Link")
             if btn.image == nil { btn.title = "MP" }
-            btn.toolTip = "MeshPilot · Mac 节点状态"
+            btn.toolTip = "Link · Mac 节点状态"
         }
         let menu = NSMenu()
         nodeStatusMenuItem = NSMenuItem(title: "本机节点：检测中...", action: nil, keyEquivalent: "")
@@ -124,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         menu.addItem(nodeStatusMenuItem)
         menu.addItem(.separator())
         for (title, sel) in [
-            ("打开 MeshPilot", #selector(showMainWindow)),
+            ("打开 Link", #selector(showMainWindow)),
             ("开启新对话", #selector(newChatAndShow)),
             ("刷新对话界面", #selector(reloadPage)),
             ("重启本机节点与隧道", #selector(restartLocalNode)),
@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "退出 MeshPilot", action: #selector(quitApp), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: "退出 Link", action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
         statusItem.menu = menu
@@ -157,11 +157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.setValue(false, forKey: "drawsBackground")
-        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MeshPilotMac/1.0"
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) LinkMac/1.0"
 
         let initialRect = computeDefaultWindowRect()
         window = NSWindow(contentRect: initialRect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "MeshPilot"
+        window.title = "Link"
         window.minSize = NSSize(width: 760, height: 540)
         if !window.setFrameUsingName("MeshPilotMainWindow") {
             window.setFrame(initialRect, display: false)
