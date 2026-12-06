@@ -346,7 +346,32 @@ final class MeshPilotRdpMac {
         if req.path == "/rdp/p2p/offer" && req.method == "POST" {
             return handleP2POfferProxy(req)
         }
+        if req.path == "/rdp/request-permissions" && req.method == "POST" {
+            return handleRequestPermissions(req)
+        }
         return jsonResponse(404, ["error": "not_found"])
+    }
+
+    // 触发 macOS 官方隐私权限注册接口，使 LinkRDP 自动出现在「系统设置」列表中，方便用户直接拨动开关
+    private func handleRequestPermissions(_ req: HTTPRequest) -> HTTPResponse {
+        let target = (req.query["target"] ?? "all").lowercased()
+        var screenGranted = CGPreflightScreenCaptureAccess()
+        var axGranted = AXIsProcessTrusted()
+
+        DispatchQueue.main.sync {
+            if (target == "all" || target == "screen") && !screenGranted {
+                screenGranted = CGRequestScreenCaptureAccess()
+            }
+            if (target == "all" || target == "accessibility") && !axGranted {
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                axGranted = AXIsProcessTrustedWithOptions(opts)
+            }
+        }
+        return jsonResponse(200, [
+            "ok": true,
+            "screenRecording": screenGranted,
+            "accessibility": axGranted
+        ])
     }
 
     private func listActiveDisplays() -> [CGDirectDisplayID] {
