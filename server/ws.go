@@ -251,8 +251,9 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 								st, _ := json.Marshal(map[string]any{
 									"type": "session.status",
 									"data": map[string]any{
-										"sessionID": req.SessionID,
-										"busy":      false,
+										"sessionID":     req.SessionID,
+										"busy":          false,
+										"busyStartedAt": 0,
 									},
 								})
 								_ = wc.writeFrame(0x1, st)
@@ -267,10 +268,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 									snap, _ := json.Marshal(map[string]any{
 										"type": "session.snapshot",
 										"data": map[string]any{
-											"sessionID": req.SessionID,
-											"busy":      true,
-											"partial":   true,
-											"messages":  compactMessagesForLite(tail),
+											"sessionID":     req.SessionID,
+											"busy":          true,
+											"busyStartedAt": sess.BusyStartedAt,
+											"partial":       true,
+											"messages":      compactMessagesForLite(tail),
 										},
 									})
 									_ = wc.writeFrame(0x1, snap)

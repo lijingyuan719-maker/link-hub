@@ -34,6 +34,7 @@ type AGYAdapter struct {
 	paths       map[string]string // sessionID -> .json 文件路径
 	cancels     map[string]context.CancelFunc
 	activeTurns map[string]*HubMessage
+	turnDone    map[string]chan struct{}
 	workers     map[string]*agyWorker
 
 	sseMu   sync.Mutex
@@ -112,6 +113,7 @@ func NewAGYAdapter(agyBin, workspaceDir, proxyURL, chatsDir string, nodes *NodeM
 		paths:        make(map[string]string),
 		cancels:      make(map[string]context.CancelFunc),
 		activeTurns:  make(map[string]*HubMessage),
+		turnDone:     make(map[string]chan struct{}),
 		workers:      make(map[string]*agyWorker),
 		sseSubs:      make(map[chan []byte]struct{}),
 	}
@@ -164,6 +166,7 @@ func (a *AGYAdapter) loadFromDisk() {
 			return nil
 		}
 		rec.Busy = false
+		rec.BusyStartedAt = 0
 		a.sessions[rec.ID] = &rec
 		a.paths[rec.ID] = p
 		return nil
@@ -447,6 +450,22 @@ func (a *AGYAdapter) SendPrompt(ctx context.Context, id, text string, model *Mod
 	return a.SendPromptWithImages(ctx, id, text, nil, model)
 }
 
+// LastUserMessageID 返回当前会话最近一条用户消息的正式 ID，供前端对齐乐观消息
+func (a *AGYAdapter) LastUserMessageID(id string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		return ""
+	}
+	for i := len(rec.Messages) - 1; i >= 0; i-- {
+		if rec.Messages[i].Role == "user" {
+			return rec.Messages[i].ID
+		}
+	}
+	return ""
+}
+
 // SendPromptWithImages 支持附带临时图片路径发起提问，会话持久化始终保持纯文本
 func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, images []PromptImage, model *ModelRef) error {
 	a.mu.Lock()
@@ -456,8 +475,27 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		return fmt.Errorf("会话不存在: %s", id)
 	}
 	if rec.Busy {
+		doneCh := a.turnDone[id]
 		a.mu.Unlock()
-		return errors.New("当前对话仍在执行中，请先等待完成或点击中止")
+		_ = a.Interrupt(ctx, id)
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-time.After(5 * time.Second):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		a.mu.Lock()
+		rec, ok = a.sessions[id]
+		if !ok {
+			a.mu.Unlock()
+			return fmt.Errorf("会话不存在: %s", id)
+		}
+		if rec.Busy {
+			a.mu.Unlock()
+			return errors.New("正在中止上一轮执行，请稍后再试")
+		}
 	}
 	if model != nil && model.ID != "" {
 		rec.Model = model
@@ -488,21 +526,33 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		Model:     rec.Model,
 		Text:      displayText,
 	}
+	assistantMsgID := newSessionID()
+	doneCh := make(chan struct{})
 	rec.Messages = append(rec.Messages, userMsg)
 	rec.UpdatedAt = now
 	rec.Busy = true
+	rec.BusyStartedAt = now
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
 	useModel := rec.Model
 	convID := rec.AGYConversationID
 	if err := a.saveLocked(rec); err != nil {
 		rec.Busy = false
+		rec.BusyStartedAt = 0
 		a.mu.Unlock()
 		return err
 	}
 
 	turnCtx, cancel := context.WithCancel(context.Background())
 	a.cancels[id] = cancel
+	a.turnDone[id] = doneCh
+	a.activeTurns[id] = &HubMessage{
+		ID:        assistantMsgID,
+		Role:      "assistant",
+		CreatedAt: now,
+		Model:     useModel,
+		Parts:     []HubPart{},
+	}
 	a.mu.Unlock()
 
 	var promptBody strings.Builder
@@ -525,7 +575,7 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 			imgPaths = append(imgPaths, img.Path)
 		}
 	}
-	go a.runTurn(turnCtx, id, convID, useModel, fullPrompt, imgPaths)
+	go a.runTurn(turnCtx, id, convID, assistantMsgID, doneCh, useModel, fullPrompt, imgPaths)
 	return nil
 }
 
@@ -658,7 +708,7 @@ func (a *AGYAdapter) setActiveTurn(sessionID string, msg *HubMessage) {
 	a.mu.Unlock()
 }
 
-func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID string, model *ModelRef, fullPrompt string, tempImagePaths []string) {
+func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID, assistantMsgID string, doneCh chan struct{}, model *ModelRef, fullPrompt string, tempImagePaths []string) {
 	var w *agyWorker
 	var turnCompletedCleanly bool
 
@@ -689,16 +739,36 @@ func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID string, mode
 			}
 		}
 		delete(a.activeTurns, sessionID)
+		if curDone, ok := a.turnDone[sessionID]; ok && curDone == doneCh {
+			delete(a.turnDone, sessionID)
+		}
 		if rec, ok := a.sessions[sessionID]; ok {
 			rec.Busy = false
+			rec.BusyStartedAt = 0
 		}
 		a.mu.Unlock()
+		if doneCh != nil {
+			close(doneCh)
+		}
 		if w != nil && !turnCompletedCleanly {
 			w.close()
 		}
 	}()
 
-	a.publishSSE("session.execution.started", map[string]any{"sessionID": sessionID})
+	var startedAt int64
+	a.mu.Lock()
+	if rec, ok := a.sessions[sessionID]; ok {
+		startedAt = rec.BusyStartedAt
+	}
+	a.mu.Unlock()
+	if startedAt == 0 {
+		startedAt = time.Now().UnixMilli()
+	}
+	a.publishSSE("session.execution.started", map[string]any{
+		"sessionID":          sessionID,
+		"busyStartedAt":      startedAt,
+		"assistantMessageID": assistantMsgID,
+	})
 
 	modelID := ""
 	if model != nil {
@@ -737,7 +807,6 @@ func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID string, mode
 		}
 	}
 
-	assistantMsgID := newSessionID()
 	parts := make([]HubPart, 0, 8)
 	toolIdxByStep := make(map[int]int)
 	reasoningIdx := -1
@@ -1071,6 +1140,7 @@ func (a *AGYAdapter) persistAssistantParts(sessionID, newConvID, assistantMsgID 
 	}
 	rec.UpdatedAt = now
 	rec.Busy = false
+	rec.BusyStartedAt = 0
 	delete(a.activeTurns, sessionID)
 	_ = a.saveLocked(rec)
 }
@@ -1112,6 +1182,7 @@ func (a *AGYAdapter) FlushActiveTurnsOnShutdown() {
 		})
 		rec.UpdatedAt = now
 		rec.Busy = false
+		rec.BusyStartedAt = 0
 		delete(a.activeTurns, sid)
 		_ = a.saveLocked(rec)
 	}

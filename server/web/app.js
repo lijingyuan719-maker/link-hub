@@ -21,6 +21,7 @@
     draftProjectDir: "",
     draftModel: { providerID: "", id: "" },
     drafts: new Map(), // 按会话保存未发送的输入框草稿
+    unreadDoneSessions: new Set(),
     streaming: false,
     sending: false,
     streamStartedAt: 0,
@@ -327,15 +328,35 @@
   }
 
   function syncTopbarStreamingUI() {
+    const active = Boolean(state.streaming || state.sending);
     const topbar = document.querySelector(".topbar");
-    if (topbar) topbar.classList.toggle("streaming", Boolean(state.streaming || state.sending));
+    if (topbar) topbar.classList.toggle("streaming", active);
+    const pill = $("topbar-live-pill");
+    if (pill) pill.classList.toggle("hidden", !active);
+  }
+
+  function currentLivePillLabel() {
+    if (state.sending && !state.streaming) return "发送中";
+    const last = state.messages[state.messages.length - 1];
+    if (last && last.role === "assistant" && Array.isArray(last.parts) && last.parts.length > 0) {
+      const hasRunningTool = last.parts.some((p) => p.type === "tool" && p.status === "running");
+      if (hasRunningTool) return "Working";
+      const hasText = last.parts.some((p) => p.type === "text" && p.text);
+      return hasText ? "Replying" : "Thinking";
+    }
+    return "Connecting";
   }
 
   function refreshLivePhaseDOM() {
     syncTopbarStreamingUI();
+    const elapsed = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
+    const topTimer = $("topbar-live-timer");
+    if (topTimer) topTimer.textContent = elapsed;
+    const topText = $("topbar-live-text");
+    if (topText) topText.textContent = currentLivePillLabel();
+
     const wrap = $("messages-wrap");
     if (!wrap) return;
-    const elapsed = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
     wrap.querySelectorAll(".live-timer").forEach((el) => {
       el.textContent = elapsed;
     });
@@ -1022,15 +1043,18 @@
 
   function renderSessionItem(s) {
     const active = s.id === state.currentSessionId ? "active" : "";
+    const busyCls = s.busy ? "is-busy" : "";
     const tm = formatTime(s.updatedAt);
-    const busyDot = s.busy ? `<span class="session-busy-dot" title="生成中"></span>` : "";
     const hasDraft = state.drafts.has(s.id) && s.id !== state.currentSessionId;
     const draftHint = hasDraft ? ` · 草稿` : "";
+    const statusBadge = s.busy
+      ? `<span class="session-live-badge" title="云端执行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>运行中</span>`
+      : (state.unreadDoneSessions.has(s.id) ? `<span class="session-done-badge" title="有新回复">新回复</span>` : "");
     return `
-      <div class="session-item tree-session ${active}" data-id="${esc(s.id)}">
+      <div class="session-item tree-session ${active} ${busyCls}" data-id="${esc(s.id)}">
         <div class="session-meta">
           <div class="session-title">${esc(s.title)}</div>
-          <div class="session-sub">${busyDot}<span>${esc((tm || "刚刚") + draftHint)}</span></div>
+          <div class="session-sub">${statusBadge}<span>${esc((tm || "刚刚") + draftHint)}</span></div>
         </div>
         <div class="session-ops">
           <button class="session-op-btn" type="button" data-op="rename" title="重命名">${EDIT_SVG}</button>
@@ -1157,6 +1181,11 @@
           `;
         }
 
+        const projBusyCount = p.sessions.filter((s) => s.busy).length;
+        const projBusyBadge = projBusyCount > 0
+          ? `<span class="tree-busy-badge" title="${projBusyCount} 个对话运行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>${projBusyCount}</span>`
+          : "";
+
         return `
           <div class="tree-proj">
             <div class="tree-proj-head" data-toggle-proj="${esc(projKey)}" title="${esc(p.dir || "未绑定项目目录")}">
@@ -1164,6 +1193,7 @@
                 ${projExpanded ? CHEV_RIGHT_OPEN_SVG : CHEV_RIGHT_SVG}
                 ${iconSvg}
                 <span class="tree-proj-name">${esc(p.label)}</span>
+                ${projBusyBadge}
               </div>
               <div class="tree-actions">
                 <span class="tree-count">${p.sessions.length}</span>
@@ -1180,6 +1210,11 @@
         projHtml += `<div class="tree-more-row"><button class="tree-more-btn" type="button" data-more-projs="${esc(nodeId)}">展开更多项目（还有 ${remProjs} 个）</button></div>`;
       }
 
+      const nodeBusyCount = nodeSessions.filter((s) => s.busy).length;
+      const nodeBusyBadge = nodeBusyCount > 0
+        ? `<span class="tree-busy-badge" title="${nodeBusyCount} 个对话运行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>${nodeBusyCount}</span>`
+        : "";
+
       sections.push(`
         <div class="tree-node">
           <div class="tree-node-head" data-toggle-node="${esc(nodeKey)}">
@@ -1187,6 +1222,7 @@
               ${nodeCollapsed ? CHEV_RIGHT_SVG : CHEV_RIGHT_OPEN_SVG}
               <span class="dot ${nodeInfo.online ? "online" : "offline"}"></span>
               <span class="tree-node-name">${esc(nodeDisplayName(nodeId))}</span>
+              ${nodeBusyBadge}
             </div>
             <div class="tree-actions">
               <span class="tree-count">${totalCount}</span>
@@ -1425,21 +1461,24 @@
     `;
   }
 
-  function buildAssistantInnerHtml(m, mIdx, totalMsgs) {
+  function buildPendingPlaceholderHtml(phaseText) {
+    const timer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
+    return `<div class="agent-work"><div class="work-head"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Connecting</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+  }
+
+  function buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx = -1, lastAssistantIdx = -1) {
     const parts = m.parts || [];
     const workParts = parts.filter((p) => p.type === "reasoning" || p.type === "tool");
     const textParts = parts.filter((p) => p.type === "text" && p.text);
-    const isLiveTurn = (state.streaming || Boolean(m.pending)) && (mIdx === totalMsgs - 1);
+    const activeTurnMatch = lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1);
+    const isLiveTurn = (state.streaming || Boolean(m.pending)) && activeTurnMatch;
     const workHtml = renderWorkSection(m.id || `msg-${mIdx}`, workParts, isLiveTurn, textParts.length > 0);
     const textHtml = textParts.map((p, tIdx) => {
       const showCursor = isLiveTurn && tIdx === textParts.length - 1;
       return `<div class="md-body${showCursor ? " streaming" : ""}">${renderMarkdown(p.text)}</div>`;
     }).join("");
-    const pendingPhase = state.livePhase || "已连上云端，正在唤醒 Agent…";
-    const pendingTimer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
-    const body = (workHtml + textHtml) || (isLiveTurn
-      ? `<div class="agent-work"><div class="work-head"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Connecting</span><span class="work-sub pending-phase-text">${esc(pendingPhase)}</span><span class="live-timer">${esc(pendingTimer)}</span></div></div></div>`
-      : "");
+    const pendingPhase = state.livePhase || "云端正在运行中，等待回复…";
+    const body = (workHtml + textHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
 
     let actionsHtml = "";
     if (!isLiveTurn && textParts.length > 0) {
@@ -1476,7 +1515,7 @@
     const bubble = lastRow.querySelector(".bubble-assistant");
     if (!bubble) return false;
 
-    const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs);
+    const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs, mIdx - 1, mIdx);
     bubble.innerHTML = body;
 
     if (scrollMode === "force" || (scrollMode === "auto" && state.autoScrollLocked)) {
@@ -1502,11 +1541,18 @@
     } else {
       welcome.classList.add("hidden");
       const totalMsgs = state.messages.length;
+      let lastUserIdx = -1;
+      let lastAssistantIdx = -1;
+      for (let i = totalMsgs - 1; i >= 0; i--) {
+        if (lastUserIdx < 0 && state.messages[i].role === "user") lastUserIdx = i;
+        if (lastAssistantIdx < 0 && state.messages[i].role === "assistant") lastAssistantIdx = i;
+        if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
+      }
       const hiddenCount = Math.max(0, (state.totalMessages || totalMsgs) - totalMsgs);
       const moreHtml = state.hasMoreHistory
         ? `<div class="load-more-row"><button id="load-more-history-btn" class="load-more-history-btn" type="button" ${state.loadingMoreHistory ? "disabled" : ""}>${state.loadingMoreHistory ? "正在加载历史消息..." : `↑ 加载更早的历史消息${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ""}`}</button></div>`
         : "";
-      wrap.innerHTML = moreHtml + state.messages.map((m, mIdx) => {
+      const rowsHtml = state.messages.map((m, mIdx) => {
         if (m.role === "user") {
           const imgs = (m.previewUrls && m.previewUrls.length)
             ? `<div class="user-img-row">${m.previewUrls.map((u) => `<img src="${esc(u)}" class="user-img-preview" data-lightbox-src="${esc(u)}" alt="用户图片" />`).join("")}</div>`
@@ -1526,9 +1572,13 @@
           return `<div class="msg-row error"><div class="bubble-error">${esc(m.text)}</div></div>`;
         }
         const mid = m.id || `msg-${mIdx}`;
-        const { body, actionsHtml } = buildAssistantInnerHtml(m, mIdx, totalMsgs);
+        const { body, actionsHtml } = buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx, lastAssistantIdx);
         return `<div class="msg-row assistant" data-msg-id="${esc(mid)}"><div class="bubble-assistant">${body}</div>${actionsHtml}</div>`;
       }).join("");
+      const virtualPendingHtml = (state.streaming && totalMsgs > 0 && state.messages[totalMsgs - 1].role !== "assistant")
+        ? `<div class="msg-row assistant" data-msg-id="pending-virtual"><div class="bubble-assistant">${buildPendingPlaceholderHtml(state.livePhase || "云端正在运行中，等待回复…")}</div></div>`
+        : "";
+      wrap.innerHTML = moreHtml + rowsHtml + virtualPendingHtml;
     }
 
     if (shouldKeepAuto) {
@@ -1545,24 +1595,35 @@
   function updateSendButton() {
     syncTopbarStreamingUI();
     const btn = $("send-btn");
+    const stopBtn = $("stop-btn");
     const sendIcon = btn ? btn.querySelector(".icon-send") : null;
     const stopIcon = btn ? btn.querySelector(".icon-stop") : null;
     const input = $("composer-input");
+    const hasContent = Boolean((input && input.value.trim()) || state.attachments.length);
+    if (input) {
+      input.placeholder = state.streaming
+        ? "运行中：直接输入新指令可中途打断并接续执行..."
+        : "输入任务或问题...";
+    }
+    if (stopBtn) {
+      stopBtn.classList.toggle("hidden", !state.streaming);
+      stopBtn.disabled = !state.streaming;
+    }
     if (!btn) return;
     if (state.streaming) {
-      btn.classList.add("stop");
-      btn.classList.remove("idle");
-      btn.title = "停止生成";
-      if (sendIcon) sendIcon.classList.add("hidden");
-      if (stopIcon) stopIcon.classList.remove("hidden");
-      btn.disabled = false;
+      btn.classList.remove("stop", "idle");
+      btn.classList.toggle("steer", hasContent);
+      btn.classList.toggle("hidden", !hasContent);
+      btn.title = state.sending ? "正在切换指令..." : "打断当前步骤并发送新指令";
+      if (sendIcon) sendIcon.classList.remove("hidden");
+      if (stopIcon) stopIcon.classList.add("hidden");
+      btn.disabled = state.sending;
     } else {
-      btn.classList.remove("stop");
+      btn.classList.remove("stop", "steer", "hidden");
       btn.title = state.sending ? "正在发送..." : "发送";
       if (sendIcon) sendIcon.classList.remove("hidden");
       if (stopIcon) stopIcon.classList.add("hidden");
       btn.disabled = state.sending;
-      const hasContent = Boolean((input && input.value.trim()) || state.attachments.length);
       btn.classList.toggle("idle", !state.sending && !hasContent);
     }
   }
@@ -1860,7 +1921,9 @@
 
   async function selectSession(id) {
     saveCurrentDraft();
+    state.unreadDoneSessions.delete(id);
     state.currentSessionId = id;
+    state.streamStartedAt = 0;
     try { sessionStorage.setItem("agenthub_last_session", id); } catch {}
     state.autoScrollLocked = true;
     closeMobileDrawer();
@@ -1878,6 +1941,12 @@
       state.hasMoreHistory = cached.hasMore;
       const sess = currentSession();
       state.streaming = Boolean(sess && sess.busy);
+      if (state.streaming) {
+        state.streamStartedAt = (sess && sess.busyStartedAt) || Date.now();
+        startLiveTimer();
+      } else {
+        stopLiveTimer();
+      }
       renderMessages("force");
     } else if (wrap) {
       state.hasMoreHistory = false;
@@ -1903,10 +1972,13 @@
       writeSessionCache(id, freshMsgs, total, hasMore);
       const sess = currentSession();
       const isBusy = typeof res.busy === "boolean" ? res.busy : Boolean(sess && sess.busy);
-      if (sess) sess.busy = isBusy;
+      if (sess) {
+        sess.busy = isBusy;
+        if (res.busyStartedAt) sess.busyStartedAt = res.busyStartedAt;
+      }
       state.streaming = isBusy;
       if (isBusy) {
-        if (!state.streamStartedAt) state.streamStartedAt = Date.now();
+        state.streamStartedAt = res.busyStartedAt || (sess && sess.busyStartedAt) || state.streamStartedAt || Date.now();
         startLiveTimer();
       } else {
         stopLiveTimer();
@@ -1964,23 +2036,35 @@
 
   function mergePartialSnapshot(incoming) {
     if (!Array.isArray(incoming) || !incoming.length) return;
+    const normalized = mergePreviewUrls(incoming);
     if (!state.messages.length) {
-      state.messages = mergePreviewUrls(incoming);
+      state.messages = normalized;
       return;
     }
-    const byId = new Map();
-    state.messages.forEach((m, idx) => { if (m.id) byId.set(m.id, idx); });
-    for (const m of mergePreviewUrls(incoming)) {
+    const rebuildIndex = () => {
+      const m = new Map();
+      state.messages.forEach((msg, idx) => { if (msg.id) m.set(msg.id, idx); });
+      return m;
+    };
+    let byId = rebuildIndex();
+
+    for (let i = 0; i < normalized.length; i++) {
+      const m = normalized[i];
       if (m.id && byId.has(m.id)) {
-        state.messages[byId.get(m.id)] = m;
+        const existingIdx = byId.get(m.id);
+        const prev = state.messages[existingIdx];
+        state.messages[existingIdx] = {
+          ...m,
+          previewUrls: (m.previewUrls && m.previewUrls.length) ? m.previewUrls : (prev ? prev.previewUrls : undefined),
+        };
         continue;
       }
       if (m.role === "user") {
         let localIdx = -1;
-        for (let i = state.messages.length - 1; i >= 0; i--) {
-          const x = state.messages[i];
+        for (let j = state.messages.length - 1; j >= 0; j--) {
+          const x = state.messages[j];
           if (x && x.role === "user" && x.id && x.id.startsWith("local-") && (x.text || "").trim() === (m.text || "").trim()) {
-            localIdx = i;
+            localIdx = j;
             break;
           }
         }
@@ -1990,26 +2074,42 @@
             ...m,
             previewUrls: (m.previewUrls && m.previewUrls.length) ? m.previewUrls : prev.previewUrls,
           };
-          if (m.id) byId.set(m.id, localIdx);
+          byId = rebuildIndex();
+          continue;
+        }
+        // 若同一轮后续消息已在列表中，则将遗漏的 user 消息插回其前方，绝不追加到回复末尾
+        const nextMsg = normalized[i + 1];
+        if (nextMsg && nextMsg.id && byId.has(nextMsg.id)) {
+          const anchorIdx = byId.get(nextMsg.id);
+          const beforeAnchor = anchorIdx > 0 ? state.messages[anchorIdx - 1] : null;
+          if (beforeAnchor && beforeAnchor.role === "user" && (beforeAnchor.text || "").trim() === (m.text || "").trim()) {
+            state.messages[anchorIdx - 1] = {
+              ...m,
+              previewUrls: (m.previewUrls && m.previewUrls.length) ? m.previewUrls : beforeAnchor.previewUrls,
+            };
+          } else {
+            state.messages.splice(anchorIdx, 0, m);
+          }
+          byId = rebuildIndex();
           continue;
         }
       } else if (m.role === "assistant") {
         let pendingIdx = -1;
-        for (let i = state.messages.length - 1; i >= 0; i--) {
-          const x = state.messages[i];
+        for (let j = state.messages.length - 1; j >= 0; j--) {
+          const x = state.messages[j];
           if (x && x.role === "assistant" && (x.pending || (x.id && x.id.startsWith("pending-")))) {
-            pendingIdx = i;
+            pendingIdx = j;
             break;
           }
         }
         if (pendingIdx >= 0) {
           state.messages[pendingIdx] = m;
-          if (m.id) byId.set(m.id, pendingIdx);
+          byId = rebuildIndex();
           continue;
         }
       }
       state.messages.push(m);
-      if (m.id) byId.set(m.id, state.messages.length - 1);
+      byId = rebuildIndex();
     }
   }
 
@@ -2029,7 +2129,12 @@
           return;
         }
         state.streaming = busy;
-        if (busy) startLiveTimer(); else stopLiveTimer();
+        if (busy) {
+          if (d.busyStartedAt) state.streamStartedAt = d.busyStartedAt;
+          startLiveTimer();
+        } else {
+          stopLiveTimer();
+        }
         syncSessionBusy(d.sessionID, busy);
         updateSendButton();
       }
@@ -2044,7 +2149,12 @@
         }
         const busy = Boolean(d.busy);
         state.streaming = busy;
-        if (busy) startLiveTimer(); else stopLiveTimer();
+        if (busy) {
+          if (d.busyStartedAt) state.streamStartedAt = d.busyStartedAt;
+          startLiveTimer();
+        } else {
+          stopLiveTimer();
+        }
         syncSessionBusy(d.sessionID, busy);
         updateSendButton();
         scheduleRenderMessages("none", null);
@@ -2060,7 +2170,11 @@
         }
       } else if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
         state.sessionCache.delete(sid);
+        if (ev.type === "session.execution.succeeded") {
+          state.unreadDoneSessions.add(sid);
+        }
         const bgSess = syncSessionBusy(sid, false);
+        renderSessions();
         if (ev.type === "session.execution.succeeded" && bgSess && bgSess.title) {
           showToast(`「${bgSess.title}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
         }
@@ -2071,7 +2185,7 @@
 
     if (ev.type === "session.execution.started") {
       state.streaming = true;
-      if (!state.streamStartedAt) state.streamStartedAt = Date.now();
+      state.streamStartedAt = d.busyStartedAt || state.streamStartedAt || Date.now();
       state.livePhase = "Agent 已接收指令，正在开始推理…";
       startLiveTimer();
       refreshLivePhaseDOM();
@@ -2314,29 +2428,40 @@
     });
   }
 
-  async function submitPromptText(text, uploadedImages = [], previewUrls = [], optimisticText = "") {
+  async function submitPromptText(text, uploadedImages = [], previewUrls = [], optimisticText = "", opts = {}) {
     const hadSession = Boolean(state.currentSessionId);
+    const shouldInterrupt = Boolean(opts && opts.interrupt);
     state.drafts.delete(state.currentSessionId || "__new__");
     state.drafts.delete("__new__");
     state.autoScrollLocked = true;
     state.streaming = true;
-    if (!state.streamStartedAt) state.streamStartedAt = Date.now();
-    state.livePhase = hadSession ? "正在建立云端连接…" : "正在创建对话并连接云端…";
+    if (shouldInterrupt || !state.streamStartedAt) {
+      state.streamStartedAt = Date.now();
+    }
+    if (shouldInterrupt) {
+      state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
+      state.livePhase = "正在打断当前步骤并切换新指令…";
+      showToast("已打断当前生成，切换为新指令", "info", 2000);
+    } else {
+      state.livePhase = hadSession ? "正在建立云端连接…" : "正在创建对话并连接云端…";
+    }
 
-    const pendingId = "pending-" + Date.now();
+    const nowMs = Date.now();
+    const localId = "local-" + nowMs;
+    const pendingId = "pending-" + nowMs;
     state.messages.push(
       {
-        id: "local-" + Date.now(),
+        id: localId,
         role: "user",
         text: optimisticText || text,
         previewUrls,
-        createdAt: Date.now(),
+        createdAt: nowMs,
       },
       {
         id: pendingId,
         role: "assistant",
         pending: true,
-        createdAt: Date.now(),
+        createdAt: nowMs,
         parts: [],
       }
     );
@@ -2371,13 +2496,17 @@
         subscribeSessionWS(state.currentSessionId);
       }
 
-      state.livePhase = "正在发送指令至云端中枢…";
+      state.livePhase = shouldInterrupt ? "已打断上一轮，正在发送新指令…" : "正在发送指令至云端中枢…";
       refreshLivePhaseDOM();
 
-      await api(`/hub/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`, {
+      const promptRes = await api(`/hub/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`, {
         method: "POST",
-        body: JSON.stringify({ text, images: uploadedImages, model: activeModel() }),
+        body: JSON.stringify({ text, images: uploadedImages, model: activeModel(), interrupt: shouldInterrupt }),
       });
+      if (promptRes && promptRes.userMessageId) {
+        const localMsg = state.messages.find((m) => m.id === localId);
+        if (localMsg) localMsg.id = promptRes.userMessageId;
+      }
       if (state.messages.some((m) => m.id === pendingId && m.pending)) {
         state.livePhase = "已连上云端大脑，正在唤醒 Agent…";
         refreshLivePhaseDOM();
@@ -2414,10 +2543,7 @@
 
   async function handleSend() {
     if (state.sending) return;
-    if (state.streaming) {
-      showToast("正在生成中，可切换其他对话并行提问，或点右侧停止", "info", 2400);
-      return;
-    }
+    const wasStreaming = Boolean(state.streaming);
 
     const input = $("composer-input");
     const rawText = input.value.trim();
@@ -2437,6 +2563,9 @@
     state.streamStartedAt = Date.now();
     if (imageAttachments.length) {
       state.livePhase = "正在上传附件图片…";
+      startLiveTimer();
+    } else if (wasStreaming) {
+      state.livePhase = "正在打断当前步骤并切换新指令…";
       startLiveTimer();
     }
     updateSendButton();
@@ -2460,7 +2589,7 @@
       renderAttachments();
 
       const optimisticText = text || imageAttachments.map((a) => `[图片: ${a.name}]`).join(" ");
-      await submitPromptText(text, uploadedImages, previewUrls, optimisticText);
+      await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming });
     } catch (err) {
       if (!state.streaming) stopLiveTimer();
       showToast(err.message || "发送失败", "error");
@@ -3180,13 +3309,10 @@
       handleSend();
     }
   });
-  $("send-btn").addEventListener("click", () => {
-    if (state.streaming) {
-      handleStop();
-    } else {
-      handleSend();
-    }
-  });
+  if ($("stop-btn")) {
+    $("stop-btn").addEventListener("click", handleStop);
+  }
+  $("send-btn").addEventListener("click", handleSend);
 
   async function addAttachmentFiles(files) {
     for (const file of files) {

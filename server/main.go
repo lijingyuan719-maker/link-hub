@@ -431,11 +431,16 @@ func main() {
 		}
 		sess, _ := brain.GetSession(r.Context(), id)
 		busy := sess != nil && sess.Busy
+		var busyStartedAt int64
+		if sess != nil && busy {
+			busyStartedAt = sess.BusyStartedAt
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"messages": outMsgs,
-			"total":    total,
-			"hasMore":  hasMore,
-			"busy":     busy,
+			"messages":      outMsgs,
+			"total":         total,
+			"hasMore":       hasMore,
+			"busy":          busy,
+			"busyStartedAt": busyStartedAt,
 		})
 	}))
 	mux.HandleFunc("GET /hub/api/sessions/{id}/tools/{toolId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -513,9 +518,10 @@ func main() {
 	mux.HandleFunc("POST /hub/api/sessions/{id}/prompt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		var req struct {
-			Text   string        `json:"text"`
-			Images []PromptImage `json:"images"`
-			Model  *ModelRef     `json:"model"`
+			Text      string        `json:"text"`
+			Images    []PromptImage `json:"images"`
+			Model     *ModelRef     `json:"model"`
+			Interrupt bool          `json:"interrupt"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
@@ -529,6 +535,11 @@ func main() {
 				return
 			}
 			validImages = append(validImages, PromptImage{Name: img.Name, Path: cleanPath})
+		}
+		if req.Interrupt {
+			if _, ok := brain.(*AGYAdapter); !ok {
+				_ = brain.Interrupt(r.Context(), id)
+			}
 		}
 		if len(validImages) > 0 {
 			if ia, ok := brain.(ImagePromptAdapter); ok {
@@ -549,7 +560,13 @@ func main() {
 			defer cancel()
 			_ = archive.SyncSession(ctx, brain, sid)
 		}(id)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		resp := map[string]any{"ok": true}
+		if agy, ok := brain.(*AGYAdapter); ok {
+			if uid := agy.LastUserMessageID(id); uid != "" {
+				resp["userMessageId"] = uid
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}))
 	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

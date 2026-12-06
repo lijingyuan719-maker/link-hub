@@ -121,6 +121,11 @@
             <div id="effort-menu" class="popover-menu popover-effort hidden"></div>
           </div>
         </div>
+        <div id="topbar-live-pill" class="topbar-live-pill hidden" title="当前对话正在云端运行">
+          <span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span id="topbar-live-text">运行中</span>
+          <span id="topbar-live-timer" class="topbar-live-timer">0.0s</span>
+        </div>
         <div id="topbar-stream-bar" class="topbar-stream-bar" aria-hidden="true"></div>
       </header>
 
@@ -162,6 +167,9 @@
               <span class="composer-hint">支持粘贴或拖拽图片 · Enter 发送 / Shift+Enter 换行</span>
             </div>
             <div class="composer-actions">
+              <button id="stop-btn" class="stop-btn hidden" type="button" title="停止当前生成" aria-label="停止当前生成">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+              </button>
               <button id="send-btn" class="send-btn idle" type="button" title="发送" aria-label="发送消息">
                 <span id="send-btn-icon" class="send-icon-wrap">
                   <svg class="icon-svg icon-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>

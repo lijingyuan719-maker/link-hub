@@ -9,10 +9,11 @@ import (
 type HubSession struct {
 	ID         string         `json:"id"`
 	Title      string         `json:"title"`
-	CreatedAt  int64          `json:"createdAt"`
-	UpdatedAt  int64          `json:"updatedAt"`
-	Busy       bool           `json:"busy"`
-	Outcome    string         `json:"outcome,omitempty"`
+	CreatedAt     int64          `json:"createdAt"`
+	UpdatedAt     int64          `json:"updatedAt"`
+	Busy          bool           `json:"busy"`
+	BusyStartedAt int64          `json:"busyStartedAt,omitempty"`
+	Outcome       string         `json:"outcome,omitempty"`
 	NodeID     string         `json:"nodeId"`
 	ProjectDir string         `json:"projectDir"`
 	Model      *ModelRef      `json:"model,omitempty"`
