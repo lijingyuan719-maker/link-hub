@@ -257,24 +257,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard let url = navigationAction.request.url else { return nil }
-        if url.host == hubURL.host && (url.query?.contains("mode=rdp") == true) {
-            let w = CGFloat(windowFeatures.width?.doubleValue ?? 1280)
-            let h = CGFloat(windowFeatures.height?.doubleValue ?? 800)
-            let frame = NSRect(x: 0, y: 0, width: max(820, w), height: max(540, h))
+        let q = url.query ?? ""
+        if url.host == hubURL.host && (q.contains("detached=1") || q.contains("mode=rdp") || q.contains("mode=chat")) {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func qInt(_ k: String) -> CGFloat? {
+                guard let v = comps.first(where: { $0.name == k })?.value, let d = Double(v) else { return nil }
+                return CGFloat(d)
+            }
+            let isChat = q.contains("mode=chat")
+            let w = max(780, qInt("ww") ?? CGFloat(windowFeatures.width?.doubleValue ?? 1280))
+            let h = max(500, qInt("wh") ?? CGFloat(windowFeatures.height?.doubleValue ?? 800))
             let pop = NSWindow(
-                contentRect: frame,
+                contentRect: NSRect(x: 0, y: 0, width: w, height: h),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
-            pop.title = "Link 远控"
+            pop.title = isChat ? "Link · 对话" : "Link 远控"
             pop.appearance = NSAppearance(named: .darkAqua)
             pop.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.05, blue: 0.07, alpha: 1.0)
             pop.isReleasedWhenClosed = false
-            pop.center()
-            if let main = self.window {
-                let offset = CGFloat((childWindows.count + 1) * 32)
-                pop.setFrameOrigin(NSPoint(x: main.frame.origin.x + offset, y: max(40, main.frame.origin.y - offset)))
+            if let wx = qInt("wx"), let wy = qInt("wy"), let scr = NSScreen.main {
+                let cocoaY = max(20, scr.frame.height - wy - h)
+                pop.setFrameOrigin(NSPoint(x: max(10, wx), y: cocoaY))
+            } else {
+                pop.center()
             }
             let childWeb = WKWebView(frame: pop.contentView!.bounds, configuration: configuration)
             childWeb.autoresizingMask = [.width, .height]

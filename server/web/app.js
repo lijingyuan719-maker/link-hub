@@ -282,6 +282,8 @@
     closeRealtime();
     $("app-view").classList.add("hidden");
     $("login-view").classList.remove("hidden");
+    $("link-tabbar")?.classList.add("hidden");
+    document.body.classList.remove("has-desktop-tabs");
     $("login-password").focus();
   }
 
@@ -290,6 +292,9 @@
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     $("app-view").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    if (window.MeshPilotRDP?.initDesktopTabs) {
+      window.MeshPilotRDP.initDesktopTabs({ standalone: isDetachedWindow, mode: isStandaloneRdp ? "rdp" : "chat" });
+    }
   }
 
   function updateWsStatus(status) {
@@ -3929,7 +3934,9 @@
   initNativeDesktopChrome();
 
   const urlParams = new URLSearchParams(location.search);
-  const isStandaloneRdp = urlParams.get("mode") === "rdp";
+  const pageMode = urlParams.get("mode") || "";
+  const isStandaloneRdp = pageMode === "rdp";
+  const isDetachedWindow = urlParams.get("detached") === "1" || isStandaloneRdp;
   if (isStandaloneRdp) {
     document.body.classList.add("rdp-standalone");
   }
@@ -3947,6 +3954,7 @@
           const dispParam = parseInt(urlParams.get("display") || "0", 10);
           const multiView = urlParams.get("view") === "all";
           if (window.MeshPilotRDP) {
+            window.MeshPilotRDP.initDesktopTabs?.({ standalone: true, mode: "rdp" });
             window.MeshPilotRDP.open(targetNode, {
               display: Number.isFinite(dispParam) && dispParam >= 0 ? dispParam : 0,
               multiView,
@@ -3956,6 +3964,9 @@
         } else {
           showApp();
           await loadAll();
+          if (window.MeshPilotRDP) {
+            window.MeshPilotRDP.initDesktopTabs?.({ standalone: isDetachedWindow, mode: "chat" });
+          }
         }
       } else {
         showLogin();

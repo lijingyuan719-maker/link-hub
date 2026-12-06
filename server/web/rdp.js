@@ -20,10 +20,27 @@
   const codecJpegBtn = $("rdp-codec-jpeg");
   const p2pRetryBtn = $("rdp-p2p-retry");
   const keymapBtn = $("rdp-keymap-btn");
+  const popScaleBtn = $("rdp-pop-scale-btn");
+  const popPauseBtn = $("rdp-pop-pause-btn");
   const popoutBtn = $("rdp-popout-btn");
   const displayTabs = $("rdp-display-tabs");
   const multiGrid = $("rdp-multi-grid");
   const tearGhost = $("rdp-tear-ghost");
+
+  // 桌面端浏览器式统一多标签栏 DOM
+  const linkTabbar = $("link-tabbar");
+  const linkTabList = $("link-tab-list");
+  const linkTabAddBtn = $("link-tab-add-btn");
+  const linkTabAddMenu = $("link-tab-add-menu");
+  const linkTabRdpTools = $("link-tab-rdp-tools");
+  const barStatsEl = $("rdp-bar-stats");
+  const barAudioBtn = $("rdp-bar-audio");
+  const barPrivacyBtn = $("rdp-bar-privacy");
+  const barFilesBtn = $("rdp-bar-files");
+  const barClipBtn = $("rdp-bar-clip");
+  const barAnnotateBtn = $("rdp-bar-annotate");
+  const barMoreBtn = $("rdp-bar-more");
+  const barFullscreenBtn = $("rdp-bar-fullscreen");
 
   const audioBtn = $("rdp-audio-btn");
   const privacyBtn = $("rdp-privacy-btn");
@@ -114,6 +131,9 @@
   const state = {
     open: false,
     standalone: false,
+    desktopTabsReady: false,
+    desktopTabs: [],
+    activeTabId: "chat",
     multiView: false,
     multiVertical: false,
     multiPanes: [],
@@ -252,11 +272,18 @@
     audioBtn.classList.toggle("active", state.audioEnabled);
     audioBtn.querySelector(".rdp-ico-muted")?.classList.toggle("hidden", state.audioEnabled);
     audioBtn.querySelector(".rdp-ico-sound")?.classList.toggle("hidden", !state.audioEnabled);
+    if (barAudioBtn) {
+      barAudioBtn.textContent = state.audioEnabled ? "🔊" : "🔇";
+      barAudioBtn.classList.toggle("active", state.audioEnabled);
+    }
   }
 
   function syncPrivacyUI() {
     privacyBtn.classList.toggle("active", state.privacyActive);
     privacyBadge.classList.toggle("hidden", !state.privacyActive || state.pipMode);
+    if (barPrivacyBtn) {
+      barPrivacyBtn.classList.toggle("active", state.privacyActive);
+    }
   }
 
   function syncDeviceUI() {
@@ -321,23 +348,46 @@
     }
   }
 
-  function openDetachedWindow(nodeId, displayIdx = 0, multiView = false) {
-    const targetNode = nodeId || state.nodeId;
-    const viewQ = multiView ? "&view=all" : "";
-    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}${viewQ}`;
-    const w = Math.min(1440, Math.max(960, Math.round(window.screen.availWidth * 0.72)));
-    const h = Math.min(920, Math.max(640, Math.round(window.screen.availHeight * 0.78)));
-    const offset = ((displayIdx || 0) + 1) * 44;
-    const left = Math.max(20, Math.min(window.screen.availWidth - w - 20, (window.screenX || 60) + offset));
-    const top = Math.max(20, Math.min(window.screen.availHeight - h - 20, (window.screenY || 40) + offset));
-    const name = `link_rdp_${targetNode}_${multiView ? "all" : displayIdx}_${Date.now().toString(36)}`;
-    const popup = window.open(url, name, `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes`);
+  function launchNativeOrBrowserPopup(url, name, dropPos = null) {
+    const w = Math.min(1440, Math.max(960, Math.round(window.screen.availWidth * 0.7)));
+    const h = Math.min(900, Math.max(620, Math.round(window.screen.availHeight * 0.76)));
+    const left = dropPos && Number.isFinite(dropPos.x)
+      ? Math.max(0, Math.round(dropPos.x))
+      : Math.max(20, Math.min(window.screen.availWidth - w - 20, (window.screenX || 60) + 48));
+    const top = dropPos && Number.isFinite(dropPos.y)
+      ? Math.max(0, Math.round(dropPos.y))
+      : Math.max(20, Math.min(window.screen.availHeight - h - 20, (window.screenY || 40) + 48));
+    const sep = url.includes("?") ? "&" : "?";
+    const fullUrl = `${url}${sep}detached=1&wx=${left}&wy=${top}&ww=${w}&wh=${h}`;
+
+    // Windows Link 原生客户端：直接经 WebView2 通道弹出原生同 Cookie 窗口（绝不弹外部浏览器）
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+      try {
+        window.chrome.webview.postMessage(`popout:${fullUrl}`);
+        return true;
+      } catch {}
+    }
+    const popup = window.open(fullUrl, name, `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes`);
     if (!popup) {
       toast("浏览器拦截了新窗口，请允许本站点弹出窗口后重试", "warn");
       return false;
     }
     try { popup.focus(); } catch {}
     return true;
+  }
+
+  function openDetachedWindow(nodeId, displayIdx = 0, multiView = false, dropPos = null) {
+    const targetNode = nodeId || state.nodeId;
+    const viewQ = multiView ? "&view=all" : "";
+    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}${viewQ}`;
+    const name = `link_rdp_${targetNode}_${multiView ? "all" : displayIdx}_${Date.now().toString(36)}`;
+    return launchNativeOrBrowserPopup(url, name, dropPos);
+  }
+
+  function openDetachedChatWindow(dropPos = null) {
+    const url = `${location.origin}/?mode=chat`;
+    const name = `link_chat_${Date.now().toString(36)}`;
+    return launchNativeOrBrowserPopup(url, name, dropPos);
   }
 
   function renderDisplayTabs() {
@@ -582,12 +632,19 @@
     overlay.querySelectorAll("[data-rdp-preset]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.rdpPreset === state.preset);
     });
+    document.querySelectorAll("[data-rdp-bar-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.rdpBarPreset === state.preset);
+    });
   }
 
   function syncPauseUI() {
     pauseBtn.classList.toggle("active", state.paused);
     pauseBtn.querySelector(".rdp-ico-pause")?.classList.toggle("hidden", state.paused);
     pauseBtn.querySelector(".rdp-ico-play")?.classList.toggle("hidden", !state.paused);
+    if (popPauseBtn) {
+      popPauseBtn.textContent = state.paused ? "恢复画面" : "暂停画面";
+      popPauseBtn.classList.toggle("rdp-btn-accent", state.paused);
+    }
   }
 
   function syncHudCollapseUI() {
@@ -1194,6 +1251,7 @@
       if (state.paused) {
         statsEl.textContent = "已暂停";
         miniText.textContent = "已暂停";
+        if (barStatsEl) barStatsEl.textContent = "已暂停";
         detailStats.textContent = `${resStr} · ${encInfo} · 已暂停 · 累计 ${totalStr}`;
         setSignalState("paused");
         state.windowBytes = 0;
@@ -1204,11 +1262,13 @@
       if (state.windowFrames === 0 && state.hasFrame) {
         statsEl.textContent = "静止 0KB/s";
         miniText.textContent = "静止省流";
+        if (barStatsEl) barStatsEl.textContent = "静止 0KB/s";
         detailStats.textContent = `${resStr} · ${encInfo} · ${pathInfo} · 静止零流量 · 累计 ${totalStr}`;
         setSignalState("idle");
       } else if (state.hasFrame) {
         statsEl.textContent = `${state.windowFrames}fps · ${kbps}KB/s`;
         miniText.textContent = `${state.windowFrames} fps`;
+        if (barStatsEl) barStatsEl.textContent = `${state.windowFrames}fps · ${kbps}KB/s`;
         detailStats.textContent = `${resStr} · ${encInfo} · ${pathInfo} · ${state.windowFrames} fps · ${kbps} KB/s · 累计 ${totalStr}`;
         setSignalState("live");
       }
@@ -1277,6 +1337,7 @@
           syncDeviceUI();
           syncPrivacyUI();
           renderVirtualKeyboard();
+          syncDesktopTabsOnInfo();
           if (state.pendingMultiView && state.displays.length > 1 && isDesktopViewport()) {
             state.pendingMultiView = false;
             enterMultiView();
@@ -1359,6 +1420,7 @@
     applyViewportTransform();
     syncTouchModeUI();
     renderVirtualKeyboard();
+    syncDesktopTabsOnOpen();
     broadcastPeer({ type: "hello" });
     connect();
     setTimeout(() => stage.focus(), 60);
@@ -1389,7 +1451,6 @@
       document.exitFullscreen?.().catch(() => {});
     }
     if (state.standalone) {
-      // 独立远控窗口点关闭按钮直接关窗，若浏览器禁止关闭则回到主工作台
       window.close();
       setTimeout(() => {
         if (!window.closed) location.href = "/";
@@ -1398,6 +1459,15 @@
     }
     overlay.classList.add("hidden");
     document.body.classList.remove("rdp-active");
+    // 关闭远控时在桌面端标签栏移除远控标签并切回「对话」标签
+    if (state.desktopTabsReady) {
+      state.desktopTabs = state.desktopTabs.filter((t) => t.kind === "chat");
+      if (!state.desktopTabs.length) {
+        state.desktopTabs.push({ id: "chat", kind: "chat", label: "💬 对话", closable: false });
+      }
+      state.activeTabId = "chat";
+      renderWorkspaceTabs();
+    }
   }
 
   // ==================== 缩放、光标与涟漪 ====================
@@ -1570,15 +1640,18 @@
       const file = new File([blob], `remote-annotated-${state.nodeId}-${Date.now()}.png`, { type: "image/png" });
       const userPrompt = annotateInput.value.trim();
       annotateLayer.classList.add("hidden");
-      // 自动切入画中画小窗，让你边看 AI 聊天边盯远端屏幕执行！
-      setPipMode(true);
+      if (state.desktopTabsReady && state.desktopTabs.some((t) => t.kind === "chat")) {
+        activateWorkspaceTab("chat");
+      } else {
+        setPipMode(true);
+      }
       await b.attachFiles([file]);
       if (userPrompt) {
         await b.fillComposerAndSend?.(userPrompt, autoSend);
       } else {
         b.focusComposer?.();
       }
-      toast(autoSend ? "已将标注截图发给 AI，远程桌面已缩为画中画小窗" : "已将标注截图附到对话框，远程桌面已缩为画中画", "success");
+      toast(autoSend ? "已将标注截图发给 AI（可随时点顶部标签切回远控）" : "已将标注截图附到对话框", "success");
     }, "image/png");
   }
 
@@ -2136,8 +2209,14 @@
     state.scaleNative = !state.scaleNative;
     overlay.classList.toggle("scale-native", state.scaleNative);
     scaleBtn.classList.toggle("active", state.scaleNative);
+    if (popScaleBtn) {
+      popScaleBtn.textContent = state.scaleNative ? "画面：1:1 原尺寸" : "画面：自适应";
+      popScaleBtn.classList.toggle("rdp-btn-accent", state.scaleNative);
+    }
     toast(state.scaleNative ? "已切换为 1:1 原始像素视图" : "已切换为自适应铺满视图", "info");
   });
+  if (popScaleBtn) popScaleBtn.addEventListener("click", () => scaleBtn.click());
+  if (popPauseBtn) popPauseBtn.addEventListener("click", () => pauseBtn.click());
 
   collapseBtn.addEventListener("click", () => { state.hudCollapsed = true; syncHudCollapseUI(); });
 
@@ -2633,7 +2712,363 @@
     }
   });
 
-  window.addEventListener("resize", () => { if (state.open && !state.pipMode) applyViewportTransform(); });
+  // ==================== 桌面端浏览器式统一多标签栏（对话 + 远控显示器分页，一拉即出原生独立窗） ====================
+  function shortNodeTitle(nodeId) {
+    const nodes = getRdpCapableNodes();
+    const found = nodes.find((n) => n.id === nodeId);
+    const raw = (found && found.name) || state.nodeName || nodeId || "远控";
+    if (/mac/i.test(raw)) return "Mac";
+    if (/win/i.test(raw)) return "Win";
+    return raw.length > 10 ? raw.slice(0, 10) : raw;
+  }
 
-  window.MeshPilotRDP = { open, close };
+  function makeRdpTabId(nodeId, display, multiView) {
+    return multiView ? `rdp:${nodeId}:all` : `rdp:${nodeId}:${display}`;
+  }
+
+  function initDesktopTabs(opts = {}) {
+    if (!linkTabbar || !isDesktopViewport()) return;
+    if (state.desktopTabsReady) {
+      renderWorkspaceTabs();
+      return;
+    }
+    state.desktopTabsReady = true;
+    document.body.classList.add("has-desktop-tabs");
+    linkTabbar.classList.remove("hidden");
+    const standalone = Boolean(opts && opts.standalone);
+    const mode = (opts && opts.mode) || "chat";
+    if (mode !== "rdp") {
+      state.desktopTabs = [{ id: "chat", kind: "chat", label: "💬 对话", closable: standalone }];
+      state.activeTabId = "chat";
+    } else {
+      state.desktopTabs = [];
+    }
+    renderWorkspaceTabs();
+  }
+
+  function syncDesktopTabsOnOpen() {
+    if (!isDesktopViewport()) return;
+    if (!state.desktopTabsReady) {
+      initDesktopTabs({ standalone: state.standalone, mode: state.standalone ? "rdp" : "chat" });
+    }
+    const id = makeRdpTabId(state.nodeId, state.display, state.pendingMultiView || state.multiView);
+    const dev = shortNodeTitle(state.nodeId);
+    const label = (state.pendingMultiView || state.multiView)
+      ? `⊞ ${dev} · 双屏并排`
+      : `🖥 ${dev} · ${state.display === 0 ? "主显示器" : `显示器 ${state.display + 1}`}`;
+    if (!state.desktopTabs.some((t) => t.id === id)) {
+      state.desktopTabs.push({
+        id,
+        kind: "rdp",
+        nodeId: state.nodeId,
+        display: state.display,
+        multiView: Boolean(state.pendingMultiView || state.multiView),
+        label,
+        sub: "",
+        closable: true,
+      });
+    }
+    state.activeTabId = id;
+    renderWorkspaceTabs();
+  }
+
+  function syncDesktopTabsOnInfo() {
+    if (!state.desktopTabsReady || !isDesktopViewport()) return;
+    const dev = shortNodeTitle(state.nodeId);
+    const displays = state.displays || [];
+    // 主工作台窗口：多显示器设备自动铺出每个显示器标签 + 双屏并排标签（像 UU远程 / 浏览器标签页，一拖即拆出！）
+    if (!state.standalone && displays.length > 0) {
+      for (const d of displays) {
+        const tid = makeRdpTabId(state.nodeId, d.id, false);
+        const lbl = `🖥 ${dev} · ${d.primary ? "主显示器" : `显示器 ${d.id + 1}`}`;
+        const sub = (d.width && d.height) ? `${d.width}×${d.height}` : "";
+        const existing = state.desktopTabs.find((t) => t.id === tid);
+        if (existing) {
+          existing.label = lbl;
+          existing.sub = sub;
+        } else {
+          state.desktopTabs.push({
+            id: tid,
+            kind: "rdp",
+            nodeId: state.nodeId,
+            display: d.id,
+            multiView: false,
+            label: lbl,
+            sub,
+            closable: true,
+          });
+        }
+      }
+      if (displays.length > 1) {
+        const mid = makeRdpTabId(state.nodeId, 0, true);
+        if (!state.desktopTabs.some((t) => t.id === mid)) {
+          state.desktopTabs.push({
+            id: mid,
+            kind: "rdp",
+            nodeId: state.nodeId,
+            display: 0,
+            multiView: true,
+            label: `⊞ ${dev} · 双屏并排`,
+            sub: "",
+            closable: true,
+          });
+        }
+      }
+    } else {
+      // 独立远控窗口：更新当前标签名称与分辨率
+      const cur = state.desktopTabs.find((t) => t.id === state.activeTabId);
+      if (cur && cur.kind === "rdp") {
+        if (cur.multiView) {
+          cur.label = `⊞ ${dev} · 双屏并排`;
+          cur.sub = "";
+        } else {
+          const d = displays.find((x) => x.id === cur.display);
+          cur.label = `🖥 ${dev} · ${d && d.primary ? "主显示器" : `显示器 ${cur.display + 1}`}`;
+          cur.sub = (d && d.width && d.height) ? `${d.width}×${d.height}` : "";
+        }
+      }
+    }
+    renderWorkspaceTabs();
+  }
+
+  function renderWorkspaceTabs() {
+    if (!linkTabList || !state.desktopTabsReady) return;
+    linkTabList.innerHTML = state.desktopTabs.map((t) => {
+      const act = t.id === state.activeTabId ? "active" : "";
+      const closeHtml = t.closable
+        ? `<button type="button" class="link-wtab-close" data-wtab-close="${esc(t.id)}" title="关闭标签页">✕</button>`
+        : "";
+      const subHtml = t.sub ? `<span class="link-wtab-sub">${esc(t.sub)}</span>` : "";
+      return `
+        <div class="link-wtab ${act}" role="tab" data-wtab-id="${esc(t.id)}" title="单击切换 · 向下/向外拖出即拆为独立原生窗口">
+          <span>${esc(t.label)}</span>
+          ${subHtml}
+          ${closeHtml}
+        </div>
+      `;
+    }).join("");
+
+    const activeTab = state.desktopTabs.find((t) => t.id === state.activeTabId);
+    const showingRdp = Boolean(activeTab && activeTab.kind === "rdp" && state.open);
+    if (linkTabRdpTools) linkTabRdpTools.classList.toggle("hidden", !showingRdp);
+    if (barAnnotateBtn) barAnnotateBtn.classList.toggle("hidden", state.standalone);
+    syncPresetButtons();
+    syncAudioUI();
+    syncPrivacyUI();
+  }
+
+  function activateWorkspaceTab(tabId) {
+    const tab = state.desktopTabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    state.activeTabId = tab.id;
+    closePopovers();
+    if (tab.kind === "chat") {
+      // 切回 AI 对话：隐藏远控画布并暂停视频流（0 流量，随时秒切回）
+      if (state.open) {
+        releaseAllInputs();
+        setStreamsPaused(true);
+        overlay.classList.add("hidden");
+        document.body.classList.remove("rdp-active");
+      }
+      const appView = $("app-view");
+      if (appView) appView.classList.remove("hidden");
+      renderWorkspaceTabs();
+      return;
+    }
+
+    // 切到某个远控标签页
+    overlay.classList.remove("hidden");
+    document.body.classList.add("rdp-active");
+    if (!state.open || state.nodeId !== tab.nodeId) {
+      open(tab.nodeId, { display: tab.display || 0, multiView: Boolean(tab.multiView), standalone: state.standalone });
+      return;
+    }
+    // 同一台设备：秒切单屏/双屏并排并自动恢复视频流
+    state.paused = false;
+    syncPauseUI();
+    if (tab.multiView) {
+      if (!state.multiView) enterMultiView();
+      else setStreamsPaused(false);
+    } else {
+      if (state.multiView) {
+        exitMultiView(tab.display || 0);
+      } else {
+        const changedDisp = state.display !== (tab.display || 0);
+        state.display = tab.display || 0;
+        if (changedDisp) resetH264Decoder();
+        syncDeviceUI();
+        sendControl({ type: "config", paused: false, display: state.display, requestKeyframe: true });
+      }
+    }
+    renderWorkspaceTabs();
+    setTimeout(() => stage.focus(), 40);
+  }
+
+  function closeWorkspaceTab(tabId) {
+    const idx = state.desktopTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const removed = state.desktopTabs[idx];
+    state.desktopTabs.splice(idx, 1);
+
+    if (state.desktopTabs.length === 0) {
+      if (state.open) close();
+      else window.close();
+      return;
+    }
+
+    const stillHasRdp = state.desktopTabs.some((t) => t.kind === "rdp");
+    if (!stillHasRdp && state.open) {
+      close();
+      return;
+    }
+
+    if (state.activeTabId === removed.id) {
+      const next = state.desktopTabs[Math.max(0, idx - 1)] || state.desktopTabs[0];
+      activateWorkspaceTab(next.id);
+    } else {
+      renderWorkspaceTabs();
+    }
+  }
+
+  function tearOutWorkspaceTab(tab, dropPos) {
+    if (!tab) return;
+    let ok = false;
+    if (tab.kind === "chat") {
+      ok = openDetachedChatWindow(dropPos);
+    } else {
+      ok = openDetachedWindow(tab.nodeId, tab.display || 0, Boolean(tab.multiView), dropPos);
+    }
+    if (!ok) return;
+    // 若当前窗口还保留有其它标签，则将撕出的标签从本窗口移除（完全对齐 Chrome 标签页体验）
+    if (state.desktopTabs.length > 1 && tab.closable) {
+      closeWorkspaceTab(tab.id);
+    }
+  }
+
+  // 绑定顶部浏览器式标签栏的点击、拖拽撕窗与「＋」菜单
+  if (linkTabList) {
+    let wtabDrag = null;
+    linkTabList.addEventListener("click", (e) => {
+      const closeEl = e.target.closest("[data-wtab-close]");
+      if (closeEl) {
+        e.stopPropagation();
+        closeWorkspaceTab(closeEl.dataset.wtabClose);
+        return;
+      }
+      const tabEl = e.target.closest("[data-wtab-id]");
+      if (tabEl && !tabEl._justTorn) {
+        activateWorkspaceTab(tabEl.dataset.wtabId);
+      }
+    });
+
+    linkTabList.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("[data-wtab-close]")) return;
+      const tabEl = e.target.closest("[data-wtab-id]");
+      if (!tabEl) return;
+      const tab = state.desktopTabs.find((t) => t.id === tabEl.dataset.wtabId);
+      if (!tab) return;
+      wtabDrag = { tab, tabEl, sx: e.clientX, sy: e.clientY, torn: false, pointerId: e.pointerId };
+      try { linkTabList.setPointerCapture(e.pointerId); } catch {}
+    });
+
+    linkTabList.addEventListener("pointermove", (e) => {
+      if (!wtabDrag) return;
+      const dy = e.clientY - wtabDrag.sy;
+      const dist = Math.hypot(e.clientX - wtabDrag.sx, dy);
+      if (!wtabDrag.torn && (dy > 34 || dist > 52)) {
+        wtabDrag.torn = true;
+        if (tearGhost) {
+          tearGhost.textContent = `↗ 松手拆出独立窗口：${wtabDrag.tab.label}`;
+          tearGhost.classList.remove("hidden");
+        }
+      }
+      if (wtabDrag.torn && tearGhost) {
+        tearGhost.style.left = `${e.clientX}px`;
+        tearGhost.style.top = `${e.clientY + 26}px`;
+      }
+    });
+
+    const finishWtabDrag = (e) => {
+      if (!wtabDrag) return;
+      const d = wtabDrag;
+      wtabDrag = null;
+      try { linkTabList.releasePointerCapture(d.pointerId); } catch {}
+      if (tearGhost) tearGhost.classList.add("hidden");
+      if (d.torn) {
+        d.tabEl._justTorn = true;
+        setTimeout(() => { d.tabEl._justTorn = false; }, 120);
+        const dropPos = {
+          x: (window.screenX || 0) + e.clientX - 420,
+          y: (window.screenY || 0) + e.clientY - 24,
+        };
+        tearOutWorkspaceTab(d.tab, dropPos);
+      }
+    };
+    linkTabList.addEventListener("pointerup", finishWtabDrag);
+    linkTabList.addEventListener("pointercancel", finishWtabDrag);
+  }
+
+  if (linkTabAddBtn && linkTabAddMenu) {
+    linkTabAddBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = linkTabAddMenu.classList.contains("hidden");
+      closePopovers();
+      if (!willOpen) {
+        linkTabAddMenu.classList.add("hidden");
+        return;
+      }
+      const nodes = getRdpCapableNodes();
+      let html = nodes.map((n) => {
+        const st = n.rdpOnline ? "就绪" : (n.online ? "待连" : "离线");
+        return `<button type="button" class="link-tab-add-item" data-add-rdp-node="${esc(n.id)}"><span>🖥 远控 ${esc(n.name || n.id)}</span><span style="opacity:0.65;font-size:11px;">${st}</span></button>`;
+      }).join("");
+      html += `<button type="button" class="link-tab-add-item" data-add-new-chat="1"><span>💬 新开独立对话窗口</span><span style="opacity:0.65;font-size:11px;">↗</span></button>`;
+      linkTabAddMenu.innerHTML = html;
+      linkTabAddMenu.classList.remove("hidden");
+    });
+
+    linkTabAddMenu.addEventListener("click", (e) => {
+      const nodeBtn = e.target.closest("[data-add-rdp-node]");
+      if (nodeBtn) {
+        linkTabAddMenu.classList.add("hidden");
+        open(nodeBtn.dataset.addRdpNode, { display: 0, standalone: state.standalone });
+        return;
+      }
+      if (e.target.closest("[data-add-new-chat]")) {
+        linkTabAddMenu.classList.add("hidden");
+        openDetachedChatWindow();
+      }
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#link-tab-add-wrap")) linkTabAddMenu.classList.add("hidden");
+    });
+  }
+
+  // 顶部精简桌面端远控工具按钮绑定
+  document.querySelectorAll("[data-rdp-bar-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.rdpBarPreset;
+      const mirror = overlay.querySelector(`[data-rdp-preset="${p}"]`);
+      if (mirror) mirror.click();
+    });
+  });
+  if (barAudioBtn) barAudioBtn.addEventListener("click", () => audioBtn.click());
+  if (barPrivacyBtn) barPrivacyBtn.addEventListener("click", () => privacyBtn.click());
+  if (barFilesBtn) barFilesBtn.addEventListener("click", (e) => { e.stopPropagation(); filesBtn.click(); });
+  if (barClipBtn) barClipBtn.addEventListener("click", (e) => { e.stopPropagation(); clipBtn.click(); });
+  if (barAnnotateBtn) barAnnotateBtn.addEventListener("click", () => annotateBtn.click());
+  if (barMoreBtn) barMoreBtn.addEventListener("click", (e) => { e.stopPropagation(); deviceBtn.click(); });
+  if (barFullscreenBtn) barFullscreenBtn.addEventListener("click", () => fullscreenBtn && fullscreenBtn.click());
+
+  window.addEventListener("resize", () => {
+    if (state.open && !state.pipMode) applyViewportTransform();
+    if (state.desktopTabsReady) {
+      const show = isDesktopViewport();
+      document.body.classList.toggle("has-desktop-tabs", show);
+      if (linkTabbar) linkTabbar.classList.toggle("hidden", !show);
+    }
+  });
+
+  window.MeshPilotRDP = { open, close, initDesktopTabs };
 })();

@@ -10,6 +10,30 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+  <!-- 桌面端浏览器式统一多标签栏（对话 + 各远控显示器均作为标签页，支持向下拖出独立原生窗口；手机端隐藏） -->
+  <div id="link-tabbar" class="link-tabbar hidden" role="tablist" aria-label="工作台标签页">
+    <div id="link-tab-list" class="link-tab-list"></div>
+    <div id="link-tab-add-wrap" class="link-tab-add-wrap">
+      <button id="link-tab-add-btn" class="link-tab-add" type="button" title="新建远控或对话标签页">＋</button>
+      <div id="link-tab-add-menu" class="link-tab-add-menu hidden"></div>
+    </div>
+    <div id="link-tab-rdp-tools" class="link-tab-rdp-tools hidden">
+      <div class="rdp-seg rdp-bar-seg" role="group" aria-label="画质档位">
+        <button type="button" class="rdp-seg-btn" data-rdp-bar-preset="eco" title="960p 省流模式">省流</button>
+        <button type="button" class="rdp-seg-btn active" data-rdp-bar-preset="balanced" title="1280p 均衡高帧">均衡</button>
+        <button type="button" class="rdp-seg-btn" data-rdp-bar-preset="hd" title="1600p 高清高帧">高清</button>
+      </div>
+      <span id="rdp-bar-stats" class="rdp-bar-stats" title="实时帧率与带宽">连接中</span>
+      <button id="rdp-bar-audio" class="rdp-bar-btn" type="button" title="开启/静音远端电脑声音">🔇</button>
+      <button id="rdp-bar-privacy" class="rdp-bar-btn" type="button" title="隐私黑屏模式（远端物理屏纯黑防窥）">🕶️</button>
+      <button id="rdp-bar-files" class="rdp-bar-btn" type="button" title="文件传输与 Windows↔Mac 跨机直传">📁</button>
+      <button id="rdp-bar-clip" class="rdp-bar-btn" type="button" title="双向剪贴板同步">📋</button>
+      <button id="rdp-bar-annotate" class="rdp-bar-btn rdp-bar-accent" type="button" title="标点/圈选当前画面发给 AI">✨ 问AI</button>
+      <button id="rdp-bar-more" class="rdp-bar-btn" type="button" title="编码、P2P、⌘/Ctrl 映射、1:1 原尺寸与暂停">⚙</button>
+      <button id="rdp-bar-fullscreen" class="rdp-bar-btn" type="button" title="全屏模式">⛶</button>
+    </div>
+  </div>
+
   <!-- 登录页 -->
   <div id="login-view" class="login-screen hidden">
     <div class="login-card">
@@ -459,6 +483,8 @@
             <button id="rdp-codec-jpeg" class="rdp-btn" type="button">JPEG 脏瓦片</button>
             <button id="rdp-p2p-retry" class="rdp-btn" type="button">⚡ 重试 P2P 打洞</button>
             <button id="rdp-keymap-btn" class="rdp-btn desktop-only hidden" type="button" title="用 Windows 键盘控制 Mac 时，将左 Ctrl 自动映射为 Mac Command (⌘)">⌘/Ctrl 映射：开</button>
+            <button id="rdp-pop-scale-btn" class="rdp-btn desktop-only" type="button" title="切换自适应铺满 / 1:1 原始像素">画面：自适应</button>
+            <button id="rdp-pop-pause-btn" class="rdp-btn desktop-only" type="button" title="暂停/恢复视频流（暂停时 0 流量）">暂停画面</button>
           </div>
         </div>
         <div class="rdp-pop-foot">

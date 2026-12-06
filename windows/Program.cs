@@ -378,6 +378,16 @@ internal sealed class HubForm : Form
                     try { File.WriteAllText(ThemeFile, dark ? "dark" : "light", Encoding.UTF8); } catch { }
                     BeginInvoke(() => ApplyTitleBarTheme(dark));
                 }
+                else if (msg != null && msg.StartsWith("popout:", StringComparison.Ordinal))
+                {
+                    var rawUrl = msg.Substring("popout:".Length).Trim();
+                    if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var popUri) &&
+                        Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
+                        string.Equals(popUri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase))
+                    {
+                        BeginInvoke(() => OpenDetachedRdpWindow(popUri, env));
+                    }
+                }
             };
             _webView.CoreWebView2.NewWindowRequested += (_, e) =>
             {
@@ -387,7 +397,9 @@ internal sealed class HubForm : Form
                     e.Handled = true;
                     if (Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
                         string.Equals(uri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase) &&
-                        uri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase))
+                        (uri.Query.Contains("detached=1", StringComparison.OrdinalIgnoreCase) ||
+                         uri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase) ||
+                         uri.Query.Contains("mode=chat", StringComparison.OrdinalIgnoreCase)))
                     {
                         BeginInvoke(() => OpenDetachedRdpWindow(uri, env));
                     }
@@ -411,29 +423,58 @@ internal sealed class HubForm : Form
         }
     }
 
-    // 拆出原生独立远程桌面窗口（复用同一 WebView2 登录 Cookie，无浏览器地址栏，可与对话窗自由并排摆放）
+    private static int ParseQueryInt(string query, string key, int fallback)
+    {
+        if (string.IsNullOrEmpty(query)) return fallback;
+        var q = query.TrimStart('?');
+        foreach (var pair in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = pair.Split('=', 2);
+            if (kv.Length == 2 && string.Equals(kv[0], key, StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(Uri.UnescapeDataString(kv[1]), out var val))
+            {
+                return val;
+            }
+        }
+        return fallback;
+    }
+
+    // 拆出原生独立窗口（对话或远控标签页均可拖出，复用同一 WebView2 登录 Cookie，绝不弹外部浏览器）
     private async void OpenDetachedRdpWindow(Uri uri, CoreWebView2Environment env)
     {
+        bool isChat = uri.Query.Contains("mode=chat", StringComparison.OrdinalIgnoreCase);
+        int reqW = Math.Clamp(ParseQueryInt(uri.Query, "ww", 1280), 780, 2200);
+        int reqH = Math.Clamp(ParseQueryInt(uri.Query, "wh", 820), 500, 1400);
+        int reqX = ParseQueryInt(uri.Query, "wx", int.MinValue);
+        int reqY = ParseQueryInt(uri.Query, "wy", int.MinValue);
+
         var popup = new Form
         {
-            Text = "Link 远控",
-            Width = 1280,
-            Height = 820,
+            Text = isChat ? "Link · 对话" : "Link 远控",
+            Width = reqW,
+            Height = reqH,
             MinimumSize = new Size(760, 480),
-            StartPosition = FormStartPosition.CenterScreen,
-            BackColor = Color.FromArgb(7, 9, 14),
+            StartPosition = (reqX != int.MinValue && reqY != int.MinValue) ? FormStartPosition.Manual : FormStartPosition.CenterScreen,
+            BackColor = isChat ? (_isDarkTheme ? Color.FromArgb(15, 17, 23) : Color.White) : Color.FromArgb(7, 9, 14),
             Icon = this.Icon,
         };
+        if (reqX != int.MinValue && reqY != int.MinValue)
+        {
+            var wa = Screen.FromPoint(new Point(reqX, reqY)).WorkingArea;
+            var cx = Math.Clamp(reqX, wa.Left, Math.Max(wa.Left, wa.Right - Math.Min(reqW, wa.Width)));
+            var cy = Math.Clamp(reqY, wa.Top, Math.Max(wa.Top, wa.Bottom - Math.Min(reqH, wa.Height)));
+            popup.Location = new Point(cx, cy);
+        }
         popup.HandleCreated += (_, _) =>
         {
-            int dark = 1;
+            int dark = (isChat && !_isDarkTheme) ? 0 : 1;
             _ = DwmSetWindowAttribute(popup.Handle, 20, ref dark, Marshal.SizeOf<int>());
             _ = DwmSetWindowAttribute(popup.Handle, 19, ref dark, Marshal.SizeOf<int>());
         };
         var childView = new WebView2
         {
             Dock = DockStyle.Fill,
-            DefaultBackgroundColor = Color.FromArgb(7, 9, 14),
+            DefaultBackgroundColor = popup.BackColor,
         };
         popup.Controls.Add(childView);
         popup.Show();
@@ -454,6 +495,20 @@ internal sealed class HubForm : Form
             {
                 if (!popup.IsDisposed) popup.Close();
             };
+            childView.CoreWebView2.WebMessageReceived += (_, e) =>
+            {
+                var msg = e.TryGetWebMessageAsString();
+                if (msg != null && msg.StartsWith("popout:", StringComparison.Ordinal))
+                {
+                    var rawUrl = msg.Substring("popout:".Length).Trim();
+                    if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var nextUri) &&
+                        Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
+                        string.Equals(nextUri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase))
+                    {
+                        BeginInvoke(() => OpenDetachedRdpWindow(nextUri, env));
+                    }
+                }
+            };
             childView.CoreWebView2.NewWindowRequested += (_, e) =>
             {
                 if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var nextUri) &&
@@ -462,7 +517,9 @@ internal sealed class HubForm : Form
                     e.Handled = true;
                     if (Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
                         string.Equals(nextUri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase) &&
-                        nextUri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase))
+                        (nextUri.Query.Contains("detached=1", StringComparison.OrdinalIgnoreCase) ||
+                         nextUri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase) ||
+                         nextUri.Query.Contains("mode=chat", StringComparison.OrdinalIgnoreCase)))
                     {
                         BeginInvoke(() => OpenDetachedRdpWindow(nextUri, env));
                     }
