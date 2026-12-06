@@ -583,6 +583,8 @@ func main() {
 		handleWebSocket(w, r, brain, frontendVersion)
 	}))
 	mux.HandleFunc("GET /hub/api/rdp/info", auth.RequireAuth(rdp.HandleInfo))
+	mux.HandleFunc("GET /hub/api/rdp/clipboard", auth.RequireAuth(rdp.HandleClipboard))
+	mux.HandleFunc("POST /hub/api/rdp/clipboard", auth.RequireAuth(rdp.HandleClipboard))
 	mux.HandleFunc("GET /hub/api/rdp/ws", auth.RequireAuth(rdp.HandleWebSocket))
 	mux.HandleFunc("GET /hub/api/events", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)

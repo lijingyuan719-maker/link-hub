@@ -29,6 +29,11 @@ internal static class Program
     private static long _lastInputTick;
     private static string _authToken = "";
     private static ImageCodecInfo? _jpegCodec;
+    // 复用全屏与缩放位图缓冲，避免 4K 屏幕每帧分配释放 33MB 内存拖慢帧率
+    private static Bitmap? _cachedRawBmp;
+    private static Graphics? _cachedRawG;
+    private static Bitmap? _cachedScaledBmp;
+    private static Graphics? _cachedScaledG;
 
     [STAThread]
     private static int Main(string[] args)
@@ -220,6 +225,12 @@ internal static class Program
                 return;
             }
 
+            if (path == "/rdp/clipboard")
+            {
+                await HandleClipboardAsync(req, resp);
+                return;
+            }
+
             await WriteJsonAsync(resp, 404, new { error = "not_found" });
         }
         catch (Exception ex)
@@ -272,12 +283,11 @@ internal static class Program
                 return;
             }
 
-            // 收到键鼠输入时缩短等待间隔，提升点击响应速度
-            int sleepMs = (int)Math.Min(remain, 55);
+            // 收到键鼠输入时缩短等待间隔，提升点击响应速度与高帧率上限
+            int sleepMs = (int)Math.Min(remain, 24);
             if (InputWakeEvent.WaitOne(sleepMs))
             {
-                // 稍微等待 20ms 让目标窗口完成重绘
-                await Task.Delay(20);
+                await Task.Delay(12);
             }
         }
 
@@ -285,6 +295,36 @@ internal static class Program
         resp.ContentType = "application/octet-stream";
         resp.ContentLength64 = packet.Length;
         await resp.OutputStream.WriteAsync(packet, 0, packet.Length);
+    }
+
+    private static Bitmap EnsureRawBitmap(int w, int h, out Graphics g)
+    {
+        if (_cachedRawBmp == null || _cachedRawBmp.Width != w || _cachedRawBmp.Height != h || _cachedRawG == null)
+        {
+            _cachedRawG?.Dispose();
+            _cachedRawBmp?.Dispose();
+            _cachedRawBmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            _cachedRawG = Graphics.FromImage(_cachedRawBmp);
+        }
+        g = _cachedRawG;
+        return _cachedRawBmp;
+    }
+
+    private static Bitmap EnsureScaledBitmap(int w, int h, out Graphics g)
+    {
+        if (_cachedScaledBmp == null || _cachedScaledBmp.Width != w || _cachedScaledBmp.Height != h || _cachedScaledG == null)
+        {
+            _cachedScaledG?.Dispose();
+            _cachedScaledBmp?.Dispose();
+            _cachedScaledBmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            _cachedScaledG = Graphics.FromImage(_cachedScaledBmp);
+            _cachedScaledG.CompositingMode = CompositingMode.SourceCopy;
+            _cachedScaledG.CompositingQuality = CompositingQuality.HighSpeed;
+            _cachedScaledG.InterpolationMode = InterpolationMode.Bilinear;
+            _cachedScaledG.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+        }
+        g = _cachedScaledG;
+        return _cachedScaledBmp;
     }
 
     private static byte[]? CaptureAndDiff(RdpSessionState session, int displayIdx, int maxW, int quality, bool forceKeyframe)
@@ -304,28 +344,17 @@ internal static class Program
 
         lock (CaptureLock)
         {
-            using var rawBmp = new Bitmap(srcW, srcH, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(rawBmp))
-            {
-                g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
-                DrawWindowsCursor(g, bounds.X, bounds.Y);
-            }
+            var rawBmp = EnsureRawBitmap(srcW, srcH, out var g);
+            g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+            DrawWindowsCursor(g, bounds.X, bounds.Y);
 
             Bitmap workBmp = rawBmp;
-            Bitmap? scaledBmp = null;
             if (dstW != srcW || dstH != srcH)
             {
-                scaledBmp = new Bitmap(dstW, dstH, PixelFormat.Format32bppArgb);
-                using var sg = Graphics.FromImage(scaledBmp);
-                sg.CompositingMode = CompositingMode.SourceCopy;
-                sg.CompositingQuality = CompositingQuality.HighSpeed;
-                sg.InterpolationMode = InterpolationMode.Bilinear;
-                sg.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                workBmp = EnsureScaledBitmap(dstW, dstH, out var sg);
                 sg.DrawImage(rawBmp, 0, 0, dstW, dstH);
-                workBmp = scaledBmp;
             }
 
-            try
             {
                 var hashes = ComputeTileHashes(workBmp, dstW, dstH);
                 bool needKeyframe = forceKeyframe ||
@@ -405,10 +434,6 @@ internal static class Program
                     }
                     return BuildBinaryPacket(2, seq, (ushort)dstW, (ushort)dstH, tiles);
                 }
-            }
-            finally
-            {
-                scaledBmp?.Dispose();
             }
         }
     }
@@ -566,6 +591,9 @@ internal static class Program
             case "combo":
                 InjectCombo(root);
                 break;
+            case "system":
+                HandleSystemAction(root.TryGetProperty("action", out var sa) ? (sa.GetString() ?? "") : "");
+                break;
             default:
                 await WriteJsonAsync(resp, 400, new { error = "unknown_input_type" });
                 return;
@@ -574,6 +602,80 @@ internal static class Program
         Interlocked.Exchange(ref _lastInputTick, Environment.TickCount64);
         InputWakeEvent.Set();
         await WriteJsonAsync(resp, 200, new { ok = true });
+    }
+
+    private static void HandleSystemAction(string action)
+    {
+        switch (action.ToLowerInvariant())
+        {
+            case "lock":
+                Native.LockWorkStation();
+                break;
+            case "desktop":
+                InjectComboTokens(new[] { "win", "d" });
+                break;
+            case "taskmgr":
+                InjectComboTokens(new[] { "ctrl", "shift", "esc" });
+                break;
+        }
+    }
+
+    private static void InjectComboTokens(string[] tokens)
+    {
+        var vks = new List<ushort>();
+        foreach (var s in tokens)
+        {
+            ushort vk = MapComboTokenToVk(s);
+            if (vk != 0) vks.Add(vk);
+        }
+        if (vks.Count == 0) return;
+        var inputs = new List<Native.INPUT>();
+        foreach (var vk in vks) inputs.Add(Native.KeyInput(vk, 0, IsExtendedKey(vk) ? Native.KEYEVENTF_EXTENDEDKEY : 0));
+        for (int i = vks.Count - 1; i >= 0; i--) inputs.Add(Native.KeyInput(vks[i], 0, (IsExtendedKey(vks[i]) ? Native.KEYEVENTF_EXTENDEDKEY : 0) | Native.KEYEVENTF_KEYUP));
+        var arr = inputs.ToArray();
+        Native.SendInput((uint)arr.Length, arr, Marshal.SizeOf<Native.INPUT>());
+    }
+
+    private static async Task HandleClipboardAsync(HttpListenerRequest req, HttpListenerResponse resp)
+    {
+        if (req.HttpMethod == "GET")
+        {
+            string text = RunOnStaThread(() => Clipboard.ContainsText() ? Clipboard.GetText() : "");
+            await WriteJsonAsync(resp, 200, new { ok = true, text });
+            return;
+        }
+        if (req.HttpMethod == "POST")
+        {
+            using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+            string body = await reader.ReadToEndAsync();
+            using var doc = JsonDocument.Parse(body);
+            string text = doc.RootElement.TryGetProperty("text", out var t) ? (t.GetString() ?? "") : "";
+            RunOnStaThread(() =>
+            {
+                if (string.IsNullOrEmpty(text)) Clipboard.Clear();
+                else Clipboard.SetText(text);
+                return true;
+            });
+            await WriteJsonAsync(resp, 200, new { ok = true });
+            return;
+        }
+        await WriteJsonAsync(resp, 405, new { error = "method_not_allowed" });
+    }
+
+    private static T RunOnStaThread<T>(Func<T> func)
+    {
+        T result = default!;
+        Exception? err = null;
+        var t = new Thread(() =>
+        {
+            try { result = func(); }
+            catch (Exception ex) { err = ex; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join(2000);
+        if (err != null) throw err;
+        return result;
     }
 
     private static (int AbsX, int AbsY) MapNormalizedToVirtualDesktop(int displayIdx, double nx, double ny)
@@ -924,6 +1026,9 @@ internal static class Native
 
     [DllImport("user32.dll")]
     public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    [DllImport("user32.dll")]
+    public static extern bool LockWorkStation();
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int nIndex);

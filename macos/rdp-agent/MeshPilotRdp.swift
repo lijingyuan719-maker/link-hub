@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
@@ -281,6 +282,9 @@ final class MeshPilotRdpMac {
         if req.path == "/rdp/input" && req.method == "POST" {
             return handleInput(req)
         }
+        if req.path == "/rdp/clipboard" {
+            return handleClipboard(req)
+        }
         return jsonResponse(404, ["error": "not_found"])
     }
 
@@ -385,8 +389,8 @@ final class MeshPilotRdpMac {
             if remainMs <= 0 {
                 return HTTPResponse(status: 204, contentType: "application/octet-stream", body: Data())
             }
-            if inputWake.wait(ms: min(remainMs, 55)) {
-                usleep(20_000)
+            if inputWake.wait(ms: min(remainMs, 24)) {
+                usleep(12_000)
             }
         }
     }
@@ -617,11 +621,39 @@ final class MeshPilotRdpMac {
             injectUnicodeText((obj["text"] as? String) ?? "")
         case "combo":
             injectCombo(obj)
+        case "system":
+            let act = ((obj["action"] as? String) ?? "").lowercased()
+            if act == "lock" {
+                injectCombo(["keys": ["cmd", "ctrl", "q"]])
+            } else if act == "desktop" {
+                injectCombo(["keys": ["cmd", "f3"]])
+            } else if act == "taskmgr" {
+                injectCombo(["keys": ["cmd", "alt", "esc"]])
+            }
         default:
             return jsonResponse(400, ["error": "unknown_input_type"])
         }
         inputWake.signal()
         return jsonResponse(200, ["ok": true])
+    }
+
+    private func handleClipboard(_ req: HTTPRequest) -> HTTPResponse {
+        if req.method == "GET" {
+            let text = NSPasteboard.general.string(forType: .string) ?? ""
+            return jsonResponse(200, ["ok": true, "text": text])
+        }
+        if req.method == "POST" {
+            guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                return jsonResponse(400, ["error": "invalid_json"])
+            }
+            let text = (obj["text"] as? String) ?? ""
+            NSPasteboard.general.clearContents()
+            if !text.isEmpty {
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+            return jsonResponse(200, ["ok": true])
+        }
+        return jsonResponse(405, ["error": "method_not_allowed"])
     }
 
     private func mapNormalizedPoint(displayIdx: Int, nx: Double, ny: Double) -> CGPoint {

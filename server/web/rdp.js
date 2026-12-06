@@ -8,12 +8,34 @@
 
   const openBtn = $("rdp-open-btn");
   const closeBtn = $("rdp-close-btn");
-  const nodeSelect = $("rdp-node-select");
-  const displaySelect = $("rdp-display-select");
+  const deviceBtn = $("rdp-device-btn");
+  const deviceLabel = $("rdp-device-label");
+  const devicePopover = $("rdp-device-popover");
+  const deviceList = $("rdp-device-list");
+  const displaySection = $("rdp-display-section");
+  const displayList = $("rdp-display-list");
+  const detailStats = $("rdp-detail-stats");
+
+  const clipBtn = $("rdp-clip-btn");
+  const clipPopover = $("rdp-clip-popover");
+  const clipClose = $("rdp-clip-close");
+  const clipTextarea = $("rdp-clip-textarea");
+  const clipPullBtn = $("rdp-clip-pull");
+  const clipPushBtn = $("rdp-clip-push");
+  const clipPasteBtn = $("rdp-clip-paste");
+
+  const signalDot = $("rdp-signal-dot");
+  const miniDot = $("rdp-mini-dot");
+  const miniPill = $("rdp-mini-pill");
+  const miniText = $("rdp-mini-text");
   const statsEl = $("rdp-stats");
+
   const pauseBtn = $("rdp-pause-btn");
+  const scaleBtn = $("rdp-scale-btn");
   const snapAiBtn = $("rdp-snap-ai-btn");
   const fullscreenBtn = $("rdp-fullscreen-btn");
+  const collapseBtn = $("rdp-collapse-btn");
+
   const stage = $("rdp-stage");
   const viewport = $("rdp-viewport");
   const canvas = $("rdp-canvas");
@@ -34,7 +56,12 @@
   const textCloseBtn = $("rdp-text-close-btn");
   const kbdToggleBtn = $("rdp-kbd-toggle-btn");
   const rightClickBtn = $("rdp-right-click-btn");
-  const hotkeyStrip = $("rdp-hotkey-strip");
+  const hotkeyToggleBtn = $("rdp-hotkey-toggle-btn");
+  const hotkeyPanel = $("rdp-hotkey-panel");
+  const hkEdit = $("rdp-hk-edit");
+  const hkNav = $("rdp-hk-nav");
+  const hkSys = $("rdp-hk-sys");
+  const quickKeys = $("rdp-quick-keys");
 
   const state = {
     open: false,
@@ -47,6 +74,8 @@
     preset: localStorage.getItem("meshpilot_rdp_preset") || "balanced",
     paused: false,
     autoPausedByHide: false,
+    hudCollapsed: false,
+    scaleNative: false,
     hasFrame: false,
     streamW: 0,
     streamH: 0,
@@ -55,7 +84,7 @@
     windowBytes: 0,
     windowFrames: 0,
     statsTimer: null,
-    // 缩放与平移（主要用于手机端精准点击）
+    // 缩放与平移
     zoom: 1,
     panX: 0,
     panY: 0,
@@ -71,7 +100,6 @@
     wheelTimer: null,
     wheelLastNx: 0.5,
     wheelLastNy: 0.5,
-    // 解码串行锁，防止弱网乱序覆盖
     decodeChain: Promise.resolve(),
   };
 
@@ -88,10 +116,22 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
+  function esc(s) {
+    return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
   function formatBytes(bytes) {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function setSignalState(mode) {
+    for (const el of [signalDot, miniDot]) {
+      if (!el) continue;
+      el.classList.remove("live", "idle", "paused", "error");
+      if (mode) el.classList.add(mode);
+    }
   }
 
   function getRdpCapableNodes() {
@@ -113,31 +153,69 @@
     return nodes[0] ? nodes[0].id : "win";
   }
 
-  function syncNodeSelector() {
-    const nodes = getRdpCapableNodes();
-    nodeSelect.innerHTML = nodes.map((n) => {
-      const badge = n.rdpOnline ? "● " : (n.online ? "○ " : "✕ ");
-      const sel = n.id === state.nodeId ? "selected" : "";
-      return `<option value="${n.id}" ${sel}>${badge}${n.name || n.id}</option>`;
-    }).join("");
+  function closePopovers() {
+    devicePopover.classList.add("hidden");
+    clipPopover.classList.add("hidden");
   }
 
-  function syncDisplaySelector() {
-    if (!state.displays || state.displays.length <= 1) {
-      displaySelect.classList.add("hidden");
-      return;
-    }
-    displaySelect.classList.remove("hidden");
-    displaySelect.innerHTML = state.displays.map((d) => {
-      const sel = d.id === state.display ? "selected" : "";
-      return `<option value="${d.id}" ${sel}>${d.name || `显示器 ${d.id + 1}`}</option>`;
+  function syncDeviceUI() {
+    const nodes = getRdpCapableNodes();
+    const cur = nodes.find((n) => n.id === state.nodeId);
+    deviceLabel.textContent = cur ? (cur.name || cur.id) : (state.nodeName || state.nodeId || "远程设备");
+
+    deviceList.innerHTML = nodes.map((n) => {
+      const act = n.id === state.nodeId ? "active" : "";
+      const st = n.rdpOnline ? "桌面就绪" : (n.online ? "隧道待连" : "离线");
+      const dotCls = n.rdpOnline ? "live" : (n.online ? "paused" : "error");
+      return `
+        <button type="button" class="rdp-pop-item ${act}" data-rdp-pick-node="${esc(n.id)}">
+          <span style="display:inline-flex;align-items:center;gap:8px;">
+            <span class="rdp-signal-dot ${dotCls}"></span>
+            <span>${esc(n.name || n.id)}</span>
+          </span>
+          <span class="rdp-pop-item-sub">${st}</span>
+        </button>
+      `;
     }).join("");
+
+    if (state.displays && state.displays.length > 1) {
+      displaySection.classList.remove("hidden");
+      displayList.innerHTML = state.displays.map((d) => {
+        const act = d.id === state.display ? "active" : "";
+        return `
+          <button type="button" class="rdp-pop-item ${act}" data-rdp-pick-display="${d.id}">
+            <span>${esc(d.name || `显示器 ${d.id + 1}`)}</span>
+            <span class="rdp-pop-item-sub">${d.primary ? "主屏" : "扩展"}</span>
+          </button>
+        `;
+      }).join("");
+    } else {
+      displaySection.classList.add("hidden");
+    }
   }
 
   function syncPresetButtons() {
     overlay.querySelectorAll("[data-rdp-preset]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.rdpPreset === state.preset);
     });
+  }
+
+  function syncPauseUI() {
+    const pIcon = pauseBtn.querySelector(".rdp-ico-pause");
+    const rIcon = pauseBtn.querySelector(".rdp-ico-play");
+    pauseBtn.classList.toggle("active", state.paused);
+    if (pIcon) pIcon.classList.toggle("hidden", state.paused);
+    if (rIcon) rIcon.classList.toggle("hidden", !state.paused);
+  }
+
+  function syncHudCollapseUI() {
+    overlay.classList.toggle("hud-collapsed", state.hudCollapsed);
+    miniPill.classList.toggle("hidden", !state.hudCollapsed);
+    if (state.hudCollapsed) {
+      closePopovers();
+      hotkeyPanel.classList.add("hidden");
+      hotkeyToggleBtn.classList.remove("active");
+    }
   }
 
   function syncTouchModeUI() {
@@ -156,27 +234,51 @@
   function renderHotkeys() {
     const isMac = state.targetOs === "macos";
     const mod = isMac ? "cmd" : "ctrl";
-    const modLabel = isMac ? "⌘" : "Ctrl";
-    const items = [
-      { label: "Esc", keys: ["esc"] },
-      { label: "Tab", keys: ["tab"] },
-      { label: "回车", keys: ["enter"] },
-      { label: "退格", keys: ["backspace"] },
-      { label: `${modLabel}+C`, keys: [mod, "c"] },
-      { label: `${modLabel}+V`, keys: [mod, "v"] },
-      { label: `${modLabel}+Z`, keys: [mod, "z"] },
-      { label: `${modLabel}+A`, keys: [mod, "a"] },
-      { label: isMac ? "⌘+Tab" : "Alt+Tab", keys: [isMac ? "cmd" : "alt", "tab"] },
-      { label: isMac ? "聚焦搜索" : "Win 键", keys: isMac ? ["cmd", "space"] : ["win"] },
-      { label: "↑", keys: ["up"] },
-      { label: "↓", keys: ["down"] },
-      { label: "←", keys: ["left"] },
-      { label: "→", keys: ["right"] },
+    const modL = isMac ? "⌘" : "Ctrl";
+
+    const editItems = [
+      { label: "Esc", kind: "combo", keys: ["esc"] },
+      { label: "Tab", kind: "combo", keys: ["tab"] },
+      { label: "回车", kind: "combo", keys: ["enter"] },
+      { label: "退格", kind: "combo", keys: ["backspace"] },
+      { label: `${modL}+C`, kind: "combo", keys: [mod, "c"] },
+      { label: `${modL}+V`, kind: "combo", keys: [mod, "v"] },
+      { label: `${modL}+Z`, kind: "combo", keys: [mod, "z"] },
+      { label: `${modL}+A`, kind: "combo", keys: [mod, "a"] },
     ];
-    hotkeyStrip.innerHTML = items.map((it, idx) =>
-      `<button type="button" class="rdp-key-btn" data-hotkey-idx="${idx}">${it.label}</button>`
-    ).join("");
-    hotkeyStrip._items = items;
+    const navItems = [
+      { label: "↑", kind: "combo", keys: ["up"] },
+      { label: "↓", kind: "combo", keys: ["down"] },
+      { label: "←", kind: "combo", keys: ["left"] },
+      { label: "→", kind: "combo", keys: ["right"] },
+      { label: isMac ? "⌘+Tab" : "Alt+Tab", kind: "combo", keys: [isMac ? "cmd" : "alt", "tab"] },
+      { label: isMac ? "聚焦搜索" : "Win 键", kind: "combo", keys: isMac ? ["cmd", "space"] : ["win"] },
+      { label: "F5", kind: "combo", keys: ["f5"] },
+      { label: "F11", kind: "combo", keys: ["f11"] },
+    ];
+    const sysItems = [
+      { label: "显示桌面", kind: "system", action: "desktop" },
+      { label: isMac ? "强制退出" : "任务管理器", kind: "system", action: "taskmgr" },
+      { label: "锁定屏幕", kind: "system", action: "lock", danger: true },
+    ];
+    const pinnedQuick = [
+      { label: "Esc", kind: "combo", keys: ["esc"] },
+      { label: `${modL}+C`, kind: "combo", keys: [mod, "c"] },
+      { label: `${modL}+V`, kind: "combo", keys: [mod, "v"] },
+      { label: isMac ? "⌘+Tab" : "Alt+Tab", kind: "combo", keys: [isMac ? "cmd" : "alt", "tab"] },
+    ];
+
+    const renderGroup = (el, items) => {
+      el.innerHTML = items.map((it, idx) =>
+        `<button type="button" class="rdp-key-btn ${it.danger ? "danger" : ""}" data-hk-idx="${idx}">${esc(it.label)}</button>`
+      ).join("");
+      el._items = items;
+    };
+
+    renderGroup(hkEdit, editItems);
+    renderGroup(hkNav, navItems);
+    renderGroup(hkSys, sysItems);
+    renderGroup(quickKeys, pinnedQuick);
   }
 
   function showStatus(title, desc, opts = {}) {
@@ -201,8 +303,8 @@
     } else {
       const sw = stage.clientWidth || 360;
       const sh = stage.clientHeight || 480;
-      const maxX = (sw * (state.zoom - 1)) / 2 + 80;
-      const maxY = (sh * (state.zoom - 1)) / 2 + 80;
+      const maxX = (sw * (state.zoom - 1)) / 2 + 120;
+      const maxY = (sh * (state.zoom - 1)) / 2 + 120;
       state.panX = clamp(state.panX, -maxX, maxX);
       state.panY = clamp(state.panY, -maxY, maxY);
       viewport.style.transform = `translate3d(${state.panX.toFixed(1)}px, ${state.panY.toFixed(1)}px, 0) scale(${state.zoom.toFixed(3)})`;
@@ -259,7 +361,7 @@
 
   function sendMouseMoveThrottled(nx, ny) {
     const now = performance.now();
-    if (now - state.lastMoveAt < 34) return;
+    if (now - state.lastMoveAt < 28) return;
     state.lastMoveAt = now;
     sendMouse("move", nx, ny);
   }
@@ -270,17 +372,28 @@
     state.windowFrames = 0;
     state.statsTimer = setInterval(() => {
       if (!state.open) return;
+      const totalStr = formatBytes(state.totalBytes);
+      const resStr = state.streamW ? `${state.streamW}×${state.streamH}` : "--";
       if (state.paused) {
-        statsEl.textContent = `已暂停 · 0 KB/s · 总计 ${formatBytes(state.totalBytes)}`;
+        statsEl.textContent = "已暂停";
+        miniText.textContent = "已暂停";
+        detailStats.textContent = `${resStr} · 已暂停 · 累计 ${totalStr}`;
+        setSignalState("paused");
         state.windowBytes = 0;
         state.windowFrames = 0;
         return;
       }
       const kbps = (state.windowBytes / 1024).toFixed(state.windowBytes < 10240 ? 1 : 0);
       if (state.windowFrames === 0 && state.hasFrame) {
-        statsEl.textContent = `静止省流 · 0 KB/s · 总计 ${formatBytes(state.totalBytes)}`;
-      } else {
-        statsEl.textContent = `${state.windowFrames} fps · ${kbps} KB/s · ${formatBytes(state.totalBytes)}`;
+        statsEl.textContent = "静止 0 KB/s";
+        miniText.textContent = "静止省流";
+        detailStats.textContent = `${resStr} · 静止零流量 · 累计 ${totalStr}`;
+        setSignalState("idle");
+      } else if (state.hasFrame) {
+        statsEl.textContent = `${state.windowFrames}fps · ${kbps}KB/s`;
+        miniText.textContent = `${state.windowFrames} fps`;
+        detailStats.textContent = `${resStr} · ${state.windowFrames} fps · ${kbps} KB/s · 累计 ${totalStr}`;
+        setSignalState("live");
       }
       state.windowBytes = 0;
       state.windowFrames = 0;
@@ -354,6 +467,7 @@
       if (!state.hasFrame) {
         state.hasFrame = true;
         hideStatus();
+        setSignalState("live");
         syncTouchModeUI();
       }
       state.totalBytes += arrayBuf.byteLength;
@@ -370,12 +484,13 @@
     state.hasFrame = false;
     state.paused = false;
     state.autoPausedByHide = false;
-    pauseBtn.textContent = "暂停";
-    pauseBtn.classList.remove("active");
-    syncNodeSelector();
+    syncPauseUI();
+    syncDeviceUI();
     syncPresetButtons();
-    showStatus("正在建立远程桌面通道...", "采用脏瓦片差分编码，画面静止时不消耗流量", { loading: true });
-    statsEl.textContent = "连接中...";
+    setSignalState("");
+    showStatus("正在建立远程桌面通道...", "脏瓦片差分 + 动态渐进清晰，静止画面零流量", { loading: true });
+    statsEl.textContent = "连接中";
+    miniText.textContent = "连接中";
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/hub/api/rdp/ws?node=${encodeURIComponent(state.nodeId)}&preset=${encodeURIComponent(state.preset)}&display=${state.display}`;
@@ -401,7 +516,7 @@
           state.targetOs = msg.os || "windows";
           state.displays = Array.isArray(msg.displays) ? msg.displays : [];
           state.display = typeof msg.display === "number" ? msg.display : 0;
-          syncDisplaySelector();
+          syncDeviceUI();
           renderHotkeys();
           if (msg.permissions && msg.permissions.screenRecording && !msg.permissions.accessibility) {
             toast("提示：目标电脑仅授权了屏幕画面，尚未开启辅助功能（暂仅可观看，无法点击输入）", "info");
@@ -410,6 +525,8 @@
           const title = msg.code === "permission_denied" ? "需要系统授权" : "无法连接远程桌面";
           showStatus(title, msg.message || "连接已断开", { loading: false, retry: true });
           statsEl.textContent = "未连接";
+          miniText.textContent = "未连接";
+          setSignalState("error");
         } else if (msg.type === "rdp.toast" && msg.message) {
           toast(msg.message, msg.level || "info");
         }
@@ -419,7 +536,8 @@
     ws.onerror = () => {
       if (ws !== state.ws) return;
       showStatus("远程桌面连接异常", "请确认目标电脑在线且网络通畅后重试", { loading: false, retry: true });
-      statsEl.textContent = "连接中断";
+      statsEl.textContent = "异常";
+      setSignalState("error");
     };
 
     ws.onclose = () => {
@@ -427,6 +545,7 @@
       if (state.open && statusCard.classList.contains("hidden")) {
         showStatus("远程桌面通道已断开", "点击下方按钮可重新建立连接", { loading: false, retry: true });
         statsEl.textContent = "已断开";
+        setSignalState("error");
       }
     };
   }
@@ -438,11 +557,18 @@
     state.zoom = 1;
     state.panX = 0;
     state.panY = 0;
+    state.hudCollapsed = false;
+    state.scaleNative = false;
     state.rightClickArmed = false;
     state.open = true;
 
-    overlay.classList.remove("hidden");
+    overlay.classList.remove("hidden", "scale-native");
     document.body.classList.add("rdp-active");
+    closePopovers();
+    hotkeyPanel.classList.add("hidden");
+    hotkeyToggleBtn.classList.remove("active");
+    textBar.classList.add("hidden");
+    syncHudCollapseUI();
     applyViewportTransform();
     syncTouchModeUI();
     renderHotkeys();
@@ -455,7 +581,9 @@
     state.open = false;
     disconnectWS();
     stopStatsTimer();
+    closePopovers();
     textBar.classList.add("hidden");
+    hotkeyPanel.classList.add("hidden");
     if (document.fullscreenElement === overlay) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -463,28 +591,104 @@
     document.body.classList.remove("rdp-active");
   }
 
-  // ==================== 顶栏与工具栏交互 ====================
+  // ==================== 顶部悬浮毛玻璃 HUD 交互 ====================
 
-  if (openBtn) {
-    openBtn.addEventListener("click", () => open());
-  }
+  if (openBtn) openBtn.addEventListener("click", () => open());
   closeBtn.addEventListener("click", close);
   retryBtn.addEventListener("click", connect);
 
-  nodeSelect.addEventListener("change", () => {
-    state.nodeId = nodeSelect.value;
-    state.display = 0;
-    state.zoom = 1;
-    state.panX = 0;
-    state.panY = 0;
-    applyViewportTransform();
-    connect();
+  deviceBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const wasHidden = devicePopover.classList.contains("hidden");
+    closePopovers();
+    if (wasHidden) {
+      syncDeviceUI();
+      devicePopover.classList.remove("hidden");
+    }
   });
 
-  displaySelect.addEventListener("change", () => {
-    state.display = parseInt(displaySelect.value, 10) || 0;
-    sendWS({ type: "config", display: state.display, requestKeyframe: true });
+  devicePopover.addEventListener("click", (e) => {
+    const nodeBtn = e.target.closest("[data-rdp-pick-node]");
+    if (nodeBtn) {
+      const nextId = nodeBtn.dataset.rdpPickNode;
+      closePopovers();
+      if (nextId && nextId !== state.nodeId) {
+        state.nodeId = nextId;
+        state.display = 0;
+        state.zoom = 1;
+        state.panX = 0;
+        state.panY = 0;
+        applyViewportTransform();
+        connect();
+      }
+      return;
+    }
+    const dispBtn = e.target.closest("[data-rdp-pick-display]");
+    if (dispBtn) {
+      const nextDisp = parseInt(dispBtn.dataset.rdpPickDisplay, 10) || 0;
+      closePopovers();
+      if (nextDisp !== state.display) {
+        state.display = nextDisp;
+        syncDeviceUI();
+        sendWS({ type: "config", display: state.display, requestKeyframe: true });
+      }
+    }
   });
+
+  // 双向剪贴板浮层
+  clipBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const wasHidden = clipPopover.classList.contains("hidden");
+    closePopovers();
+    if (wasHidden) {
+      clipPopover.classList.remove("hidden");
+      setTimeout(() => clipTextarea.focus(), 40);
+    }
+  });
+  clipClose.addEventListener("click", () => clipPopover.classList.add("hidden"));
+
+  async function pullRemoteClipboard() {
+    try {
+      const res = await fetch(`/hub/api/rdp/clipboard?node=${encodeURIComponent(state.nodeId)}`, { credentials: "same-origin" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "读取失败");
+      clipTextarea.value = data.text || "";
+      if (data.text && navigator.clipboard?.writeText) {
+        try { await navigator.clipboard.writeText(data.text); } catch {}
+      }
+      toast(data.text ? "已读取远端剪贴板并同步到本机" : "远端剪贴板当前为空", "success");
+    } catch (err) {
+      toast(err.message || "读取远端剪贴板失败", "error");
+    }
+  }
+
+  async function pushRemoteClipboard(alsoPaste) {
+    const text = clipTextarea.value;
+    try {
+      const res = await fetch(`/hub/api/rdp/clipboard?node=${encodeURIComponent(state.nodeId)}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "写入失败");
+      if (alsoPaste) {
+        const mod = state.targetOs === "macos" ? "cmd" : "ctrl";
+        sendWS({ type: "combo", keys: [mod, "v"] });
+        clipPopover.classList.add("hidden");
+        toast("已写入远端剪贴板并触发粘贴", "success");
+      } else {
+        toast("已写入远端电脑剪贴板", "success");
+      }
+    } catch (err) {
+      toast(err.message || "写入远端剪贴板失败", "error");
+    }
+  }
+
+  clipPullBtn.addEventListener("click", pullRemoteClipboard);
+  clipPushBtn.addEventListener("click", () => pushRemoteClipboard(false));
+  clipPasteBtn.addEventListener("click", () => pushRemoteClipboard(true));
 
   overlay.querySelectorAll("[data-rdp-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -500,9 +704,51 @@
   pauseBtn.addEventListener("click", () => {
     state.paused = !state.paused;
     state.autoPausedByHide = false;
-    pauseBtn.textContent = state.paused ? "恢复" : "暂停";
-    pauseBtn.classList.toggle("active", state.paused);
+    syncPauseUI();
     sendWS({ type: "config", paused: state.paused, requestKeyframe: !state.paused });
+  });
+
+  scaleBtn.addEventListener("click", () => {
+    state.scaleNative = !state.scaleNative;
+    overlay.classList.toggle("scale-native", state.scaleNative);
+    scaleBtn.classList.toggle("active", state.scaleNative);
+    toast(state.scaleNative ? "已切换为 1:1 原始像素视图" : "已切换为自适应铺满视图", "info");
+  });
+
+  collapseBtn.addEventListener("click", () => {
+    state.hudCollapsed = true;
+    syncHudCollapseUI();
+  });
+
+  // 可拖动迷你悬浮球（拖动挪位，单击展开 HUD）
+  let miniDrag = null;
+  miniPill.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+    const r = miniPill.getBoundingClientRect();
+    miniDrag = { sx: e.clientX, sy: e.clientY, left: r.left, top: r.top, moved: false };
+    try { miniPill.setPointerCapture(e.pointerId); } catch {}
+  });
+  miniPill.addEventListener("pointermove", (e) => {
+    if (!miniDrag) return;
+    const dx = e.clientX - miniDrag.sx;
+    const dy = e.clientY - miniDrag.sy;
+    if (!miniDrag.moved && Math.hypot(dx, dy) > 6) miniDrag.moved = true;
+    if (!miniDrag.moved) return;
+    const nx = clamp(miniDrag.left + dx, 8, window.innerWidth - miniPill.offsetWidth - 8);
+    const ny = clamp(miniDrag.top + dy, 8, window.innerHeight - miniPill.offsetHeight - 8);
+    miniPill.style.left = `${nx}px`;
+    miniPill.style.top = `${ny}px`;
+    miniPill.style.right = "auto";
+  });
+  miniPill.addEventListener("pointerup", (e) => {
+    if (!miniDrag) return;
+    const wasMoved = miniDrag.moved;
+    miniDrag = null;
+    try { miniPill.releasePointerCapture(e.pointerId); } catch {}
+    if (!wasMoved) {
+      state.hudCollapsed = false;
+      syncHudCollapseUI();
+    }
   });
 
   resetZoomBtn.addEventListener("click", () => {
@@ -539,7 +785,8 @@
     }, "image/png");
   });
 
-  // 触控模式切换 & 右键 & 文本直输
+  // ==================== 底部胶囊：触控模式、快捷键抽屉、文本直输 ====================
+
   overlay.querySelectorAll("[data-rdp-touch]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.touchMode = btn.dataset.rdpTouch || "direct";
@@ -562,6 +809,30 @@
     }
   });
 
+  hotkeyToggleBtn.addEventListener("click", () => {
+    const nextShow = hotkeyPanel.classList.contains("hidden");
+    hotkeyPanel.classList.toggle("hidden", !nextShow);
+    hotkeyToggleBtn.classList.toggle("active", nextShow);
+    if (nextShow) textBar.classList.add("hidden");
+  });
+
+  function bindHotkeyContainer(el) {
+    el.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-hk-idx]");
+      if (!btn) return;
+      const it = el._items?.[Number(btn.dataset.hkIdx)];
+      if (!it) return;
+      if (it.kind === "system") {
+        sendWS({ type: "system", action: it.action });
+        toast(`已发送系统指令：${it.label}`, "info");
+      } else {
+        sendWS({ type: "combo", keys: it.keys });
+      }
+      navigator.vibrate?.(10);
+    });
+  }
+  [hkEdit, hkNav, hkSys, quickKeys].forEach(bindHotkeyContainer);
+
   function sendTextBarContent(withEnter) {
     const val = textInput.value;
     if (val) {
@@ -576,6 +847,8 @@
   kbdToggleBtn.addEventListener("click", () => {
     const hidden = textBar.classList.toggle("hidden");
     if (!hidden) {
+      hotkeyPanel.classList.add("hidden");
+      hotkeyToggleBtn.classList.remove("active");
       setTimeout(() => textInput.focus(), 40);
     }
   });
@@ -596,13 +869,9 @@
     }
   });
 
-  hotkeyStrip.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-hotkey-idx]");
-    if (!btn) return;
-    const item = hotkeyStrip._items?.[Number(btn.dataset.hotkeyIdx)];
-    if (!item) return;
-    sendWS({ type: "combo", keys: item.keys });
-    navigator.vibrate?.(10);
+  // 点击舞台空白处关闭悬浮弹层
+  stage.addEventListener("pointerdown", () => {
+    closePopovers();
   });
 
   // ==================== 桌面端键鼠精准透传 ====================
@@ -625,6 +894,7 @@
   canvas.addEventListener("pointerdown", (e) => {
     if (e.pointerType !== "mouse" || !state.hasFrame) return;
     e.preventDefault();
+    closePopovers();
     stage.focus();
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (!pt) return;
@@ -659,11 +929,10 @@
         state.wheelAccY = 0;
         state.wheelTimer = null;
         sendMouse("wheel", state.wheelLastNx, state.wheelLastNy, { deltaX: dx, deltaY: dy });
-      }, 40);
+      }, 32);
     }
   }, { passive: false });
 
-  // 键盘事件拦截：焦点不在文本输入栏或下拉框时直接发给远端电脑
   window.addEventListener("keydown", (e) => {
     if (!state.open || !state.hasFrame) return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
@@ -704,7 +973,8 @@
 
   stage.addEventListener("touchstart", (e) => {
     if (!state.open || !state.hasFrame) return;
-    if (e.target.closest("button, select, input")) return;
+    if (e.target.closest("button, select, input, textarea")) return;
+    closePopovers();
     e.preventDefault();
 
     if (e.touches.length === 1) {
@@ -779,13 +1049,11 @@
           updateVirtualCursorPos();
           sendMouseMoveThrottled(state.cursorX, state.cursorY);
         }
-      } else if (state.zoom > 1.05) {
-        // 放大状态下：单指平滑拖动画布平移，方便够到屏幕角落
+      } else if (state.zoom > 1.05 || state.scaleNative) {
         state.panX += stepX;
         state.panY += stepY;
         applyViewportTransform();
       } else {
-        // 100% 视图下：单指拖动转为远端鼠标左键拖拽
         const pt = clientPointToNormalized(t.clientX, t.clientY);
         if (pt) {
           if (!touchState.draggingRemote) {
@@ -810,14 +1078,12 @@
       }
 
       if (state.touchMode === "trackpad" && Math.abs(distRatio - 1) < 0.16) {
-        // 触控板模式下双指上下滑 -> 远端滚轮滚动
         const scrollStep = touchState.lastMidY - midY;
         touchState.lastMidY = midY;
         if (Math.abs(scrollStep) > 3) {
           sendMouse("wheel", state.cursorX, state.cursorY, { deltaX: 0, deltaY: scrollStep * 3.2 });
         }
       } else {
-        // 双指捏合缩放 + 平移
         state.zoom = clamp(touchState.startZoom * distRatio, 1, 4);
         state.panX = touchState.startPanX + midDeltaX;
         state.panY = touchState.startPanY + midDeltaY;
@@ -859,7 +1125,6 @@
         }
       }
     } else if (touchState.mode === "pinch" && !touchState.moved && Date.now() - touchState.startTime < 260) {
-      // 双指轻点 -> 右键
       if (state.touchMode === "trackpad") {
         sendMouse("click", state.cursorX, state.cursorY, { button: "right" });
       } else {
@@ -881,7 +1146,7 @@
     touchState = null;
   });
 
-  // 切到后台自动暂停采集（零流量），切回前台自动恢复
+  // 切后台自动零流量暂停
   document.addEventListener("visibilitychange", () => {
     if (!state.open) return;
     if (document.visibilityState === "hidden") {
