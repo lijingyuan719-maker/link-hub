@@ -1219,23 +1219,216 @@ func triggerSystemPermissionPrompts(target: String = "all") -> (screen: Bool, ac
     return (screenGranted, axGranted, scNote)
 }
 
+// 原生权限引导窗口代理：在完整 NSApplication.run() 事件循环中触发 ScreenCaptureKit 与辅助功能授权，
+// 避免在主线程阻塞或无窗口上下文被 macOS 静默拒绝对话框
+final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
+    private let target: String
+    private var window: NSWindow?
+    private let screenLabel = NSTextField(labelWithString: "")
+    private let axLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "正在向 macOS 注册 LinkRDP 权限请求...")
+    private var timer: Timer?
+
+    init(target: String) {
+        self.target = target
+        super.init()
+    }
+
+    private func logMsg(_ msg: String) {
+        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(msg)\n"
+        fputs(line, stdout)
+        fflush(stdout)
+        let path = "/tmp/linkrdp_perm_gui.log"
+        if let data = line.data(using: .utf8) {
+            if FileManager.default.fileExists(atPath: path), let fh = FileHandle(forWritingAtPath: path) {
+                fh.seekToEndOfFile()
+                fh.write(data)
+                fh.closeFile()
+            } else {
+                try? data.write(to: URL(fileURLWithPath: path))
+            }
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 230),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "LinkRDP 权限初始化"
+        win.center()
+        win.level = .floating
+
+        let root = NSView(frame: win.contentView!.bounds)
+
+        let title = NSTextField(labelWithString: "LinkRDP 远程桌面一次性授权")
+        title.font = .boldSystemFont(ofSize: 16)
+        title.frame = NSRect(x: 24, y: 184, width: 412, height: 24)
+        root.addSubview(title)
+
+        screenLabel.font = .systemFont(ofSize: 13)
+        screenLabel.frame = NSRect(x: 24, y: 146, width: 412, height: 22)
+        root.addSubview(screenLabel)
+
+        axLabel.font = .systemFont(ofSize: 13)
+        axLabel.frame = NSRect(x: 24, y: 118, width: 412, height: 22)
+        root.addSubview(axLabel)
+
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.frame = NSRect(x: 24, y: 74, width: 412, height: 34)
+        statusLabel.maximumNumberOfLines = 2
+        root.addSubview(statusLabel)
+
+        let btnReq = NSButton(title: "一键请求两项授权", target: self, action: #selector(triggerAgain))
+        btnReq.bezelStyle = .rounded
+        btnReq.keyEquivalent = "\r"
+        btnReq.frame = NSRect(x: 24, y: 24, width: 136, height: 32)
+        root.addSubview(btnReq)
+
+        let btnScreen = NSButton(title: "录屏与系统录音", target: self, action: #selector(openScreenPane))
+        btnScreen.bezelStyle = .rounded
+        btnScreen.frame = NSRect(x: 170, y: 24, width: 132, height: 32)
+        root.addSubview(btnScreen)
+
+        let btnAx = NSButton(title: "辅助功能", target: self, action: #selector(openAxPane))
+        btnAx.bezelStyle = .rounded
+        btnAx.frame = NSRect(x: 312, y: 24, width: 124, height: 32)
+        root.addSubview(btnAx)
+
+        win.contentView = root
+        win.makeKeyAndOrderFront(nil)
+        self.window = win
+        NSApp.activate(ignoringOtherApps: true)
+        refreshStatus()
+
+        // 监听系统解锁事件：若当前处于锁屏状态，解锁瞬间自动重新触发系统授权弹窗
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(onScreenUnlocked),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil
+        )
+
+        if !isScreenLockedNow() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.requestPermissionsLive()
+            }
+        } else {
+            statusLabel.stringValue = "检测到 Mac 当前已锁屏，解锁后将自动弹出系统授权提示。"
+            logMsg("screen_locked_waiting_for_unlock")
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.refreshStatus()
+        }
+    }
+
+    private func isScreenLockedNow() -> Bool {
+        guard let d = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let locked = d["CGSSessionScreenIsLocked"] as? Int else {
+            return false
+        }
+        return locked != 0
+    }
+
+    @objc private func onScreenUnlocked() {
+        logMsg("screen_unlocked_auto_trigger")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            self?.requestPermissionsLive()
+        }
+    }
+
+    @objc private func triggerAgain() {
+        requestPermissionsLive()
+    }
+
+    private func requestPermissionsLive() {
+        let hasScreen = CGPreflightScreenCaptureAccess()
+        let hasAx = AXIsProcessTrusted()
+        logMsg("start_live target=\(target) preflight_screen=\(hasScreen) preflight_ax=\(hasAx)")
+
+        if (target == "all" || target == "accessibility") && !hasAx {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            let axRes = AXIsProcessTrustedWithOptions(opts)
+            let postRes = CGRequestPostEventAccess()
+            var focused: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &focused)
+            logMsg("ax_requested trusted=\(axRes) postEvent=\(postRes)")
+        }
+
+        if (target == "all" || target == "screen") && !hasScreen {
+            let cgRes = CGRequestScreenCaptureAccess()
+            logMsg("cg_request_screen=\(cgRes)")
+            let t0 = Date()
+            Task {
+                do {
+                    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    await MainActor.run {
+                        self.logMsg("sc_shareable_ok displays=\(content.displays.count) elapsed_ms=\(ms)")
+                        self.refreshStatus()
+                    }
+                } catch {
+                    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                    await MainActor.run {
+                        self.logMsg("sc_shareable_err elapsed_ms=\(ms) err=\(error)")
+                        self.statusLabel.stringValue = "已向系统提交权限请求，请在系统设置中将 LinkRDP 开关拨为开启。"
+                        self.refreshStatus()
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshStatus() {
+        let s = CGPreflightScreenCaptureAccess()
+        let a = AXIsProcessTrusted()
+        screenLabel.stringValue = s ? "1. 录屏与系统录音：✅ 已开启" : "1. 录屏与系统录音：⏳ 待开启（勾选 LinkRDP）"
+        axLabel.stringValue = a ? "2. 辅助功能：✅ 已开启" : "2. 辅助功能：⏳ 待开启（勾选 LinkRDP）"
+        if s && a {
+            statusLabel.stringValue = "✅ 两项权限已全部就绪，3 秒后自动关闭此窗口。"
+            timer?.invalidate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    @objc private func openScreenPane() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openAxPane() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return true
+    }
+}
+
 // 独立权限引导模式：通过 `open -n /Applications/LinkRDP.app --args --request-permissions` 运行，
-// 借助 LaunchServices 完整 App 上下文将 LinkRDP 自动注册进系统隐私列表。
+// 在真实 AppKit 窗口与主事件循环中触发系统原生授权弹窗，并将 LinkRDP 写入隐私列表。
 if CommandLine.arguments.contains("--request-permissions") {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    app.finishLaunching()
     let targetArg: String
     if let idx = CommandLine.arguments.firstIndex(of: "--target"), idx + 1 < CommandLine.arguments.count {
         targetArg = CommandLine.arguments[idx + 1]
     } else {
         targetArg = "all"
     }
-    let res = triggerSystemPermissionPrompts(target: targetArg)
-    print("LinkRDP permission prompt result: screen=\(res.screen) ax=\(res.accessibility) sc=\(res.scNote)")
-    // 短暂保留 App 生命周期，确保系统弹窗与 TCC 列表完成登记后优雅退出
-    let holdSec = Double(ProcessInfo.processInfo.environment["LINK_PROMPT_HOLD_SEC"] ?? "3") ?? 3
-    RunLoop.main.run(until: Date().addingTimeInterval(holdSec))
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = PermissionPromptAppDelegate(target: targetArg)
+    app.delegate = delegate
+    app.run()
     exit(0)
 }
 
