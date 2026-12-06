@@ -1361,6 +1361,7 @@ final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if (target == "all" || target == "screen") && !hasScreen {
+            _ = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             let cgRes = CGRequestScreenCaptureAccess()
             logMsg("cg_request_screen=\(cgRes)")
             let t0 = Date()
@@ -1376,7 +1377,7 @@ final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
                     let ms = Int(Date().timeIntervalSince(t0) * 1000)
                     await MainActor.run {
                         self.logMsg("sc_shareable_err elapsed_ms=\(ms) err=\(error)")
-                        self.statusLabel.stringValue = "已向系统提交权限请求，请在系统设置中将 LinkRDP 开关拨为开启。"
+                        self.statusLabel.stringValue = "若列表未自动出现 LinkRDP，请直接从右侧 Finder 把高亮的 LinkRDP 拖进列表即可。"
                         self.refreshStatus()
                     }
                 }

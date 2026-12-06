@@ -203,13 +203,19 @@ class MainActivity : Activity() {
                         .flatten()
                         .filter { it.isNotBlank() }
                     if (cookies.isNotEmpty()) {
-                        val cm = CookieManager.getInstance()
                         val latch = CountDownLatch(cookies.size)
-                        for (cookieStr in cookies) {
-                            cm.setCookie(hubUrl, cookieStr) { latch.countDown() }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) {
+                                repeat(cookies.size) { latch.countDown() }
+                                return@runOnUiThread
+                            }
+                            val cm = CookieManager.getInstance()
+                            for (cookieStr in cookies) {
+                                cm.setCookie(hubUrl, cookieStr) { latch.countDown() }
+                            }
+                            cm.flush()
                         }
                         latch.await(2, TimeUnit.SECONDS)
-                        cm.flush()
                     }
                 }
             } catch (e: Exception) {

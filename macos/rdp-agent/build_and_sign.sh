@@ -71,6 +71,8 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
   <string>APPL</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>LinkRDP 需要屏幕录制权限以提供远程桌面画面采集。</string>
   <key>LSUIElement</key>
