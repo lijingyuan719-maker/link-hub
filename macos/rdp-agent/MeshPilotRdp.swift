@@ -55,6 +55,15 @@ final class MeshPilotRdpMac {
     private let sessionsLock = NSLock()
     private var sessions: [String: RdpSessionState] = [:]
     private let captureLock = NSLock()
+    private let inputLock = NSLock()
+    private let eventSource = CGEventSource(stateID: .hidSystemState)
+    private var mouseButtonsMask: Int = 0
+    private var lastMousePos: CGPoint?
+    private var lastClickTime: TimeInterval = 0
+    private var lastClickPos: CGPoint = .zero
+    private var lastClickBtn: String = ""
+    private var lastClickCount: Int64 = 0
+    private var heldKeyFlags = CGEventFlags()
     private let inputWake = InputWakeSignal()
     private var privacyWindows: [NSWindow] = []
     private var privacyActive = false
@@ -939,45 +948,159 @@ final class MeshPilotRdpMac {
     }
 
     private func injectMouse(_ obj: [String: Any]) {
-        let displayIdx = (obj["display"] as? Int) ?? 0
+        inputLock.lock()
+        defer { inputLock.unlock() }
+
         let action = (obj["action"] as? String) ?? "move"
+        if action == "release_all" {
+            let pt = lastMousePos ?? (CGEvent(source: nil)?.location ?? .zero)
+            if (mouseButtonsMask & 1) != 0 {
+                CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            if (mouseButtonsMask & 2) != 0 {
+                CGEvent(mouseEventSource: eventSource, mouseType: .rightMouseUp, mouseCursorPosition: pt, mouseButton: .right)?.post(tap: .cghidEventTap)
+            }
+            if (mouseButtonsMask & 4) != 0 {
+                CGEvent(mouseEventSource: eventSource, mouseType: .otherMouseUp, mouseCursorPosition: pt, mouseButton: .center)?.post(tap: .cghidEventTap)
+            }
+            mouseButtonsMask = 0
+            if !heldKeyFlags.isEmpty {
+                heldKeyFlags = CGEventFlags()
+                for vk: CGKeyCode in [55, 56, 58, 59] {
+                    if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: false) {
+                        ev.type = .flagsChanged
+                        ev.flags = CGEventFlags()
+                        ev.post(tap: .cghidEventTap)
+                    }
+                }
+            }
+            return
+        }
+
+        let displayIdx = (obj["display"] as? Int) ?? 0
         let button = (obj["button"] as? String) ?? "left"
         let nx = (obj["x"] as? Double) ?? 0.5
         let ny = (obj["y"] as? Double) ?? 0.5
         let pt = mapNormalizedPoint(displayIdx: displayIdx, nx: nx, ny: ny)
 
+        let prevPt = lastMousePos ?? pt
+        let dx = Int64(round(pt.x - prevPt.x))
+        let dy = Int64(round(pt.y - prevPt.y))
+        lastMousePos = pt
+
+        // 结合显式修饰键（Shift+点击 / Cmd+拖动 等）与常驻修饰键状态
+        var evFlags = heldKeyFlags
+        if let ctrl = obj["ctrl"] as? Bool { if ctrl { evFlags.insert(.maskControl) } else { evFlags.remove(.maskControl) } }
+        if let alt = obj["alt"] as? Bool { if alt { evFlags.insert(.maskAlternate) } else { evFlags.remove(.maskAlternate) } }
+        if let shift = obj["shift"] as? Bool { if shift { evFlags.insert(.maskShift) } else { evFlags.remove(.maskShift) } }
+        if let meta = obj["meta"] as? Bool { if meta { evFlags.insert(.maskCommand) } else { evFlags.remove(.maskCommand) } }
+
+        let btnBit: Int = (button == "right") ? 2 : ((button == "middle") ? 4 : 1)
         let cgBtn: CGMouseButton = (button == "right") ? .right : ((button == "middle") ? .center : .left)
         let downType: CGEventType = (button == "right") ? .rightMouseDown : ((button == "middle") ? .otherMouseDown : .leftMouseDown)
         let upType: CGEventType = (button == "right") ? .rightMouseUp : ((button == "middle") ? .otherMouseUp : .leftMouseUp)
 
         switch action {
         case "move":
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            // 若前端随包上报真实 buttons 掩码，则与本地按键状态对齐，防止异常丢包导致卡住或断拖
+            if let mask = obj["buttons"] as? Int {
+                mouseButtonsMask = mask & 7
+            }
+            let moveType: CGEventType
+            let moveBtn: CGMouseButton
+            if (mouseButtonsMask & 1) != 0 {
+                moveType = .leftMouseDragged
+                moveBtn = .left
+            } else if (mouseButtonsMask & 2) != 0 {
+                moveType = .rightMouseDragged
+                moveBtn = .right
+            } else if (mouseButtonsMask & 4) != 0 {
+                moveType = .otherMouseDragged
+                moveBtn = .center
+            } else {
+                moveType = .mouseMoved
+                moveBtn = .left
+            }
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: moveType, mouseCursorPosition: pt, mouseButton: moveBtn) {
+                ev.flags = evFlags
+                ev.setIntegerValueField(.mouseEventDeltaX, value: dx)
+                ev.setIntegerValueField(.mouseEventDeltaY, value: dy)
+                ev.post(tap: .cghidEventTap)
+            }
         case "down":
-            CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+            // 按下前仅在无按键按住且位置跳变时先对齐一次光标，确保命中标题栏/按钮精确像素
+            if mouseButtonsMask == 0 && (abs(dx) > 1 || abs(dy) > 1) {
+                if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                    mv.flags = evFlags
+                    mv.post(tap: .cghidEventTap)
+                }
+            }
+            mouseButtonsMask |= btnBit
+            let now = Date().timeIntervalSince1970
+            if now - lastClickTime < 0.48 && button == lastClickBtn && hypot(pt.x - lastClickPos.x, pt.y - lastClickPos.y) <= 6.0 {
+                lastClickCount = min(3, lastClickCount + 1)
+            } else {
+                lastClickCount = 1
+            }
+            lastClickTime = now
+            lastClickPos = pt
+            lastClickBtn = button
+
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                ev.flags = evFlags
+                ev.setIntegerValueField(.mouseEventClickState, value: lastClickCount)
+                ev.post(tap: .cghidEventTap)
+            }
         case "up":
-            CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+            mouseButtonsMask &= ~btnBit
+            if let ev = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                ev.flags = evFlags
+                ev.setIntegerValueField(.mouseEventClickState, value: max(1, lastClickCount))
+                ev.post(tap: .cghidEventTap)
+            }
         case "click":
-            CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
-            CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+            if mouseButtonsMask == 0 {
+                if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                    mv.flags = evFlags
+                    mv.post(tap: .cghidEventTap)
+                }
+            }
+            for t in [downType, upType] {
+                if let ev = CGEvent(mouseEventSource: eventSource, mouseType: t, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                    ev.flags = evFlags
+                    ev.setIntegerValueField(.mouseEventClickState, value: 1)
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
         case "dblclick":
+            if mouseButtonsMask == 0 {
+                if let mv = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                    mv.flags = evFlags
+                    mv.post(tap: .cghidEventTap)
+                }
+            }
             for clickState: Int64 in [1, 2] {
-                if let d = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                if let d = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                    d.flags = evFlags
                     d.setIntegerValueField(.mouseEventClickState, value: clickState)
                     d.post(tap: .cghidEventTap)
                 }
-                if let u = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                if let u = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                    u.flags = evFlags
                     u.setIntegerValueField(.mouseEventClickState, value: clickState)
                     u.post(tap: .cghidEventTap)
                 }
             }
         case "wheel":
-            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-            let dy = (obj["deltaY"] as? Double) ?? 0
-            let dx = (obj["deltaX"] as? Double) ?? 0
-            let sy = Int32(max(-120, min(120, Int(round(-dy * 0.45)))))
-            let sx = Int32(max(-120, min(120, Int(round(-dx * 0.45)))))
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: sy, wheel2: sx, wheel3: 0) {
+            if mouseButtonsMask == 0 {
+                CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            let wdy = (obj["deltaY"] as? Double) ?? 0
+            let wdx = (obj["deltaX"] as? Double) ?? 0
+            let sy = Int32(max(-160, min(160, Int(round(-wdy * 0.65)))))
+            let sx = Int32(max(-160, min(160, Int(round(-wdx * 0.65)))))
+            if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2, wheel1: sy, wheel2: sx, wheel3: 0) {
+                ev.flags = evFlags
                 ev.post(tap: .cghidEventTap)
             }
         default:
@@ -985,7 +1108,20 @@ final class MeshPilotRdpMac {
         }
     }
 
+    private func modifierFlagForCode(_ code: String) -> CGEventFlags? {
+        switch code {
+        case "ControlLeft", "ControlRight": return .maskControl
+        case "ShiftLeft", "ShiftRight": return .maskShift
+        case "AltLeft", "AltRight": return .maskAlternate
+        case "MetaLeft", "MetaRight": return .maskCommand
+        default: return nil
+        }
+    }
+
     private func injectKey(_ obj: [String: Any]) {
+        inputLock.lock()
+        defer { inputLock.unlock() }
+
         let action = (obj["action"] as? String) ?? "tap"
         let key = (obj["key"] as? String) ?? ""
         let code = (obj["code"] as? String) ?? ""
@@ -994,12 +1130,33 @@ final class MeshPilotRdpMac {
         let shift = (obj["shift"] as? Bool) ?? false
         let meta = (obj["meta"] as? Bool) ?? false
 
-        if action == "tap" && !ctrl && !alt && !meta && key.count == 1, let scalar = key.unicodeScalars.first, scalar.value >= 32 {
+        // 独立修饰键必须通过 .flagsChanged 注入，才能触发 Shift+拖动 / Option 菜单 / Cmd+点击
+        if let modFlag = modifierFlagForCode(code), let vk = mapMacKeyCode(code: code, key: key) {
+            if action == "down" {
+                heldKeyFlags.insert(modFlag)
+            } else if action == "up" {
+                heldKeyFlags.remove(modFlag)
+            }
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: action != "up") {
+                ev.type = .flagsChanged
+                ev.flags = heldKeyFlags
+                ev.post(tap: .cghidEventTap)
+            }
+            return
+        }
+
+        // 非 ASCII 字符（如中文/全角标点）且无功能修饰键时走 Unicode 注入
+        if action == "tap" && !ctrl && !alt && !meta && key.count == 1, let scalar = key.unicodeScalars.first, scalar.value > 127 {
             injectUnicodeText(key)
             return
         }
 
-        guard let vk = mapMacKeyCode(code: code, key: key) else { return }
+        guard let vk = mapMacKeyCode(code: code, key: key) else {
+            if action == "tap" && !ctrl && !alt && !meta && key.count == 1 {
+                injectUnicodeText(key)
+            }
+            return
+        }
         var flags = CGEventFlags()
         if ctrl { flags.insert(.maskControl) }
         if alt { flags.insert(.maskAlternate) }
@@ -1007,13 +1164,13 @@ final class MeshPilotRdpMac {
         if meta { flags.insert(.maskCommand) }
 
         if action == "down" || action == "tap" {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: true) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: true) {
                 ev.flags = flags
                 ev.post(tap: .cghidEventTap)
             }
         }
         if action == "up" || action == "tap" {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+            if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: vk, keyDown: false) {
                 ev.flags = flags
                 ev.post(tap: .cghidEventTap)
             }
@@ -1115,10 +1272,32 @@ final class MeshPilotRdpMac {
         case "Period": return 47
         case "Slash": return 44
         case "Backquote": return 50
-        case "ControlLeft", "ControlRight": return 59
-        case "ShiftLeft", "ShiftRight": return 56
-        case "AltLeft", "AltRight": return 58
-        case "MetaLeft", "MetaRight": return 55
+        case "IntlBackslash": return 10
+        case "CapsLock": return 57
+        case "Numpad0": return 82
+        case "Numpad1": return 83
+        case "Numpad2": return 84
+        case "Numpad3": return 85
+        case "Numpad4": return 86
+        case "Numpad5": return 87
+        case "Numpad6": return 88
+        case "Numpad7": return 89
+        case "Numpad8": return 91
+        case "Numpad9": return 92
+        case "NumpadDecimal": return 65
+        case "NumpadMultiply": return 67
+        case "NumpadAdd": return 69
+        case "NumpadDivide": return 75
+        case "NumpadEnter": return 76
+        case "NumpadSubtract": return 78
+        case "ControlLeft": return 59
+        case "ControlRight": return 62
+        case "ShiftLeft": return 56
+        case "ShiftRight": return 60
+        case "AltLeft": return 58
+        case "AltRight": return 61
+        case "MetaLeft": return 55
+        case "MetaRight": return 54
         default: return nil
         }
     }

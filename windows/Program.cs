@@ -385,7 +385,16 @@ internal sealed class HubForm : Form
                     (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
                 {
                     e.Handled = true;
-                    Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                    if (Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
+                        string.Equals(uri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                        uri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        BeginInvoke(() => OpenDetachedRdpWindow(uri, env));
+                    }
+                    else
+                    {
+                        Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                    }
                 }
             };
             _webView.CoreWebView2.NavigationCompleted += (_, args) =>
@@ -399,6 +408,75 @@ internal sealed class HubForm : Form
         catch (Exception ex)
         {
             MessageBox.Show($"初始化 WebView2 失败：{ex.Message}", "Link", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    // 拆出原生独立远程桌面窗口（复用同一 WebView2 登录 Cookie，无浏览器地址栏，可与对话窗自由并排摆放）
+    private async void OpenDetachedRdpWindow(Uri uri, CoreWebView2Environment env)
+    {
+        var popup = new Form
+        {
+            Text = "Link 远控",
+            Width = 1280,
+            Height = 820,
+            MinimumSize = new Size(760, 480),
+            StartPosition = FormStartPosition.CenterScreen,
+            BackColor = Color.FromArgb(7, 9, 14),
+            Icon = this.Icon,
+        };
+        popup.HandleCreated += (_, _) =>
+        {
+            int dark = 1;
+            _ = DwmSetWindowAttribute(popup.Handle, 20, ref dark, Marshal.SizeOf<int>());
+            _ = DwmSetWindowAttribute(popup.Handle, 19, ref dark, Marshal.SizeOf<int>());
+        };
+        var childView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            DefaultBackgroundColor = Color.FromArgb(7, 9, 14),
+        };
+        popup.Controls.Add(childView);
+        popup.Show();
+        try
+        {
+            await childView.EnsureCoreWebView2Async(env);
+            childView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            childView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
+            childView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
+            childView.CoreWebView2.DocumentTitleChanged += (_, _) =>
+            {
+                if (!popup.IsDisposed && !string.IsNullOrWhiteSpace(childView.CoreWebView2.DocumentTitle))
+                {
+                    popup.Text = childView.CoreWebView2.DocumentTitle;
+                }
+            };
+            childView.CoreWebView2.WindowCloseRequested += (_, _) =>
+            {
+                if (!popup.IsDisposed) popup.Close();
+            };
+            childView.CoreWebView2.NewWindowRequested += (_, e) =>
+            {
+                if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var nextUri) &&
+                    (nextUri.Scheme == Uri.UriSchemeHttp || nextUri.Scheme == Uri.UriSchemeHttps))
+                {
+                    e.Handled = true;
+                    if (Uri.TryCreate(_hubUrl, UriKind.Absolute, out var hubUri) &&
+                        string.Equals(nextUri.Host, hubUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                        nextUri.Query.Contains("mode=rdp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        BeginInvoke(() => OpenDetachedRdpWindow(nextUri, env));
+                    }
+                    else
+                    {
+                        Process.Start(new ProcessStartInfo(nextUri.AbsoluteUri) { UseShellExecute = true });
+                    }
+                }
+            };
+            childView.Source = uri;
+        }
+        catch
+        {
+            if (!popup.IsDisposed) popup.Close();
         }
     }
 

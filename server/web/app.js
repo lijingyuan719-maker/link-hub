@@ -3928,12 +3928,35 @@
 
   initNativeDesktopChrome();
 
+  const urlParams = new URLSearchParams(location.search);
+  const isStandaloneRdp = urlParams.get("mode") === "rdp";
+  if (isStandaloneRdp) {
+    document.body.classList.add("rdp-standalone");
+  }
+
   (async () => {
     try {
       const res = await fetch("/hub/api/auth/me", { credentials: "same-origin" }).then((r) => r.json());
       if (res.authenticated) {
-        showApp();
-        await loadAll();
+        if (isStandaloneRdp) {
+          state.authenticated = true;
+          loginView.classList.add("hidden");
+          appShell.classList.add("hidden");
+          await loadNodes().catch(() => {});
+          const targetNode = urlParams.get("node") || "";
+          const dispParam = parseInt(urlParams.get("display") || "0", 10);
+          const multiView = urlParams.get("view") === "all";
+          if (window.MeshPilotRDP) {
+            window.MeshPilotRDP.open(targetNode, {
+              display: Number.isFinite(dispParam) && dispParam >= 0 ? dispParam : 0,
+              multiView,
+              standalone: true,
+            });
+          }
+        } else {
+          showApp();
+          await loadAll();
+        }
       } else {
         showLogin();
       }

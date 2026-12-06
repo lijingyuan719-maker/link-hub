@@ -322,6 +322,12 @@
         <div id="rdp-virtual-cursor" class="rdp-virtual-cursor hidden" aria-hidden="true"></div>
       </div>
 
+      <!-- 多显示器同窗并排舞台（桌面端「双屏并排」模式，支持窗口跨屏拖动） -->
+      <div id="rdp-multi-grid" class="rdp-multi-grid hidden"></div>
+
+      <!-- 拖拽分页拆出独立窗口悬浮提示 -->
+      <div id="rdp-tear-ghost" class="rdp-tear-ghost hidden">↗ 松手拆出独立窗口</div>
+
       <!-- 缩放还原悬浮胶囊 -->
       <button id="rdp-reset-zoom-btn" class="rdp-float-chip hidden" type="button">还原 100%</button>
 
@@ -418,6 +424,9 @@
             <svg class="rdp-ico-pause" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
             <svg class="rdp-ico-play hidden" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
           </button>
+          <button id="rdp-popout-btn" class="rdp-icon-btn desktop-only" type="button" title="拆出为独立远控窗口（与对话窗口分开摆放）" aria-label="独立窗口">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
           <button id="rdp-fullscreen-btn" class="rdp-icon-btn desktop-only" type="button" title="全屏模式" aria-label="全屏">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
           </button>
@@ -430,6 +439,9 @@
         </div>
       </div>
 
+      <!-- 桌面端分页式显示器标签栏（点击切换、向下拖出或点 ↗ 拉出独立窗口、或一键双屏并排） -->
+      <div id="rdp-display-tabs" class="rdp-display-tabs desktop-only hidden" role="tablist" aria-label="远端显示器分页"></div>
+
       <!-- 设备、编码与显示器切换毛玻璃浮层 -->
       <div id="rdp-device-popover" class="rdp-popover hidden">
         <div class="rdp-pop-section">
@@ -441,11 +453,12 @@
           <div id="rdp-display-list" class="rdp-pop-list"></div>
         </div>
         <div class="rdp-pop-section">
-          <div class="rdp-pop-title">视频编码与传输</div>
+          <div class="rdp-pop-title">视频编码与交互</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button id="rdp-codec-h264" class="rdp-btn" type="button">H.264 硬件流</button>
             <button id="rdp-codec-jpeg" class="rdp-btn" type="button">JPEG 脏瓦片</button>
             <button id="rdp-p2p-retry" class="rdp-btn" type="button">⚡ 重试 P2P 打洞</button>
+            <button id="rdp-keymap-btn" class="rdp-btn desktop-only hidden" type="button" title="用 Windows 键盘控制 Mac 时，将左 Ctrl 自动映射为 Mac Command (⌘)">⌘/Ctrl 映射：开</button>
           </div>
         </div>
         <div class="rdp-pop-foot">

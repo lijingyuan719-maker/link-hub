@@ -392,7 +392,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	var curStreamCancel context.CancelFunc
 	var audioCancel context.CancelFunc
 
-	// 断开 WebSocket 时自动解除本会话开启的隐私黑屏并停掉音频流，防止锁死物理显示器
+	// 断开 WebSocket 时自动解除本会话开启的隐私黑屏、停掉音频流并释放可能未松开的键鼠按键
 	defer func() {
 		stateMu.Lock()
 		ac := audioCancel
@@ -402,11 +402,12 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if ac != nil {
 			ac()
 		}
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _, _ = p.sendNodeInput(bgCtx, cfg, []byte(`{"type":"mouse","action":"release_all"}`))
 		if shouldRestorePrivacy {
-			bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_, _, _ = p.setNodePrivacy(bgCtx, cfg, false)
-			bgCancel()
 		}
+		bgCancel()
 	}()
 
 	ackCh := make(chan struct{}, 2)
@@ -476,46 +477,61 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	// 独立鼠标移动合并通道 + 有序键鼠输入队列
-	inputQueue := make(chan []byte, 64)
-	var moveMu sync.Mutex
-	var pendingMove []byte
-	moveWake := make(chan struct{}, 1)
-
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
+	// 单通道严格保序键鼠队列（连续同屏 mouse_move 自动尾部合并，绝不与 down/up/key 乱序竞态）
+	type orderedInput struct {
+		payload []byte
+		isMove  bool
+		display int
+		buttons int
+	}
+	var inputMu sync.Mutex
+	var inputBuf []orderedInput
+	inputWake := make(chan struct{}, 1)
+	enqueueInput := func(item orderedInput) {
+		inputMu.Lock()
+		if item.isMove && len(inputBuf) > 0 {
+			last := &inputBuf[len(inputBuf)-1]
+			if last.isMove && last.display == item.display && last.buttons == item.buttons {
+				last.payload = item.payload
+				inputMu.Unlock()
 				return
-			case payload := <-inputQueue:
-				st, body, serr := p.sendNodeInput(ctx, cfg, payload)
-				if serr == nil && st == http.StatusForbidden {
-					var errObj map[string]any
-					if json.Unmarshal([]byte(body), &errObj) == nil {
-						if msg, _ := errObj["message"].(string); msg != "" {
-							_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": msg})
-						}
-					}
-				}
 			}
 		}
-	}()
+		if len(inputBuf) < 128 {
+			inputBuf = append(inputBuf, item)
+		}
+		inputMu.Unlock()
+		select {
+		case inputWake <- struct{}{}:
+		default:
+		}
+	}
 
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-moveWake:
+			case <-inputWake:
 				for {
-					moveMu.Lock()
-					payload := pendingMove
-					pendingMove = nil
-					moveMu.Unlock()
-					if payload == nil {
+					inputMu.Lock()
+					if len(inputBuf) == 0 {
+						inputMu.Unlock()
 						break
 					}
-					_, _, _ = p.sendNodeInput(ctx, cfg, payload)
+					item := inputBuf[0]
+					inputBuf = inputBuf[1:]
+					inputMu.Unlock()
+
+					st, body, serr := p.sendNodeInput(ctx, cfg, item.payload)
+					if serr == nil && st == http.StatusForbidden {
+						var errObj map[string]any
+						if json.Unmarshal([]byte(body), &errObj) == nil {
+							if msg, _ := errObj["message"].(string); msg != "" {
+								_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": msg})
+							}
+						}
+					}
 				}
 			}
 		}
@@ -546,6 +562,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					Preset          string `json:"preset"`
 					Codec           string `json:"codec"`
 					Display         *int   `json:"display"`
+					Buttons         int    `json:"buttons"`
 					Paused          *bool  `json:"paused"`
 					Enabled         *bool  `json:"enabled"`
 					RequestKeyframe bool   `json:"requestKeyframe"`
@@ -620,26 +637,19 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 				case "mouse":
 					cp := append([]byte(nil), data...)
-					if head.Action == "move" {
-						moveMu.Lock()
-						pendingMove = cp
-						moveMu.Unlock()
-						select {
-						case moveWake <- struct{}{}:
-						default:
-						}
-					} else {
-						select {
-						case inputQueue <- cp:
-						default:
-						}
+					dispVal := 0
+					if head.Display != nil {
+						dispVal = *head.Display
 					}
+					enqueueInput(orderedInput{
+						payload: cp,
+						isMove:  head.Action == "move",
+						display: dispVal,
+						buttons: head.Buttons,
+					})
 				case "key", "text", "combo", "system":
 					cp := append([]byte(nil), data...)
-					select {
-					case inputQueue <- cp:
-					default:
-					}
+					enqueueInput(orderedInput{payload: cp})
 				}
 			}
 		}

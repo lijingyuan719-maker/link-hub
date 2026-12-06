@@ -19,6 +19,11 @@
   const codecH264Btn = $("rdp-codec-h264");
   const codecJpegBtn = $("rdp-codec-jpeg");
   const p2pRetryBtn = $("rdp-p2p-retry");
+  const keymapBtn = $("rdp-keymap-btn");
+  const popoutBtn = $("rdp-popout-btn");
+  const displayTabs = $("rdp-display-tabs");
+  const multiGrid = $("rdp-multi-grid");
+  const tearGhost = $("rdp-tear-ghost");
 
   const audioBtn = $("rdp-audio-btn");
   const privacyBtn = $("rdp-privacy-btn");
@@ -100,10 +105,18 @@
   const quickKeys = $("rdp-quick-keys");
 
   const supportsWebCodecs = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
+  const isClientMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  const isDesktopViewport = () => window.innerWidth > 768;
+  const winId = `rdp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const dragChannel = (typeof window.BroadcastChannel === "function") ? new BroadcastChannel("link_rdp_drag") : null;
 
   // ==================== 状态中心 ====================
   const state = {
     open: false,
+    standalone: false,
+    multiView: false,
+    multiVertical: false,
+    multiPanes: [],
     ws: null,
     pc: null,
     dc: null,
@@ -128,6 +141,16 @@
     hasFrame: false,
     streamW: 0,
     streamH: 0,
+    // 键鼠交互增强
+    swapWinCtrlToMacCmd: localStorage.getItem("meshpilot_rdp_swap_ctrl_cmd") !== "0",
+    activeButtons: 0,
+    activeDragDisplay: 0,
+    pendingMove: null,
+    pendingMoveTimer: null,
+    heldKeys: new Map(),
+    rightCtrlHeld: false,
+    peerWindows: new Map(),
+    remoteHandoff: null,
     // 统计
     totalBytes: 0,
     windowBytes: 0,
@@ -261,7 +284,7 @@
     if (state.displays && state.displays.length > 1) {
       displaySection.classList.remove("hidden");
       displayList.innerHTML = state.displays.map((d) => {
-        const act = d.id === state.display ? "active" : "";
+        const act = (!state.multiView && d.id === state.display) ? "active" : "";
         return `
           <button type="button" class="rdp-pop-item ${act}" data-rdp-pick-display="${d.id}">
             <span>${esc(d.name || `显示器 ${d.id + 1}`)}</span>
@@ -272,7 +295,287 @@
     } else {
       displaySection.classList.add("hidden");
     }
+    syncKeymapUI();
+    renderDisplayTabs();
+    updateStandaloneTitle();
     syncTransportBadge();
+  }
+
+  function syncKeymapUI() {
+    if (!keymapBtn) return;
+    const show = isDesktopViewport() && !isClientMac && state.targetOs === "macos";
+    keymapBtn.classList.toggle("hidden", !show);
+    keymapBtn.textContent = state.swapWinCtrlToMacCmd ? "⌘/Ctrl 映射：开" : "⌘/Ctrl 映射：关";
+    keymapBtn.classList.toggle("rdp-btn-accent", state.swapWinCtrlToMacCmd);
+  }
+
+  function updateStandaloneTitle() {
+    if (!state.standalone) return;
+    const dev = state.nodeName || state.nodeId || "远程桌面";
+    if (state.multiView) {
+      document.title = `Link 远控 · ${dev} · 双屏并排`;
+    } else {
+      const disp = (state.displays || []).find((d) => d.id === state.display);
+      const dName = disp ? (disp.primary ? "主显示器" : `显示器 ${disp.id + 1}`) : `显示器 ${state.display + 1}`;
+      document.title = `Link 远控 · ${dev} · ${dName}`;
+    }
+  }
+
+  function openDetachedWindow(nodeId, displayIdx = 0, multiView = false) {
+    const targetNode = nodeId || state.nodeId;
+    const viewQ = multiView ? "&view=all" : "";
+    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}${viewQ}`;
+    const w = Math.min(1440, Math.max(960, Math.round(window.screen.availWidth * 0.72)));
+    const h = Math.min(920, Math.max(640, Math.round(window.screen.availHeight * 0.78)));
+    const offset = ((displayIdx || 0) + 1) * 44;
+    const left = Math.max(20, Math.min(window.screen.availWidth - w - 20, (window.screenX || 60) + offset));
+    const top = Math.max(20, Math.min(window.screen.availHeight - h - 20, (window.screenY || 40) + offset));
+    const name = `link_rdp_${targetNode}_${multiView ? "all" : displayIdx}_${Date.now().toString(36)}`;
+    const popup = window.open(url, name, `popup=yes,width=${w},height=${h},left=${left},top=${top},resizable=yes`);
+    if (!popup) {
+      toast("浏览器拦截了新窗口，请允许本站点弹出窗口后重试", "warn");
+      return false;
+    }
+    try { popup.focus(); } catch {}
+    return true;
+  }
+
+  function renderDisplayTabs() {
+    if (!displayTabs) return;
+    if (!isDesktopViewport() || state.pipMode || !state.open || !state.displays || !state.displays.length) {
+      displayTabs.classList.add("hidden");
+      return;
+    }
+    displayTabs.classList.remove("hidden");
+    const dispHtml = state.displays.map((d) => {
+      const active = !state.multiView && d.id === state.display;
+      const shortName = d.primary ? "主显示器" : `显示器 ${d.id + 1}`;
+      const sizeStr = (d.width && d.height) ? `${d.width}×${d.height}` : "";
+      return `
+        <div class="rdp-dtab ${active ? "active" : ""}" role="tab" data-dtab-display="${d.id}" title="单击切换显示器 · 向下拖出或点 ↗ 拆为独立窗口">
+          <span>🖥 ${esc(shortName)}</span>
+          ${sizeStr ? `<span class="rdp-dtab-sub">${esc(sizeStr)}</span>` : ""}
+          <button type="button" class="rdp-dtab-pop" data-dtab-pop="${d.id}" title="将「${esc(shortName)}」拆出为独立窗口">↗</button>
+        </div>
+      `;
+    }).join("");
+
+    let multiBtns = "";
+    if (state.displays.length > 1) {
+      multiBtns = `
+        <button type="button" class="rdp-dtab rdp-dtab-action ${state.multiView ? "active" : ""}" data-dtab-multi="toggle" title="将全部显示器并排同屏显示，支持把窗口跨屏拖动">⊞ 双屏并排</button>
+      `;
+      if (state.multiView) {
+        multiBtns += `
+          <button type="button" class="rdp-dtab rdp-dtab-action" data-dtab-multi="orient" title="切换左右并排 / 上下排列">${state.multiVertical ? "↕ 上下" : "↔ 左右"}</button>
+        `;
+      }
+    }
+    displayTabs.innerHTML = dispHtml + multiBtns;
+  }
+
+  function teardownMultiPanes() {
+    for (const p of state.multiPanes) {
+      if (p.ws) {
+        try { p.ws.onclose = null; p.ws.onerror = null; p.ws.onmessage = null; p.ws.close(); } catch {}
+      }
+      if (p.decoder) {
+        try { p.decoder.close(); } catch {}
+      }
+    }
+    state.multiPanes = [];
+    if (multiGrid) {
+      multiGrid.innerHTML = "";
+      multiGrid.classList.add("hidden");
+    }
+    viewport.classList.remove("hidden");
+  }
+
+  function createPaneDecoder(pane) {
+    pane.decoder = null;
+    pane.decoderCodecStr = "";
+    pane.decoderWaitingKey = true;
+    pane.decodeChain = Promise.resolve();
+
+    const resetDec = () => {
+      if (pane.decoder) {
+        try { pane.decoder.close(); } catch {}
+        pane.decoder = null;
+      }
+      pane.decoderCodecStr = "";
+      pane.decoderWaitingKey = true;
+    };
+
+    pane.handleBinary = (arrayBuf) => {
+      if (!(arrayBuf instanceof ArrayBuffer) || arrayBuf.byteLength < 16) return;
+      const view = new DataView(arrayBuf);
+      const m0 = view.getUint8(0), m1 = view.getUint8(1);
+      if (m0 === 0x4D && m1 === 0x56 && supportsWebCodecs) {
+        const isKey = (view.getUint8(2) & 1) !== 0;
+        const w = view.getUint16(8, false);
+        const h = view.getUint16(10, false);
+        const tsMs = view.getUint32(12, false);
+        const nalBytes = new Uint8Array(arrayBuf, 16);
+        if (!nalBytes.byteLength) return;
+        if (pane.decoderWaitingKey && !isKey) return;
+        if (isKey) {
+          const codecStr = parseAvcCodecFromAnnexB(nalBytes);
+          if (!pane.decoder || pane.decoder.state !== "configured" || pane.decoderCodecStr !== codecStr) {
+            resetDec();
+            try {
+              const dec = new VideoDecoder({
+                output: (frame) => {
+                  try {
+                    if (!state.open || !state.multiView) return;
+                    const fw = frame.displayWidth || frame.codedWidth || w;
+                    const fh = frame.displayHeight || frame.codedHeight || h;
+                    if (pane.canvas.width !== fw || pane.canvas.height !== fh) {
+                      pane.canvas.width = fw;
+                      pane.canvas.height = fh;
+                    }
+                    pane.ctx.drawImage(frame, 0, 0, fw, fh);
+                    if (!state.hasFrame) {
+                      state.hasFrame = true;
+                      hideStatus();
+                      setSignalState("live");
+                    }
+                    state.windowFrames += 1;
+                  } finally {
+                    frame.close();
+                  }
+                },
+                error: () => { resetDec(); },
+              });
+              dec.configure({ codec: codecStr, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+              pane.decoder = dec;
+              pane.decoderCodecStr = codecStr;
+            } catch {
+              resetDec();
+              return;
+            }
+          }
+          pane.decoderWaitingKey = false;
+        }
+        if (!pane.decoder || pane.decoder.state !== "configured") return;
+        if (pane.decoder.decodeQueueSize > 3 && !isKey) return;
+        try {
+          pane.decoder.decode(new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: tsMs * 1000,
+            data: nalBytes,
+          }));
+          state.totalBytes += arrayBuf.byteLength;
+          state.windowBytes += arrayBuf.byteLength;
+        } catch {
+          pane.decoderWaitingKey = true;
+        }
+      } else if (m0 === 0x4D && m1 === 0x50) {
+        pane.decodeChain = pane.decodeChain.then(async () => {
+          const seq = view.getUint32(4, false);
+          const width = view.getUint16(8, false);
+          const height = view.getUint16(10, false);
+          const tileCount = view.getUint16(12, false);
+          let off = 16;
+          const tiles = [];
+          for (let i = 0; i < tileCount; i++) {
+            if (off + 12 > arrayBuf.byteLength) break;
+            const x = view.getUint16(off, false);
+            const y = view.getUint16(off + 2, false);
+            const tw = view.getUint16(off + 4, false);
+            const th = view.getUint16(off + 6, false);
+            const len = view.getUint32(off + 8, false);
+            off += 12;
+            if (off + len > arrayBuf.byteLength) break;
+            tiles.push({ x, y, w: tw, h: th, blob: new Blob([arrayBuf.slice(off, off + len)], { type: "image/jpeg" }) });
+            off += len;
+          }
+          try {
+            const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
+            if (!state.open || !state.multiView) { bitmaps.forEach((b) => b.close()); return; }
+            if (pane.canvas.width !== width || pane.canvas.height !== height) {
+              pane.canvas.width = width;
+              pane.canvas.height = height;
+            }
+            for (let i = 0; i < bitmaps.length; i++) {
+              pane.ctx.drawImage(bitmaps[i], tiles[i].x, tiles[i].y, tiles[i].w, tiles[i].h);
+              bitmaps[i].close();
+            }
+            if (!state.hasFrame) { state.hasFrame = true; hideStatus(); setSignalState("live"); }
+            state.totalBytes += arrayBuf.byteLength;
+            state.windowBytes += arrayBuf.byteLength;
+            state.windowFrames += 1;
+          } catch {}
+          if (pane.ws && pane.ws.readyState === WebSocket.OPEN) {
+            try { pane.ws.send(JSON.stringify({ type: "ack", seq })); } catch {}
+          }
+        });
+      }
+    };
+  }
+
+  function enterMultiView() {
+    if (!isDesktopViewport() || !state.displays || state.displays.length < 2) return;
+    teardownMultiPanes();
+    state.multiView = true;
+    state.zoom = 1; state.panX = 0; state.panY = 0;
+    applyViewportTransform();
+    viewport.classList.add("hidden");
+    multiGrid.classList.remove("hidden");
+    multiGrid.classList.toggle("vertical", state.multiVertical);
+
+    // 暂停主 WS 的单屏视频流（保留主 WS 负责统一有序键鼠与音频），每个显示器各自开独立硬解画布
+    closeP2P();
+    sendWS({ type: "config", paused: true });
+
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const panePreset = state.preset === "hd" ? "balanced" : state.preset;
+    for (const d of state.displays) {
+      const paneEl = document.createElement("div");
+      paneEl.className = "rdp-screen-pane";
+      paneEl.dataset.paneDisplay = String(d.id);
+
+      const c = document.createElement("canvas");
+      c.addEventListener("contextmenu", (e) => e.preventDefault());
+      const tag = document.createElement("div");
+      tag.className = "rdp-screen-tag";
+      const label = d.primary ? "主显示器" : `显示器 ${d.id + 1}`;
+      tag.innerHTML = `<span>${esc(label)}</span><button type="button" data-pane-pop="${d.id}" title="拆出独立窗">↗</button>`;
+      paneEl.appendChild(c);
+      paneEl.appendChild(tag);
+      multiGrid.appendChild(paneEl);
+
+      const pane = {
+        display: d.id,
+        el: paneEl,
+        canvas: c,
+        ctx: c.getContext("2d", { alpha: false }),
+        ws: null,
+      };
+      createPaneDecoder(pane);
+
+      const u = `${proto}//${location.host}/hub/api/rdp/ws?node=${encodeURIComponent(state.nodeId)}&preset=${encodeURIComponent(panePreset)}&display=${d.id}&codec=${state.activeCodec}`;
+      const pws = new WebSocket(u);
+      pws.binaryType = "arraybuffer";
+      pws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) pane.handleBinary(ev.data);
+      };
+      pane.ws = pws;
+      state.multiPanes.push(pane);
+    }
+    syncDeviceUI();
+    toast("已进入双屏并排模式：可直接按住 Mac 窗口跨屏拖动！", "success");
+  }
+
+  function exitMultiView(targetDisplay = state.display) {
+    if (!state.multiView) return;
+    state.multiView = false;
+    state.display = targetDisplay;
+    teardownMultiPanes();
+    resetH264Decoder();
+    if (!state.paused) {
+      sendWS({ type: "config", paused: false, display: state.display, preset: state.preset, codec: state.activeCodec, requestKeyframe: true });
+    }
+    syncDeviceUI();
   }
 
   function syncPresetButtons() {
@@ -295,6 +598,7 @@
       vkbdPanel.classList.add("hidden");
       vkbdToggleBtn.classList.remove("active");
     }
+    renderDisplayTabs();
   }
 
   function setPipMode(enable) {
@@ -747,10 +1051,36 @@
     sendWS(obj);
   }
 
+  function extractMouseMods(e) {
+    if (!e) return {};
+    const swap = !isClientMac && state.targetOs === "macos" && state.swapWinCtrlToMacCmd;
+    let ctrl = Boolean(e.ctrlKey);
+    let meta = Boolean(e.metaKey);
+    if (swap && ctrl && !state.rightCtrlHeld) {
+      meta = true;
+      ctrl = false;
+    }
+    return { ctrl, alt: Boolean(e.altKey), shift: Boolean(e.shiftKey), meta };
+  }
+
+  function flushPendingMouseMove() {
+    if (state.pendingMoveTimer) {
+      clearTimeout(state.pendingMoveTimer);
+      state.pendingMoveTimer = null;
+    }
+    if (state.pendingMove) {
+      const p = state.pendingMove;
+      state.pendingMove = null;
+      state.lastMoveAt = performance.now();
+      sendControl(p);
+    }
+  }
+
   function sendMouse(action, nx, ny, extra = {}) {
+    const targetDisplay = (typeof extra.display === "number") ? extra.display : state.display;
     sendControl({
       type: "mouse",
-      display: state.display,
+      display: targetDisplay,
       action,
       x: Number(nx.toFixed(4)),
       y: Number(ny.toFixed(4)),
@@ -758,11 +1088,84 @@
     });
   }
 
-  function sendMouseMoveThrottled(nx, ny) {
+  function sendMouseMoveThrottled(nx, ny, extra = {}) {
+    const targetDisplay = (typeof extra.display === "number") ? extra.display : state.display;
+    const payload = {
+      type: "mouse",
+      display: targetDisplay,
+      action: "move",
+      x: Number(nx.toFixed(4)),
+      y: Number(ny.toFixed(4)),
+      ...extra,
+    };
+    // 拖动时提高采样频率至 60Hz (16ms)，普通悬停 42Hz (24ms)，并保底发送尾帧
+    const interval = (extra.buttons && extra.buttons !== 0) ? 16 : 24;
     const now = performance.now();
-    if (now - state.lastMoveAt < 24) return;
-    state.lastMoveAt = now;
-    sendMouse("move", nx, ny);
+    const remain = interval - (now - state.lastMoveAt);
+    if (remain <= 0) {
+      if (state.pendingMoveTimer) {
+        clearTimeout(state.pendingMoveTimer);
+        state.pendingMoveTimer = null;
+      }
+      state.pendingMove = null;
+      state.lastMoveAt = now;
+      sendControl(payload);
+    } else {
+      state.pendingMove = payload;
+      if (!state.pendingMoveTimer) {
+        state.pendingMoveTimer = setTimeout(() => {
+          state.pendingMoveTimer = null;
+          flushPendingMouseMove();
+        }, remain);
+      }
+    }
+  }
+
+  function releaseAllInputs() {
+    flushPendingMouseMove();
+    if (state.activeButtons !== 0 || state.heldKeys.size > 0) {
+      state.activeButtons = 0;
+      state.heldKeys.clear();
+      state.rightCtrlHeld = false;
+      sendControl({ type: "mouse", action: "release_all" });
+    }
+  }
+
+  // 多独立窗口同设备状态广播与跨窗拖动手柄交接
+  function broadcastPeer(msg) {
+    if (!dragChannel) return;
+    try { dragChannel.postMessage({ from: winId, nodeId: state.nodeId, display: state.display, ts: Date.now(), ...msg }); } catch {}
+  }
+
+  function hasSiblingPeerWindow() {
+    const now = Date.now();
+    for (const [id, info] of state.peerWindows.entries()) {
+      if (now - info.ts > 10000) state.peerWindows.delete(id);
+      else if (info.nodeId === state.nodeId) return true;
+    }
+    return false;
+  }
+
+  if (dragChannel) {
+    dragChannel.onmessage = (ev) => {
+      const m = ev.data;
+      if (!m || m.from === winId) return;
+      if (m.type === "hello" || m.type === "alive") {
+        if (m.nodeId) state.peerWindows.set(m.from, { nodeId: m.nodeId, display: m.display, ts: Date.now() });
+        if (m.type === "hello" && state.open && state.nodeId) broadcastPeer({ type: "alive" });
+      } else if (m.type === "bye") {
+        state.peerWindows.delete(m.from);
+      } else if (m.type === "drag_handoff" && state.open && m.nodeId === state.nodeId) {
+        state.remoteHandoff = { buttons: m.buttons || 1, button: m.button || "left", ts: Date.now() };
+      } else if (m.type === "drag_done" && m.nodeId === state.nodeId) {
+        state.remoteHandoff = null;
+        state.activeButtons = 0;
+      }
+    };
+    setInterval(() => {
+      if (state.open && state.nodeId) broadcastPeer({ type: "alive" });
+    }, 4000);
+    window.addEventListener("beforeunload", () => broadcastPeer({ type: "bye" }));
   }
 
   // ==================== 状态条与连接生命周期 ====================
@@ -874,13 +1277,17 @@
           syncDeviceUI();
           syncPrivacyUI();
           renderVirtualKeyboard();
+          if (state.pendingMultiView && state.displays.length > 1 && isDesktopViewport()) {
+            state.pendingMultiView = false;
+            enterMultiView();
+          }
           if (msg.permissions && msg.permissions.screenRecording && !msg.permissions.accessibility) {
             toast("提示：目标电脑仅授权了屏幕画面，尚未开启辅助功能（暂仅可观看，无法点击输入）", "info");
           }
           // 后台静默尝试一次 WebRTC P2P 打洞（完全不影响云端主画面）
-          if (!msg.permissions || msg.permissions.screenRecording !== false) {
+          if (!state.multiView && (!msg.permissions || msg.permissions.screenRecording !== false)) {
             setTimeout(() => {
-              if (state.open && ws === state.ws && !state.p2pActive) attemptP2PDirect(false);
+              if (state.open && !state.multiView && ws === state.ws && !state.p2pActive) attemptP2PDirect(false);
             }, 1200);
           }
         } else if (msg.type === "rdp.audio_state") {
@@ -919,9 +1326,13 @@
     };
   }
 
-  function open(nodeId) {
+  function open(nodeId, opts = {}) {
     state.nodeId = pickDefaultNodeId(nodeId);
-    state.display = 0;
+    state.standalone = Boolean(opts && opts.standalone);
+    state.display = (opts && typeof opts.display === "number" && opts.display >= 0) ? opts.display : 0;
+    state.multiView = false;
+    state.pendingMultiView = Boolean(opts && opts.multiView);
+    teardownMultiPanes();
     state.totalBytes = 0;
     state.zoom = 1;
     state.panX = 0;
@@ -930,12 +1341,16 @@
     state.pipMode = false;
     state.scaleNative = false;
     state.rightClickArmed = false;
+    state.activeButtons = 0;
+    state.heldKeys.clear();
+    state.rightCtrlHeld = false;
     state.open = true;
 
     overlay.classList.remove("hidden", "scale-native", "pip-mode");
     pipBar.classList.add("hidden");
     annotateLayer.classList.add("hidden");
     document.body.classList.add("rdp-active");
+    if (state.standalone) document.body.classList.add("rdp-standalone");
     closePopovers();
     vkbdPanel.classList.add("hidden");
     vkbdToggleBtn.classList.remove("active");
@@ -944,17 +1359,23 @@
     applyViewportTransform();
     syncTouchModeUI();
     renderVirtualKeyboard();
+    broadcastPeer({ type: "hello" });
     connect();
     setTimeout(() => stage.focus(), 60);
   }
 
   function close() {
     if (!state.open) return;
+    releaseAllInputs();
+    broadcastPeer({ type: "bye" });
     if (state.privacyActive) {
       sendWS({ type: "privacy", enabled: false });
       state.privacyActive = false;
     }
     state.open = false;
+    state.multiView = false;
+    state.pendingMultiView = false;
+    teardownMultiPanes();
     closeP2P();
     disconnectWS();
     resetH264Decoder();
@@ -966,6 +1387,14 @@
     setPipMode(false);
     if (document.fullscreenElement === overlay) {
       document.exitFullscreen?.().catch(() => {});
+    }
+    if (state.standalone) {
+      // 独立远控窗口点关闭按钮直接关窗，若浏览器禁止关闭则回到主工作台
+      window.close();
+      setTimeout(() => {
+        if (!window.closed) location.href = "/";
+      }, 150);
+      return;
     }
     overlay.classList.add("hidden");
     document.body.classList.remove("rdp-active");
@@ -1497,8 +1926,11 @@
       if (nextId && nextId !== state.nodeId) {
         state.nodeId = nextId;
         state.display = 0;
+        state.multiView = false;
+        teardownMultiPanes();
         state.zoom = 1; state.panX = 0; state.panY = 0;
         applyViewportTransform();
+        broadcastPeer({ type: "hello" });
         connect();
       }
       return;
@@ -1507,7 +1939,9 @@
     if (db) {
       const nextDisp = parseInt(db.dataset.rdpPickDisplay, 10) || 0;
       closePopovers();
-      if (nextDisp !== state.display) {
+      if (state.multiView) {
+        exitMultiView(nextDisp);
+      } else if (nextDisp !== state.display) {
         state.display = nextDisp;
         resetH264Decoder();
         syncDeviceUI();
@@ -1515,6 +1949,109 @@
       }
     }
   });
+
+  // ⌘/Ctrl 映射开关
+  if (keymapBtn) {
+    keymapBtn.addEventListener("click", () => {
+      state.swapWinCtrlToMacCmd = !state.swapWinCtrlToMacCmd;
+      try { localStorage.setItem("meshpilot_rdp_swap_ctrl_cmd", state.swapWinCtrlToMacCmd ? "1" : "0"); } catch {}
+      syncKeymapUI();
+      toast(state.swapWinCtrlToMacCmd ? "已开启：Windows 左 Ctrl 自动映射为 Mac ⌘ (右 Ctrl 保留为 Control)" : "已关闭：按原始 Ctrl/Meta 键位发送", "info");
+    });
+  }
+
+  // 拆出为独立远控窗口（让远控窗口与 AI 对话窗口彻底分离）
+  if (popoutBtn) {
+    popoutBtn.addEventListener("click", () => {
+      const ok = openDetachedWindow(state.nodeId, state.display, state.multiView);
+      if (ok && !state.standalone) {
+        close();
+        toast("已拆出为独立远控窗口，可与对话窗口自由并排摆放", "success");
+      }
+    });
+  }
+
+  // 桌面端分页式显示器标签栏（点击切换 · 点击 ↗ 拆窗 · 向下/向外拖拽直接拉出独立窗口 · 一键双屏并排）
+  if (displayTabs) {
+    let tabTear = null;
+    displayTabs.addEventListener("click", (e) => {
+      const pop = e.target.closest("[data-dtab-pop]");
+      if (pop) {
+        e.stopPropagation();
+        const did = parseInt(pop.dataset.dtabPop, 10) || 0;
+        openDetachedWindow(state.nodeId, did, false);
+        return;
+      }
+      const multiBtn = e.target.closest("[data-dtab-multi]");
+      if (multiBtn) {
+        const act = multiBtn.dataset.dtabMulti;
+        if (act === "toggle") {
+          if (state.multiView) exitMultiView(state.display);
+          else enterMultiView();
+        } else if (act === "orient" && state.multiView) {
+          state.multiVertical = !state.multiVertical;
+          multiGrid.classList.toggle("vertical", state.multiVertical);
+          renderDisplayTabs();
+        }
+        return;
+      }
+      const tab = e.target.closest("[data-dtab-display]");
+      if (tab && !tab._justTorn) {
+        const nextDisp = parseInt(tab.dataset.dtabDisplay, 10) || 0;
+        if (state.multiView) {
+          exitMultiView(nextDisp);
+        } else if (nextDisp !== state.display) {
+          state.display = nextDisp;
+          resetH264Decoder();
+          syncDeviceUI();
+          sendControl({ type: "config", display: state.display, requestKeyframe: true });
+        }
+      }
+    });
+
+    displayTabs.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("[data-dtab-pop], [data-dtab-multi]")) return;
+      const tab = e.target.closest("[data-dtab-display]");
+      if (!tab) return;
+      const did = parseInt(tab.dataset.dtabDisplay, 10) || 0;
+      const disp = (state.displays || []).find((d) => d.id === did);
+      const label = disp ? (disp.primary ? "主显示器" : `显示器 ${disp.id + 1}`) : `显示器 ${did + 1}`;
+      tabTear = { tab, did, label, sx: e.clientX, sy: e.clientY, torn: false, pointerId: e.pointerId };
+      try { displayTabs.setPointerCapture(e.pointerId); } catch {}
+    });
+
+    displayTabs.addEventListener("pointermove", (e) => {
+      if (!tabTear) return;
+      const dist = Math.hypot(e.clientX - tabTear.sx, e.clientY - tabTear.sy);
+      const dy = e.clientY - tabTear.sy;
+      if (!tabTear.torn && (dy > 38 || dist > 56)) {
+        tabTear.torn = true;
+        if (tearGhost) {
+          tearGhost.textContent = `↗ 松手拉出「${tabTear.label}」独立窗口`;
+          tearGhost.classList.remove("hidden");
+        }
+      }
+      if (tabTear.torn && tearGhost) {
+        tearGhost.style.left = `${e.clientX}px`;
+        tearGhost.style.top = `${e.clientY + 26}px`;
+      }
+    });
+
+    const finishTabTear = (e) => {
+      if (!tabTear) return;
+      const t = tabTear;
+      tabTear = null;
+      try { displayTabs.releasePointerCapture(t.pointerId); } catch {}
+      if (tearGhost) tearGhost.classList.add("hidden");
+      if (t.torn) {
+        t.tab._justTorn = true;
+        setTimeout(() => { t.tab._justTorn = false; }, 120);
+        openDetachedWindow(state.nodeId, t.did, false);
+      }
+    };
+    displayTabs.addEventListener("pointerup", finishTabTear);
+    displayTabs.addEventListener("pointercancel", finishTabTear);
+  }
 
   // 双向剪贴板
   clipBtn.addEventListener("click", (e) => {
@@ -1561,17 +2098,38 @@
       if (!next || next === state.preset) return;
       state.preset = next;
       try { localStorage.setItem("meshpilot_rdp_preset", next); } catch {}
-      resetH264Decoder();
       syncPresetButtons();
-      sendControl({ type: "config", preset: next, requestKeyframe: true });
+      if (state.multiView) {
+        const panePreset = next === "hd" ? "balanced" : next;
+        for (const p of state.multiPanes) {
+          if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+            try { p.ws.send(JSON.stringify({ type: "config", preset: panePreset, requestKeyframe: true })); } catch {}
+          }
+        }
+      } else {
+        resetH264Decoder();
+        sendControl({ type: "config", preset: next, requestKeyframe: true });
+      }
     });
   });
+
+  function setStreamsPaused(pausedVal) {
+    if (state.multiView) {
+      for (const p of state.multiPanes) {
+        if (p.ws && p.ws.readyState === WebSocket.OPEN) {
+          try { p.ws.send(JSON.stringify({ type: "config", paused: pausedVal, requestKeyframe: !pausedVal })); } catch {}
+        }
+      }
+    } else {
+      sendControl({ type: "config", paused: pausedVal, requestKeyframe: !pausedVal });
+    }
+  }
 
   pauseBtn.addEventListener("click", () => {
     state.paused = !state.paused;
     state.autoPausedByHide = false;
     syncPauseUI();
-    sendControl({ type: "config", paused: state.paused, requestKeyframe: !state.paused });
+    setStreamsPaused(state.paused);
   });
 
   scaleBtn.addEventListener("click", () => {
@@ -1670,61 +2228,257 @@
 
   stage.addEventListener("pointerdown", () => closePopovers());
 
-  // ==================== 桌面端键鼠精准透传 ====================
+  // ==================== 桌面端键鼠精准透传（支持原生拖动、跨屏拖动、跨窗交接与全键盘修饰键） ====================
   function mapMouseButton(btn) { return btn === 2 ? "right" : (btn === 1 ? "middle" : "left"); }
+  function buttonBit(btn) { return btn === 2 ? 2 : (btn === 1 ? 4 : 1); }
+
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  canvas.addEventListener("pointermove", (e) => {
-    if (e.pointerType !== "mouse" || !state.hasFrame || state.pipMode) return;
-    const pt = clientPointToNormalized(e.clientX, e.clientY);
-    if (pt) sendMouseMoveThrottled(pt.nx, pt.ny);
+  canvas.addEventListener("pointerenter", (e) => {
+    if (e.pointerType !== "mouse" || !state.hasFrame || state.pipMode || state.multiView) return;
+    // 若用户从另一个独立的远控显示器窗口拖着 Mac 窗口跨屏滑入本窗口，无缝接管拖动！
+    if (state.remoteHandoff && (Date.now() - state.remoteHandoff.ts < 3000) && (e.buttons & 7)) {
+      state.activeButtons = e.buttons & 7;
+      state.activeDragDisplay = state.display;
+      state.remoteHandoff = null;
+      const pt = clientPointToNormalized(e.clientX, e.clientY);
+      if (pt) {
+        sendMouse("move", pt.nx, pt.ny, { display: state.display, buttons: state.activeButtons, ...extractMouseMods(e) });
+      }
+    }
   });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse" || !state.hasFrame || state.pipMode || state.multiView) return;
+    const pt = clientPointToNormalized(e.clientX, e.clientY);
+    if (!pt) return;
+    const btns = e.buttons & 7;
+    if (state.activeButtons !== 0 && btns === 0) {
+      // 用户在窗口外松开了鼠标按键，自动补发释放防止远端粘滞
+      state.activeButtons = 0;
+      flushPendingMouseMove();
+      sendMouse("up", pt.nx, pt.ny, { display: state.display, button: "left", buttons: 0, ...extractMouseMods(e) });
+      broadcastPeer({ type: "drag_done" });
+      return;
+    }
+    // 如果存在同设备的另一个独立远控窗口，拖到本窗边缘时主动交接拖动手柄
+    if ((btns & 1) && hasSiblingPeerWindow()) {
+      const nearEdge = e.clientX <= 2 || e.clientX >= window.innerWidth - 2 || e.clientY <= 2 || e.clientY >= window.innerHeight - 2;
+      if (nearEdge) {
+        flushPendingMouseMove();
+        sendMouse("move", pt.nx, pt.ny, { display: state.display, buttons: btns, ...extractMouseMods(e) });
+        try { canvas.releasePointerCapture(e.pointerId); } catch {}
+        broadcastPeer({ type: "drag_handoff", buttons: btns, button: "left" });
+        return;
+      }
+    }
+    sendMouseMoveThrottled(pt.nx, pt.ny, { display: state.display, buttons: btns, ...extractMouseMods(e) });
+  });
+
   canvas.addEventListener("pointerdown", (e) => {
-    if (e.pointerType !== "mouse" || !state.hasFrame) return;
+    if (e.pointerType !== "mouse" || !state.hasFrame || state.multiView) return;
     if (state.pipMode) { setPipMode(false); return; }
     e.preventDefault();
     closePopovers();
     stage.focus();
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (!pt) return;
+    flushPendingMouseMove();
+    const btn = mapMouseButton(e.button);
+    state.activeButtons = (e.buttons & 7) || buttonBit(e.button);
+    state.activeDragDisplay = state.display;
     try { canvas.setPointerCapture(e.pointerId); } catch {}
-    sendMouse("down", pt.nx, pt.ny, { button: mapMouseButton(e.button) });
+    sendMouse("down", pt.nx, pt.ny, { display: state.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
   });
+
   canvas.addEventListener("pointerup", (e) => {
-    if (e.pointerType !== "mouse" || !state.hasFrame || state.pipMode) return;
+    if (e.pointerType !== "mouse" || !state.hasFrame || state.pipMode || state.multiView) return;
     e.preventDefault();
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (!pt) return;
+    flushPendingMouseMove();
+    const btn = mapMouseButton(e.button);
+    state.activeButtons = e.buttons & 7;
     try { canvas.releasePointerCapture(e.pointerId); } catch {}
-    sendMouse("up", pt.nx, pt.ny, { button: mapMouseButton(e.button) });
+    sendMouse("up", pt.nx, pt.ny, { display: state.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
+    if (state.activeButtons === 0) broadcastPeer({ type: "drag_done" });
   });
+
   canvas.addEventListener("wheel", (e) => {
-    if (!state.hasFrame || state.pipMode) return;
+    if (!state.hasFrame || state.pipMode || state.multiView) return;
     e.preventDefault();
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (pt) { state.wheelLastNx = pt.nx; state.wheelLastNy = pt.ny; }
     state.wheelAccX += e.deltaX;
     state.wheelAccY += e.deltaY;
+    const mods = extractMouseMods(e);
     if (!state.wheelTimer) {
       state.wheelTimer = setTimeout(() => {
         const dx = state.wheelAccX, dy = state.wheelAccY;
         state.wheelAccX = 0; state.wheelAccY = 0; state.wheelTimer = null;
-        sendMouse("wheel", state.wheelLastNx, state.wheelLastNy, { deltaX: dx, deltaY: dy });
-      }, 30);
+        sendMouse("wheel", state.wheelLastNx, state.wheelLastNy, { display: state.display, deltaX: dx, deltaY: dy, ...mods });
+      }, 24);
     }
   }, { passive: false });
+
+  // ===== 双屏并排舞台：无缝跨显示器鼠标移动与窗口拖动 =====
+  function hitTestMultiPane(clientX, clientY) {
+    let best = null;
+    let bestDist = Infinity;
+    for (const p of state.multiPanes) {
+      const r = p.canvas.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+        return {
+          pane: p,
+          display: p.display,
+          nx: clamp((clientX - r.left) / r.width, 0, 1),
+          ny: clamp((clientY - r.top) / r.height, 0, 1),
+        };
+      }
+      const cx = clamp(clientX, r.left, r.right);
+      const cy = clamp(clientY, r.top, r.bottom);
+      const d = Math.hypot(clientX - cx, clientY - cy);
+      if (d < bestDist) {
+        bestDist = d;
+        best = {
+          pane: p,
+          display: p.display,
+          nx: clamp((cx - r.left) / r.width, 0, 1),
+          ny: clamp((cy - r.top) / r.height, 0, 1),
+        };
+      }
+    }
+    return best;
+  }
+
+  function highlightMultiPane(activePane) {
+    for (const p of state.multiPanes) {
+      p.el.classList.toggle("active-hover", p === activePane);
+    }
+  }
+
+  if (multiGrid) {
+    multiGrid.addEventListener("contextmenu", (e) => e.preventDefault());
+    multiGrid.addEventListener("click", (e) => {
+      const pop = e.target.closest("[data-pane-pop]");
+      if (pop) {
+        e.stopPropagation();
+        const did = parseInt(pop.dataset.panePop, 10) || 0;
+        openDetachedWindow(state.nodeId, did, false);
+      }
+    });
+    multiGrid.addEventListener("pointerdown", (e) => {
+      if (e.pointerType !== "mouse" || !state.multiView) return;
+      if (e.target.closest("[data-pane-pop]")) return;
+      e.preventDefault();
+      closePopovers();
+      stage.focus();
+      const hit = hitTestMultiPane(e.clientX, e.clientY);
+      if (!hit) return;
+      flushPendingMouseMove();
+      highlightMultiPane(hit.pane);
+      const btn = mapMouseButton(e.button);
+      state.activeButtons = (e.buttons & 7) || buttonBit(e.button);
+      state.activeDragDisplay = hit.display;
+      try { multiGrid.setPointerCapture(e.pointerId); } catch {}
+      sendMouse("down", hit.nx, hit.ny, { display: hit.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
+    });
+    multiGrid.addEventListener("pointermove", (e) => {
+      if (e.pointerType !== "mouse" || !state.multiView) return;
+      const hit = hitTestMultiPane(e.clientX, e.clientY);
+      if (!hit) return;
+      highlightMultiPane(hit.pane);
+      const btns = e.buttons & 7;
+      state.activeDragDisplay = hit.display;
+      sendMouseMoveThrottled(hit.nx, hit.ny, { display: hit.display, buttons: btns, ...extractMouseMods(e) });
+    });
+    multiGrid.addEventListener("pointerup", (e) => {
+      if (e.pointerType !== "mouse" || !state.multiView) return;
+      if (e.target.closest("[data-pane-pop]")) return;
+      e.preventDefault();
+      const hit = hitTestMultiPane(e.clientX, e.clientY);
+      if (!hit) return;
+      flushPendingMouseMove();
+      const btn = mapMouseButton(e.button);
+      state.activeButtons = e.buttons & 7;
+      try { multiGrid.releasePointerCapture(e.pointerId); } catch {}
+      sendMouse("up", hit.nx, hit.ny, { display: hit.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
+    });
+    multiGrid.addEventListener("wheel", (e) => {
+      if (!state.multiView) return;
+      e.preventDefault();
+      const hit = hitTestMultiPane(e.clientX, e.clientY);
+      if (!hit) return;
+      sendMouse("wheel", hit.nx, hit.ny, { display: hit.display, deltaX: e.deltaX, deltaY: e.deltaY, ...extractMouseMods(e) });
+    }, { passive: false });
+  }
+
+  // ===== 桌面端全键盘 down/up 映射（含 Windows 左 Ctrl ↔ Mac ⌘ 自动映射与失焦防卡键） =====
+  function buildMappedKeyPayload(e, action) {
+    const swap = !isClientMac && state.targetOs === "macos" && state.swapWinCtrlToMacCmd;
+    let code = e.code || "";
+    let key = e.key || "";
+    let ctrl = Boolean(e.ctrlKey);
+    let alt = Boolean(e.altKey);
+    let shift = Boolean(e.shiftKey);
+    let meta = Boolean(e.metaKey);
+
+    if (code === "ControlRight") {
+      state.rightCtrlHeld = (action === "down");
+    }
+    if (swap) {
+      if (code === "ControlLeft") {
+        code = "MetaLeft";
+        key = "Meta";
+        meta = (action === "down");
+        ctrl = state.rightCtrlHeld;
+      } else if (code === "MetaLeft") {
+        code = "ControlLeft";
+        key = "Control";
+        ctrl = (action === "down");
+        meta = false;
+      } else if (ctrl && !state.rightCtrlHeld) {
+        meta = true;
+        ctrl = false;
+      }
+    }
+    return { type: "key", action, key, code, ctrl, alt, shift, meta };
+  }
 
   window.addEventListener("keydown", (e) => {
     if (!state.open || !state.hasFrame || state.pipMode || !annotateLayer.classList.contains("hidden")) return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-    if (e.isComposing) return;
-    if (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta") return;
+    if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
-    sendControl({
-      type: "key", action: "tap", key: e.key, code: e.code,
-      ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey,
-    });
+    const payload = buildMappedKeyPayload(e, "down");
+    state.heldKeys.set(e.code || e.key, payload);
+    sendControl(payload);
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (!state.open || state.pipMode) return;
+    const k = e.code || e.key;
+    if (!state.heldKeys.has(k)) return;
+    e.preventDefault();
+    state.heldKeys.delete(k);
+    const payload = buildMappedKeyPayload(e, "up");
+    sendControl(payload);
+  });
+
+  window.addEventListener("blur", () => {
+    if (!state.open) return;
+    // 若正在向同设备另一个远控窗口交接拖动手柄，不发 release_all，保留拖动连续性
+    if (state.activeButtons && hasSiblingPeerWindow()) {
+      for (const [, p] of state.heldKeys.entries()) {
+        sendControl({ ...p, action: "up" });
+      }
+      state.heldKeys.clear();
+      state.rightCtrlHeld = false;
+      return;
+    }
+    releaseAllInputs();
   });
 
   // ==================== 手机端触控手势 ====================
@@ -1870,11 +2624,11 @@
   document.addEventListener("visibilitychange", () => {
     if (!state.open) return;
     if (document.visibilityState === "hidden") {
-      if (!state.paused) { state.autoPausedByHide = true; sendControl({ type: "config", paused: true }); }
+      if (!state.paused) { state.autoPausedByHide = true; setStreamsPaused(true); }
     } else if (document.visibilityState === "visible") {
       if (state.autoPausedByHide && !state.paused) {
         state.autoPausedByHide = false;
-        sendControl({ type: "config", paused: false, requestKeyframe: true });
+        setStreamsPaused(false);
       }
     }
   });
