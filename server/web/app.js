@@ -2783,13 +2783,88 @@
     renderTopContext();
   }
 
-  function renderDirFavorites() {
-    const box = $("dir-favs-list");
-    if (!state.favorites.length) {
-      box.innerHTML = `<span style="font-size:12px;color:var(--text-light);">暂无收藏，打开目录后点击右上「☆ 收藏」</span>`;
+  function collectNodeExistingProjects(nodeId) {
+    const map = new Map();
+    for (const f of state.favorites) {
+      if ((f.nodeId || "mac") !== nodeId || !f.projectDir) continue;
+      map.set(f.projectDir, {
+        dir: f.projectDir,
+        label: f.label || shortDir(f.projectDir),
+        count: 0,
+        latestAt: 0,
+        isFav: true,
+        favId: f.id,
+      });
+    }
+    for (const s of state.sessions) {
+      if ((s.nodeId || "mac") !== nodeId || !s.projectDir) continue;
+      const dir = s.projectDir;
+      const cur = map.get(dir) || {
+        dir,
+        label: shortDir(dir),
+        count: 0,
+        latestAt: 0,
+        isFav: false,
+        favId: "",
+      };
+      cur.count += 1;
+      if ((s.updatedAt || 0) > cur.latestAt) cur.latestAt = s.updatedAt || 0;
+      map.set(dir, cur);
+    }
+    const curDir = activeProjectDir();
+    return [...map.values()].sort((a, b) => {
+      if ((a.dir === curDir) !== (b.dir === curDir)) return a.dir === curDir ? -1 : 1;
+      if (a.isFav !== b.isFav) return a.isFav ? -1 : 1;
+      if (b.latestAt !== a.latestAt) return b.latestAt - a.latestAt;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.label.localeCompare(b.label, "zh-CN");
+    });
+  }
+
+  function renderDirExistingProjects(nodeId) {
+    const box = $("dir-existing-list");
+    if (!box) return;
+    const list = collectNodeExistingProjects(nodeId);
+    const curDir = activeProjectDir();
+    if (!list.length) {
+      box.innerHTML = `<div style="font-size:12px;color:var(--text-light);padding:4px 2px;">该电脑暂无已有项目记录，可在下方浏览并选择文件夹</div>`;
       return;
     }
-    box.innerHTML = state.favorites.map((f) => `
+    box.innerHTML = list.map((p) => {
+      const isCur = p.dir === curDir;
+      const star = p.isFav ? `<span style="color:var(--amber);" title="已收藏">★</span>` : "";
+      const countText = p.count > 0 ? `${p.count} 条对话` : "已收藏";
+      return `
+        <div class="dir-proj-row ${isCur ? "active" : ""}" data-proj-pick="${esc(p.dir)}" data-proj-node="${esc(nodeId)}" title="${esc(p.dir)}">
+          <div class="dir-proj-main">
+            ${FOLDER_SVG}
+            <div class="dir-proj-text">
+              <div class="dir-proj-name">${star}<span>${esc(p.label)}</span>${isCur ? `<span style="font-size:10.5px;color:var(--accent);">当前</span>` : ""}</div>
+              <div class="dir-proj-path">${esc(p.dir)}</div>
+            </div>
+          </div>
+          <div class="dir-proj-meta">
+            <span class="dir-proj-count">${esc(countText)}</span>
+            <button type="button" class="dir-proj-browse" data-proj-browse="${esc(p.dir)}" title="在下方浏览此目录的子文件夹">浏览</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderDirFavorites() {
+    const sec = $("dir-favs-section");
+    const box = $("dir-favs-list");
+    if (!box) return;
+    const curNode = state.dirBrowser.nodeId || activeNodeId();
+    const otherFavs = state.favorites.filter((f) => (f.nodeId || "mac") !== curNode);
+    if (!otherFavs.length) {
+      if (sec) sec.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    if (sec) sec.classList.remove("hidden");
+    box.innerHTML = otherFavs.map((f) => `
       <span class="fav-chip" data-fav-node="${esc(f.nodeId)}" data-fav-dir="${esc(f.projectDir)}">
         <span>${esc(f.nodeId === "win" ? "Win" : f.nodeId === "cloud" ? "云端" : "Mac")} · ${esc(f.label)}</span>
         <span data-del-fav="${esc(f.id)}" style="color:var(--text-light);padding:0 2px;">✕</span>
@@ -2818,9 +2893,12 @@
 
   function openDirModal() {
     closeMenus();
+    const nodeId = activeNodeId();
+    state.dirBrowser.nodeId = nodeId;
+    $("dir-modal-node").textContent = findNode(nodeId).name;
+    renderDirExistingProjects(nodeId);
     renderDirFavorites();
     $("dir-modal").classList.remove("hidden");
-    const nodeId = activeNodeId();
     const curDir = activeProjectDir();
     $("dir-path-input").value = curDir || findNode(nodeId).defaultDir || "";
     loadDir(nodeId, curDir);
@@ -3264,17 +3342,34 @@
       body: JSON.stringify({ nodeId: state.dirBrowser.nodeId, projectDir: p }),
     });
     state.favorites = res.favorites || [];
+    renderDirExistingProjects(state.dirBrowser.nodeId);
     renderDirFavorites();
     renderWelcomeFavorites();
     renderSessions();
     showToast("已加入常用项目", "success");
   });
+  if ($("dir-existing-list")) {
+    $("dir-existing-list").addEventListener("click", async (e) => {
+      const browseBtn = e.target.closest("[data-proj-browse]");
+      if (browseBtn) {
+        e.stopPropagation();
+        loadDir(state.dirBrowser.nodeId || activeNodeId(), browseBtn.dataset.projBrowse);
+        return;
+      }
+      const row = e.target.closest("[data-proj-pick]");
+      if (row) {
+        await updateContextBinding({ nodeId: row.dataset.projNode, projectDir: row.dataset.projPick });
+        closeDirModal();
+      }
+    });
+  }
   $("dir-favs-list").addEventListener("click", async (e) => {
     const del = e.target.closest("[data-del-fav]");
     if (del) {
       e.stopPropagation();
       const res = await api(`/hub/api/favorites?id=${encodeURIComponent(del.dataset.delFav)}`, { method: "DELETE" });
       state.favorites = res.favorites || [];
+      renderDirExistingProjects(state.dirBrowser.nodeId || activeNodeId());
       renderDirFavorites();
       renderWelcomeFavorites();
       renderSessions();
@@ -3500,6 +3595,21 @@
       }
     }
   });
+
+  // 检测 Windows/macOS 原生桌面壳，去掉与系统标题栏重复的品牌栏，改为 Codex 风格单行侧边栏头部
+  function initNativeDesktopChrome() {
+    const ua = navigator.userAgent || "";
+    const isNativeDesktop = /MeshPilotWindows|AgentHubWindows|AgentHubDesktop|MeshPilotMac/i.test(ua);
+    if (!isNativeDesktop) return;
+    document.body.classList.add("native-desktop");
+    const head = document.querySelector(".sidebar-head");
+    const newBtn = $("new-chat-btn");
+    const themeBtn = $("theme-btn");
+    if (head && newBtn && themeBtn && newBtn.parentElement !== head) {
+      head.insertBefore(newBtn, themeBtn);
+    }
+  }
+  initNativeDesktopChrome();
 
   (async () => {
     try {

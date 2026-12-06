@@ -196,11 +196,17 @@
         </button>
       </div>
 
-      <div id="dir-favs-section" class="dir-favs-section">
-        <div class="section-label">常用项目</div>
+      <div id="dir-projects-section" class="dir-projects-section">
+        <div class="section-label">当前电脑已有项目（点击即切）</div>
+        <div id="dir-existing-list" class="dir-existing-list"></div>
+      </div>
+
+      <div id="dir-favs-section" class="dir-favs-section hidden">
+        <div class="section-label">其他设备常用收藏</div>
         <div id="dir-favs-list" class="dir-favs-list"></div>
       </div>
 
+      <div class="dir-browse-head">浏览本机目录（选择新文件夹）</div>
       <div class="dir-nav-bar">
         <button id="dir-up-btn" class="btn-ghost" type="button">↑ 上一级</button>
         <input id="dir-path-input" type="text" class="dir-path-input" placeholder="输入或粘贴路径" />
