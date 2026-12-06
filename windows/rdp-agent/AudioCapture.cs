@@ -116,6 +116,11 @@ internal static class AudioCapture
             resp.ContentType = "application/octet-stream";
             resp.SendChunked = true;
             var outStream = resp.OutputStream;
+            // 立即发送 1 包极小静音就绪包，强制 HttpListener 立刻刷出 HTTP 200 响应头（即使当前系统无声也不阻塞）
+            int initIdx = 0;
+            byte[] readyPkt = EncodeImaAdpcmPacket(new short[16], ref initIdx);
+            outStream.Write(readyPkt, 0, readyPkt.Length);
+            outStream.Flush();
 
             var pcmAccum = new List<short>(PacketSamples * 2);
             double ratio = srcRate / (double)TargetSampleRate;
