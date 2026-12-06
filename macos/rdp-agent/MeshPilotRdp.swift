@@ -373,7 +373,7 @@ final class MeshPilotRdpMac {
         if !hasAx {
             hintParts.append("尚未授予「辅助功能」权限（无法远程点击/输入）")
         }
-        let hint = hintParts.isEmpty ? "" : (hintParts.joined(separator: "；") + "。请在 Mac 上打开「系统设置 → 隐私与安全性」勾选 MeshPilotRDP 并重新连接。")
+        let hint = hintParts.isEmpty ? "" : (hintParts.joined(separator: "；") + "。请在 Mac 上打开「系统设置 → 隐私与安全性」勾选 LinkRDP 并重新连接。")
 
         let mainId = CGMainDisplayID()
         let ids = listActiveDisplays()
@@ -431,7 +431,7 @@ final class MeshPilotRdpMac {
         if !CGPreflightScreenCaptureAccess() {
             return jsonResponse(403, [
                 "error": "permission_denied",
-                "message": "MacBook Air 尚未授予「屏幕录制」权限。请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 MeshPilotRDP 后重试。"
+                "message": "MacBook Air 尚未授予「屏幕录制」权限。请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 LinkRDP 后重试。"
             ])
         }
 
@@ -674,7 +674,7 @@ final class MeshPilotRdpMac {
         if !AXIsProcessTrusted() {
             return jsonResponse(403, [
                 "error": "permission_denied",
-                "message": "MacBook Air 尚未授予「辅助功能」权限，无法响应远程键鼠。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 MeshPilotRDP。"
+                "message": "MacBook Air 尚未授予「辅助功能」权限，无法响应远程键鼠。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 LinkRDP。"
             ])
         }
         guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
@@ -1079,12 +1079,111 @@ func loadAuthToken() -> String {
     return ""
 }
 
+// 内置 WebRTC P2P 伴生进程守护器：避免额外维护独立 LaunchAgent
+final class P2PSupervisor {
+    private let lock = NSLock()
+    private var child: Process?
+    private var stopped = false
+    private let binPath: String
+    private let authToken: String
+    private let rdpPort: UInt16
+
+    init?(authToken: String, rdpPort: UInt16) {
+        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let dir = exeURL.deletingLastPathComponent()
+        let candidates = ["link-p2p", "meshpilot-p2p"].map { dir.appendingPathComponent($0).path }
+        guard let found = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return nil
+        }
+        self.binPath = found
+        self.authToken = authToken
+        self.rdpPort = rdpPort
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.loop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let proc = child
+        child = nil
+        lock.unlock()
+        if let proc = proc, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func loop() {
+        while true {
+            lock.lock()
+            let shouldStop = stopped
+            lock.unlock()
+            if shouldStop { return }
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: binPath)
+            var env = ProcessInfo.processInfo.environment
+            env["MESHPILOT_RDP_TOKEN"] = authToken
+            env["MESHPILOT_RDP_BASE"] = "http://127.0.0.1:\(rdpPort)"
+            if env["MESHPILOT_P2P_PORT"] == nil {
+                env["MESHPILOT_P2P_PORT"] = "18093"
+            }
+            proc.environment = env
+
+            do {
+                try proc.run()
+                lock.lock()
+                if stopped {
+                    lock.unlock()
+                    proc.terminate()
+                    return
+                }
+                child = proc
+                lock.unlock()
+                proc.waitUntilExit()
+            } catch {
+                fputs("[LinkRDP] 启动内置 P2P 伴生进程失败: \(error)\n", stderr)
+            }
+
+            lock.lock()
+            if child === proc { child = nil }
+            let shouldExit = stopped
+            lock.unlock()
+            if shouldExit { return }
+            Thread.sleep(forTimeInterval: 3.0)
+        }
+    }
+}
+
 let token = loadAuthToken()
 guard !token.isEmpty else {
     fputs("未找到访问令牌（MESHPILOT_RDP_TOKEN 或 mcp-proxy.json），拒绝启动。\n", stderr)
     exit(1)
 }
 let port = UInt16(ProcessInfo.processInfo.environment["MESHPILOT_RDP_PORT"] ?? "18091") ?? 18091
+let p2pSupervisor = P2PSupervisor(authToken: token, rdpPort: port)
+p2pSupervisor?.start()
+
+// 优雅处理 SIGTERM / SIGINT，退出时同步回收子进程
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigTermSrc.setEventHandler {
+    p2pSupervisor?.stop()
+    exit(0)
+}
+sigTermSrc.resume()
+let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+sigIntSrc.setEventHandler {
+    p2pSupervisor?.stop()
+    exit(0)
+}
+sigIntSrc.resume()
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let server = MeshPilotRdpMac(authToken: token, port: port)
