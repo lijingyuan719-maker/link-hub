@@ -6,55 +6,115 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32;
 
 namespace MeshPilot;
 
-// MeshPilot Windows 原生桌面端（WebView2 + 系统托盘节点状态守护）
+// MeshPilot Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘节点/隧道自动重连）
 internal static class Program
 {
+    private const string MutexName = @"Local\MeshPilot_Win_SingleInstance_v1";
+    private const string ActivateEventName = @"Local\MeshPilot_Win_Activate_v1";
+
     [STAThread]
     private static void Main()
     {
+        using var singleMutex = new Mutex(true, MutexName, out bool createdNew);
+        using var activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
+        if (!createdNew)
+        {
+            // 已有运行中实例：唤醒其主窗口并立刻退出，避免产生多个托盘图标
+            try { activateEvent.Set(); } catch { }
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
-        Application.Run(new HubForm());
+        using var form = new HubForm(activateEvent);
+        Application.Run(form);
     }
 }
 
 internal sealed class HubForm : Form
 {
-    private static readonly string ConfigFilePath = Path.Combine(
+    private static readonly string AppDataDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "MeshPilot",
-        "config.json"
+        "MeshPilot"
     );
+    private static readonly string ConfigFilePath = Path.Combine(AppDataDir, "config.json");
+    private static readonly string WindowStateFile = Path.Combine(AppDataDir, "window-state.json");
+    private static readonly string ThemeFile = Path.Combine(AppDataDir, "theme.txt");
+
+    private sealed record WindowStateData(int X, int Y, int Width, int Height, bool Maximized);
 
     private readonly string _hubUrl;
     private readonly string _loginUrl;
     private readonly string _hubPassword;
     private readonly string _restartScript;
+    private readonly string _tunnelPidFile;
     private const string LocalReadyUrl = "http://127.0.0.1:18080/_readyz";
 
+    private readonly EventWaitHandle _activateEvent;
+    private readonly ManualResetEventSlim _stopWaitEvent = new(false);
     private readonly WebView2 _webView = new();
     private readonly NotifyIcon _trayIcon = new();
     private readonly ToolStripMenuItem _nodeStatusItem = new("本机节点：检测中...") { Enabled = false };
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
     private readonly System.Windows.Forms.Timer _probeTimer = new() { Interval = 10000 };
+    private readonly System.Windows.Forms.Timer _saveBoundsTimer = new() { Interval = 400 };
+
     private bool _reallyExit;
     private bool _webFallbackDone;
+    private bool _windowReady;
+    private bool _wasMaximized;
+    private bool _isDarkTheme;
+    private bool _startupAutoChecked;
+    private volatile bool _restartingNode;
+    private DateTime _lastAutoReconnectUtc = DateTime.MinValue;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
     private void ApplyTitleBarTheme(bool dark)
     {
+        _isDarkTheme = dark;
+        var bg = dark ? Color.FromArgb(15, 17, 23) : Color.White;
+        BackColor = bg;
+        if (_webView.CoreWebView2 != null)
+        {
+            _webView.DefaultBackgroundColor = bg;
+        }
         if (!IsHandleCreated) return;
         int val = dark ? 1 : 0;
         // DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 11 / 10 20H1+)
         _ = DwmSetWindowAttribute(Handle, 20, ref val, Marshal.SizeOf<int>());
+    }
+
+    private static bool DetectInitialDarkTheme()
+    {
+        try
+        {
+            if (File.Exists(ThemeFile))
+            {
+                var saved = File.ReadAllText(ThemeFile).Trim().ToLowerInvariant();
+                if (saved == "dark") return true;
+                if (saved == "light") return false;
+            }
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+            if (key?.GetValue("AppsUseLightTheme") is int v)
+            {
+                return v == 0;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static string ReadConfigValue(string key, string fallback)
@@ -75,20 +135,27 @@ internal sealed class HubForm : Form
         return fallback;
     }
 
-    public HubForm()
+    public HubForm(EventWaitHandle activateEvent)
     {
+        _activateEvent = activateEvent;
+        Directory.CreateDirectory(AppDataDir);
+
         var rawUrl = Environment.GetEnvironmentVariable("MESHPILOT_URL");
         if (string.IsNullOrWhiteSpace(rawUrl)) rawUrl = ReadConfigValue("url", "http://127.0.0.1:4100/");
         _hubUrl = rawUrl.EndsWith('/') ? rawUrl : rawUrl + "/";
         _loginUrl = _hubUrl + "hub/api/auth/login";
         _hubPassword = Environment.GetEnvironmentVariable("MESHPILOT_PASSWORD") ?? ReadConfigValue("password", "");
         _restartScript = Environment.GetEnvironmentVariable("MESHPILOT_RESTART_SCRIPT") ?? ReadConfigValue("restartScript", "");
+        _tunnelPidFile = Environment.GetEnvironmentVariable("MESHPILOT_TUNNEL_PID_FILE") ?? ReadConfigValue("tunnelPidFile", "");
 
         Text = "MeshPilot";
-        Width = 1180;
-        Height = 780;
         MinimumSize = new Size(760, 540);
-        StartPosition = FormStartPosition.CenterScreen;
+        ApplyInitialWindowBounds();
+
+        _isDarkTheme = DetectInitialDarkTheme();
+        var initBg = _isDarkTheme ? Color.FromArgb(15, 17, 23) : Color.White;
+        BackColor = initBg;
+        _webView.DefaultBackgroundColor = initBg;
 
         var icoPath = Path.Combine(AppContext.BaseDirectory, "icon.ico");
         if (File.Exists(icoPath))
@@ -100,12 +167,151 @@ internal sealed class HubForm : Form
         Controls.Add(_webView);
 
         InitTray();
+
+        HandleCreated += (_, _) => ApplyTitleBarTheme(_isDarkTheme);
+        ResizeEnd += (_, _) => ScheduleSaveBounds();
+        Move += (_, _) => ScheduleSaveBounds();
+        SizeChanged += (_, _) =>
+        {
+            if (!_windowReady) return;
+            if (WindowState != FormWindowState.Minimized)
+            {
+                _wasMaximized = WindowState == FormWindowState.Maximized;
+            }
+            ScheduleSaveBounds();
+        };
+        _saveBoundsTimer.Tick += (_, _) =>
+        {
+            _saveBoundsTimer.Stop();
+            SaveWindowBounds();
+        };
+
         FormClosing += OnFormClosing;
-        Shown += async (_, _) => await InitWebViewAsync();
+        FormClosed += OnFormClosed;
+        Shown += async (_, _) =>
+        {
+            _windowReady = true;
+            SaveWindowBounds();
+            await InitWebViewAsync();
+        };
+
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        StartActivateListener();
 
         _probeTimer.Tick += async (_, _) => await ProbeLocalNodeAsync();
         _probeTimer.Start();
         _ = ProbeLocalNodeAsync();
+    }
+
+    private void ApplyInitialWindowBounds()
+    {
+        var primaryWa = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        int defaultW = Math.Clamp((int)(primaryWa.Width * 0.78), 1160, 2100);
+        int defaultH = Math.Clamp((int)(primaryWa.Height * 0.85), 760, 1280);
+
+        WindowStateData? saved = null;
+        try
+        {
+            if (File.Exists(WindowStateFile))
+            {
+                saved = JsonSerializer.Deserialize<WindowStateData>(File.ReadAllText(WindowStateFile));
+            }
+        }
+        catch { }
+
+        if (saved != null && saved.Width >= 760 && saved.Height >= 540)
+        {
+            var rect = new Rectangle(saved.X, saved.Y, saved.Width, saved.Height);
+            bool visibleOnAnyScreen = false;
+            foreach (var scr in Screen.AllScreens)
+            {
+                var inter = Rectangle.Intersect(scr.WorkingArea, rect);
+                if (inter.Width >= 120 && inter.Height >= 80)
+                {
+                    visibleOnAnyScreen = true;
+                    break;
+                }
+            }
+            if (!visibleOnAnyScreen)
+            {
+                int w = Math.Min(saved.Width, primaryWa.Width);
+                int h = Math.Min(saved.Height, primaryWa.Height);
+                rect = new Rectangle(
+                    primaryWa.Left + Math.Max(0, (primaryWa.Width - w) / 2),
+                    primaryWa.Top + Math.Max(0, (primaryWa.Height - h) / 2),
+                    w,
+                    h
+                );
+            }
+            StartPosition = FormStartPosition.Manual;
+            Bounds = rect;
+            if (saved.Maximized)
+            {
+                _wasMaximized = true;
+                WindowState = FormWindowState.Maximized;
+            }
+            return;
+        }
+
+        StartPosition = FormStartPosition.Manual;
+        Bounds = new Rectangle(
+            primaryWa.Left + Math.Max(0, (primaryWa.Width - defaultW) / 2),
+            primaryWa.Top + Math.Max(0, (primaryWa.Height - defaultH) / 2),
+            defaultW,
+            defaultH
+        );
+    }
+
+    private void ScheduleSaveBounds()
+    {
+        if (!_windowReady || WindowState == FormWindowState.Minimized) return;
+        _saveBoundsTimer.Stop();
+        _saveBoundsTimer.Start();
+    }
+
+    private void SaveWindowBounds()
+    {
+        try
+        {
+            bool max = WindowState == FormWindowState.Maximized || _wasMaximized;
+            Rectangle b = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+            if (b.Width < 760 || b.Height < 540) return;
+            var data = new WindowStateData(b.X, b.Y, b.Width, b.Height, max);
+            File.WriteAllText(WindowStateFile, JsonSerializer.Serialize(data), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private void StartActivateListener()
+    {
+        var t = new Thread(() =>
+        {
+            var handles = new WaitHandle[] { _stopWaitEvent.WaitHandle, _activateEvent };
+            while (!_stopWaitEvent.IsSet)
+            {
+                int idx = WaitHandle.WaitAny(handles);
+                if (idx == 0) break;
+                if (idx == 1 && IsHandleCreated && !IsDisposed)
+                {
+                    try { BeginInvoke(ShowMainWindow); } catch { }
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "MeshPilotActivateListener"
+        };
+        t.Start();
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode != PowerModes.Resume) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(3000);
+            await TryAutoReconnectAsync("sleep-resume");
+        });
     }
 
     private void InitTray()
@@ -113,7 +319,15 @@ internal sealed class HubForm : Form
         var menu = new ContextMenuStrip();
         menu.Items.Add(_nodeStatusItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("打开MeshPilot", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("打开 MeshPilot", null, (_, _) => ShowMainWindow());
+        menu.Items.Add("开启新对话", null, (_, _) =>
+        {
+            ShowMainWindow();
+            if (_webView.CoreWebView2 != null)
+            {
+                _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__agentHubNewChat && window.__agentHubNewChat();");
+            }
+        });
         menu.Items.Add("刷新对话界面", null, (_, _) =>
         {
             if (_webView.CoreWebView2 != null)
@@ -121,42 +335,49 @@ internal sealed class HubForm : Form
                 _webView.Reload();
             }
         });
-        menu.Items.Add("重启本机节点与隧道", null, (_, _) => RestartLocalNode());
+        menu.Items.Add("重启本机节点与隧道", null, (_, _) => _ = RestartLocalNodeAsync(silent: false));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) =>
-        {
-            _reallyExit = true;
-            _trayIcon.Visible = false;
-            Application.Exit();
-        });
+        menu.Items.Add("退出 MeshPilot", null, (_, _) => ExitApp());
 
         _trayIcon.Icon = Icon ?? SystemIcons.Application;
         _trayIcon.Text = "MeshPilot · Windows 节点";
         _trayIcon.ContextMenuStrip = menu;
+        _trayIcon.MouseClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left) ShowMainWindow();
+        };
         _trayIcon.DoubleClick += (_, _) => ShowMainWindow();
         _trayIcon.Visible = true;
+    }
+
+    private void ExitApp()
+    {
+        _reallyExit = true;
+        SaveWindowBounds();
+        _trayIcon.Visible = false;
+        Application.Exit();
     }
 
     private async Task InitWebViewAsync()
     {
         try
         {
-            var userDataDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "AgentHub",
-                "WebView2"
-            );
+            var userDataDir = Path.Combine(AppDataDir, "WebView2");
             Directory.CreateDirectory(userDataDir);
             var env = await CoreWebView2Environment.CreateAsync(null, userDataDir);
             await _webView.EnsureCoreWebView2Async(env);
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-            _webView.CoreWebView2.Settings.UserAgent += " AgentHubWindows/1.0";
+            _webView.CoreWebView2.Settings.UserAgent += " MeshPilotWindows/1.0";
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 var msg = e.TryGetWebMessageAsString();
-                if (msg == "theme:dark") BeginInvoke(() => ApplyTitleBarTheme(true));
-                else if (msg == "theme:light") BeginInvoke(() => ApplyTitleBarTheme(false));
+                if (msg == "theme:dark" || msg == "theme:light")
+                {
+                    var dark = msg == "theme:dark";
+                    try { File.WriteAllText(ThemeFile, dark ? "dark" : "light", Encoding.UTF8); } catch { }
+                    BeginInvoke(() => ApplyTitleBarTheme(dark));
+                }
             };
             _webView.CoreWebView2.NewWindowRequested += (_, e) =>
             {
@@ -233,13 +454,23 @@ internal sealed class HubForm : Form
         }
         if (WindowState == FormWindowState.Minimized)
         {
-            WindowState = FormWindowState.Normal;
+            WindowState = _wasMaximized ? FormWindowState.Maximized : FormWindowState.Normal;
+        }
+        else if (_wasMaximized && WindowState != FormWindowState.Maximized)
+        {
+            WindowState = FormWindowState.Maximized;
+        }
+        BringToFront();
+        if (IsHandleCreated)
+        {
+            _ = SetForegroundWindow(Handle);
         }
         Activate();
     }
 
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
+        SaveWindowBounds();
         if (!_reallyExit && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
@@ -247,44 +478,41 @@ internal sealed class HubForm : Form
         }
     }
 
-    private void RestartLocalNode()
+    private void OnFormClosed(object? sender, FormClosedEventArgs e)
     {
-        if (string.IsNullOrEmpty(_restartScript) || !File.Exists(_restartScript))
-        {
-            MessageBox.Show("请在 config.json 中配置 restartScript 路径", "MeshPilot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            return;
-        }
-        Task.Run(async () =>
-        {
-            try
-            {
-                using var proc = Process.Start(new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{_restartScript}\"",
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                });
-                if (proc != null)
-                {
-                    await proc.WaitForExitAsync();
-                }
-            }
-            catch
-            {
-                // 探测定时任务会如实反映节点状态
-            }
-            await ProbeLocalNodeAsync();
-        });
+        _probeTimer.Stop();
+        _saveBoundsTimer.Stop();
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        _stopWaitEvent.Set();
+        _trayIcon.Visible = false;
+        _trayIcon.Dispose();
     }
 
-    private async Task ProbeLocalNodeAsync()
+    private bool IsTunnelAlive()
     {
+        if (string.IsNullOrEmpty(_tunnelPidFile)) return true;
+        try
+        {
+            if (!File.Exists(_tunnelPidFile)) return false;
+            var raw = File.ReadAllText(_tunnelPidFile).Trim();
+            if (!int.TryParse(raw, out int pid) || pid <= 0) return false;
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited && proc.ProcessName.Contains("ssh", StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<(bool mcpOk, int count, bool tunnelOk)> CheckHealthOnceAsync()
+    {
+        bool tunnelOk = IsTunnelAlive();
         try
         {
             using var resp = await _http.GetAsync(LocalReadyUrl);
             var txt = await resp.Content.ReadAsStringAsync();
-            var count = 0;
+            int count = 0;
             if (!string.IsNullOrWhiteSpace(txt))
             {
                 using var doc = JsonDocument.Parse(txt);
@@ -293,14 +521,95 @@ internal sealed class HubForm : Form
                     count = sc.GetInt32();
                 }
             }
-            var status = resp.IsSuccessStatusCode
-                ? $"本机节点：在线 ({count} MCP)"
-                : $"本机节点：异常 HTTP {(int)resp.StatusCode}";
-            BeginInvoke(() => _nodeStatusItem.Text = status);
+            return (resp.IsSuccessStatusCode, count, tunnelOk);
         }
         catch
         {
-            BeginInvoke(() => _nodeStatusItem.Text = "本机节点：mcp-proxy 离线");
+            return (false, 0, tunnelOk);
+        }
+    }
+
+    private async Task TryAutoReconnectAsync(string reason)
+    {
+        if (_restartingNode || string.IsNullOrEmpty(_restartScript)) return;
+        if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds < 60) return;
+        var (mcpOk, _, tunnelOk) = await CheckHealthOnceAsync();
+        if (mcpOk && tunnelOk) return;
+
+        _lastAutoReconnectUtc = DateTime.UtcNow;
+        if (IsHandleCreated && !IsDisposed)
+        {
+            BeginInvoke(() => _nodeStatusItem.Text = $"本机节点：检测到离线({reason})，正在自动重连...");
+        }
+        await RestartLocalNodeAsync(silent: true);
+    }
+
+    private async Task RestartLocalNodeAsync(bool silent)
+    {
+        if (_restartingNode) return;
+        if (string.IsNullOrEmpty(_restartScript) || !File.Exists(_restartScript))
+        {
+            if (!silent)
+            {
+                MessageBox.Show("请在 config.json 中配置 restartScript 路径", "MeshPilot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            return;
+        }
+        _restartingNode = true;
+        try
+        {
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{_restartScript}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            });
+            if (proc != null)
+            {
+                await proc.WaitForExitAsync();
+            }
+        }
+        catch
+        {
+            // 探测定时任务会如实反映节点状态
+        }
+        finally
+        {
+            _restartingNode = false;
+        }
+        await ProbeLocalNodeAsync();
+    }
+
+    private async Task ProbeLocalNodeAsync()
+    {
+        var (mcpOk, count, tunnelOk) = await CheckHealthOnceAsync();
+        string status;
+        if (!mcpOk)
+        {
+            status = "本机节点：mcp-proxy 离线";
+        }
+        else if (!tunnelOk)
+        {
+            status = $"本机节点：仅本地 ({count} MCP · 隧道断开)";
+        }
+        else
+        {
+            status = $"本机节点：在线 ({count} MCP · 隧道正常)";
+        }
+
+        if (IsHandleCreated && !IsDisposed)
+        {
+            BeginInvoke(() => _nodeStatusItem.Text = status);
+        }
+
+        if (!_startupAutoChecked)
+        {
+            _startupAutoChecked = true;
+            if (!mcpOk || !tunnelOk)
+            {
+                _ = TryAutoReconnectAsync("startup");
+            }
         }
     }
 }
