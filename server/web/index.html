@@ -300,8 +300,21 @@
     </div>
   </div>
 
-  <!-- 全屏远程桌面控制台（沉浸式全画幅 + 悬浮毛玻璃 HUD，关闭后零采集零流量） -->
+  <!-- 全屏远程桌面控制台（H.264 硬件流 + P2P 打洞 + 音频 + 隐私黑屏 + 跨机传文件 + AI 画中画/标点提问 + 完整软键盘） -->
   <div id="rdp-overlay" class="rdp-overlay hidden" role="dialog" aria-modal="true" aria-label="MeshPilot 远程桌面">
+    <!-- 画中画模式专属迷你顶栏（可拖动窗口位置） -->
+    <div id="rdp-pip-bar" class="rdp-pip-bar hidden">
+      <span class="rdp-pip-title">
+        <span id="rdp-pip-dot" class="rdp-signal-dot"></span>
+        <span id="rdp-pip-name">远程桌面</span>
+      </span>
+      <div class="rdp-pip-actions">
+        <button id="rdp-pip-annotate-btn" class="rdp-pip-btn" type="button" title="标点圈选画面问 AI">标点问AI</button>
+        <button id="rdp-pip-expand-btn" class="rdp-pip-btn" type="button" title="还原全屏控制">全屏</button>
+        <button id="rdp-pip-close-btn" class="rdp-pip-btn danger" type="button" title="关闭远程桌面">✕</button>
+      </div>
+    </div>
+
     <!-- 100% 全画幅交互舞台 -->
     <div id="rdp-stage" class="rdp-stage" tabindex="0">
       <div id="rdp-viewport" class="rdp-viewport">
@@ -312,14 +325,39 @@
       <!-- 缩放还原悬浮胶囊 -->
       <button id="rdp-reset-zoom-btn" class="rdp-float-chip hidden" type="button">还原 100%</button>
 
+      <!-- 隐私黑屏运行中轻量标识 -->
+      <div id="rdp-privacy-badge" class="rdp-privacy-badge hidden">
+        <span>🛡️ 远端物理屏已黑屏防窥</span>
+        <button id="rdp-privacy-off-btn" type="button">关闭</button>
+      </div>
+
       <!-- 连接状态 / 权限引导卡片 -->
       <div id="rdp-status-card" class="rdp-status-card">
         <div id="rdp-status-spinner" class="rdp-spinner"></div>
         <div id="rdp-status-title" class="rdp-status-title">正在建立远程桌面...</div>
-        <div id="rdp-status-desc" class="rdp-status-desc">脏瓦片差分 + 动态渐进清晰，静止画面零流量</div>
+        <div id="rdp-status-desc" class="rdp-status-desc">优先启用 DXGI + H.264 硬件流并尝试 P2P 直连</div>
         <div id="rdp-status-actions" class="rdp-status-actions hidden">
           <button id="rdp-retry-btn" class="btn-primary" type="button">重新连接</button>
         </div>
+      </div>
+    </div>
+
+    <!-- 标点/圈选问 AI 交互层 -->
+    <div id="rdp-annotate-layer" class="rdp-annotate-layer hidden">
+      <div class="rdp-annotate-head">
+        <span>📌 轻点标号或拖动圈出区域，直接指着界面和 AI 聊</span>
+        <div style="display:flex;gap:6px;">
+          <button id="rdp-annotate-undo" class="rdp-btn" type="button">撤销</button>
+          <button id="rdp-annotate-cancel" class="rdp-btn" type="button">取消</button>
+        </div>
+      </div>
+      <div class="rdp-annotate-canvas-wrap">
+        <canvas id="rdp-annotate-canvas" class="rdp-annotate-canvas"></canvas>
+      </div>
+      <div class="rdp-annotate-foot">
+        <input id="rdp-annotate-input" type="text" class="rdp-text-input" placeholder="例如：帮我点①这个按钮 / 解释②的报错怎么修..." />
+        <button id="rdp-annotate-attach" class="rdp-btn" type="button">仅附到输入框</button>
+        <button id="rdp-annotate-send" class="rdp-btn rdp-btn-accent" type="button">立即发给 AI</button>
       </div>
     </div>
 
@@ -332,18 +370,20 @@
     <!-- 顶部悬浮毛玻璃控制栏 -->
     <div id="rdp-hud-top" class="rdp-hud-top">
       <div class="rdp-glass-pill rdp-top-pill">
-        <button id="rdp-device-btn" class="rdp-pill-trigger" type="button" title="切换远程设备与显示器">
+        <button id="rdp-device-btn" class="rdp-pill-trigger" type="button" title="切换远程设备、编码与显示器">
           <span id="rdp-signal-dot" class="rdp-signal-dot"></span>
           <span id="rdp-device-label" class="rdp-device-label">远程设备</span>
           <svg class="rdp-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         </button>
+
+        <button id="rdp-transport-badge" class="rdp-transport-badge" type="button" title="点击重试 WebRTC P2P 直连打洞">H.264 · 中转</button>
 
         <span class="rdp-divider"></span>
 
         <div class="rdp-seg" role="group" aria-label="画质与省流档位">
           <button type="button" class="rdp-seg-btn" data-rdp-preset="eco" title="960p 省流模式">省流</button>
           <button type="button" class="rdp-seg-btn active" data-rdp-preset="balanced" title="1280p 均衡高帧">均衡</button>
-          <button type="button" class="rdp-seg-btn" data-rdp-preset="hd" title="1600p 高清锐化">高清</button>
+          <button type="button" class="rdp-seg-btn" data-rdp-preset="hd" title="1600p 高清高帧">高清</button>
         </div>
 
         <span id="rdp-stats" class="rdp-stats" title="实时帧率 · 码率 · 本次累计流量">连接中</span>
@@ -351,12 +391,25 @@
         <span class="rdp-divider rdp-hide-xs"></span>
 
         <div class="rdp-icon-group">
+          <button id="rdp-audio-btn" class="rdp-icon-btn" type="button" title="开启/静音远端电脑声音回传" aria-label="远端音频">
+            <svg class="rdp-ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+            <svg class="rdp-ico-sound hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          </button>
+          <button id="rdp-privacy-btn" class="rdp-icon-btn" type="button" title="隐私黑屏模式（远端实体屏幕纯黑防窥，本机画面正常）" aria-label="隐私黑屏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          </button>
+          <button id="rdp-files-btn" class="rdp-icon-btn" type="button" title="文件传输与 Windows↔Mac 跨机直传" aria-label="文件传输">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
           <button id="rdp-clip-btn" class="rdp-icon-btn" type="button" title="双向剪贴板同步" aria-label="剪贴板同步">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="4" rx="1"/><path d="M9 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3"/></svg>
           </button>
-          <button id="rdp-snap-ai-btn" class="rdp-icon-btn rdp-icon-accent" type="button" title="截取当前远程画面发给 AI 分析" aria-label="发给 AI">
+          <button id="rdp-pip-btn" class="rdp-icon-btn" type="button" title="画中画悬浮窗（边和 AI 聊天边看远端电脑）" aria-label="画中画">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="16" rx="2"/><rect x="12" y="10" width="8" height="6" rx="1" fill="currentColor" opacity="0.35"/></svg>
+          </button>
+          <button id="rdp-annotate-btn" class="rdp-icon-btn rdp-icon-accent" type="button" title="标点/圈选当前画面指着跟 AI 聊" aria-label="标点问 AI">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.7L19 9.5l-4.2 3.3 1.3 5.2L12 15.2 7.9 18l1.3-5.2L5 9.5l5.1-1.8z"/></svg>
-            <span class="rdp-icon-label">AI</span>
+            <span class="rdp-icon-label">问AI</span>
           </button>
           <button id="rdp-scale-btn" class="rdp-icon-btn rdp-hide-xs" type="button" title="切换画面适配（自适应 / 1:1 原尺寸）" aria-label="画面适配">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
@@ -377,7 +430,7 @@
         </div>
       </div>
 
-      <!-- 设备与显示器切换毛玻璃浮层 -->
+      <!-- 设备、编码与显示器切换毛玻璃浮层 -->
       <div id="rdp-device-popover" class="rdp-popover hidden">
         <div class="rdp-pop-section">
           <div class="rdp-pop-title">受控设备</div>
@@ -387,8 +440,16 @@
           <div class="rdp-pop-title">显示器切换</div>
           <div id="rdp-display-list" class="rdp-pop-list"></div>
         </div>
+        <div class="rdp-pop-section">
+          <div class="rdp-pop-title">视频编码与传输</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button id="rdp-codec-h264" class="rdp-btn" type="button">H.264 硬件流</button>
+            <button id="rdp-codec-jpeg" class="rdp-btn" type="button">JPEG 脏瓦片</button>
+            <button id="rdp-p2p-retry" class="rdp-btn" type="button">⚡ 重试 P2P 打洞</button>
+          </div>
+        </div>
         <div class="rdp-pop-foot">
-          <span id="rdp-detail-stats" class="rdp-detail-stats">分辨率加载中...</span>
+          <span id="rdp-detail-stats" class="rdp-detail-stats">连接详情加载中...</span>
         </div>
       </div>
 
@@ -398,31 +459,55 @@
           <span class="rdp-pop-title">双向剪贴板同步</span>
           <button id="rdp-clip-close" class="rdp-mini-x" type="button" aria-label="关闭">✕</button>
         </div>
-        <textarea id="rdp-clip-textarea" class="rdp-clip-textarea" rows="3" placeholder="在这里粘贴内容发给远端电脑，或点击下方读取远端剪贴板..."></textarea>
+        <textarea id="rdp-clip-textarea" class="rdp-clip-textarea" rows="3" placeholder="粘贴内容写入远端剪贴板，或点击下方读取远端剪贴板..."></textarea>
         <div class="rdp-clip-actions">
           <button id="rdp-clip-pull" class="rdp-btn" type="button">⬇ 读取远端</button>
           <button id="rdp-clip-push" class="rdp-btn rdp-btn-accent" type="button">⬆ 写入远端</button>
           <button id="rdp-clip-paste" class="rdp-btn rdp-btn-accent" type="button">写入并粘贴</button>
         </div>
       </div>
+
+      <!-- 文件传输与跨机直传浮层 -->
+      <div id="rdp-files-popover" class="rdp-popover rdp-files-popover hidden">
+        <div class="rdp-pop-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="rdp-pop-title">文件传输（支持 Windows ↔ Mac 直传）</span>
+          </div>
+          <button id="rdp-files-close" class="rdp-mini-x" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="rdp-files-toolbar">
+          <div id="rdp-files-node-tabs" class="rdp-seg"></div>
+          <button id="rdp-files-up" class="rdp-btn" type="button">↑ 上级</button>
+          <button id="rdp-files-refresh" class="rdp-btn" type="button">刷新</button>
+          <label class="rdp-btn rdp-btn-accent" style="cursor:pointer;">
+            ⬆ 上传到此
+            <input id="rdp-files-upload-input" type="file" multiple hidden />
+          </label>
+        </div>
+        <div id="rdp-files-path" class="rdp-files-path">加载目录...</div>
+        <div id="rdp-files-list" class="rdp-files-list"></div>
+      </div>
     </div>
 
-    <!-- 底部悬浮毛玻璃控制胶囊（含可折叠文本栏与快捷键面板） -->
+    <!-- 底部悬浮毛玻璃控制胶囊（含中英文直输与完整程序员虚拟键盘） -->
     <div id="rdp-hud-bottom" class="rdp-hud-bottom">
-      <!-- 快捷键与系统指令抽屉 -->
-      <div id="rdp-hotkey-panel" class="rdp-glass-panel rdp-hotkey-panel hidden">
-        <div class="rdp-hotkey-group">
-          <span class="rdp-hotkey-label">编辑</span>
-          <div id="rdp-hk-edit" class="rdp-hotkey-row"></div>
+      <!-- 完整虚拟键盘（带单次触发/双击锁定 Ctrl/Alt/Shift/Win 修饰键 + F1-F12 + 系统控制） -->
+      <div id="rdp-vkbd-panel" class="rdp-glass-panel rdp-vkbd-panel hidden">
+        <div class="rdp-vkbd-head">
+          <div id="rdp-vkbd-mods" class="rdp-vkbd-mods">
+            <button type="button" class="rdp-vk-mod" data-vk-mod="ctrl">Ctrl</button>
+            <button type="button" class="rdp-vk-mod" data-vk-mod="alt">Alt</button>
+            <button type="button" class="rdp-vk-mod" data-vk-mod="shift">Shift</button>
+            <button type="button" class="rdp-vk-mod" data-vk-mod="meta" id="rdp-vk-meta">Win</button>
+          </div>
+          <div class="rdp-vkbd-tabs">
+            <button type="button" class="rdp-vk-tab active" data-vk-tab="qwerty">全键盘</button>
+            <button type="button" class="rdp-vk-tab" data-vk-tab="fn">功能/系统</button>
+            <button type="button" class="rdp-mini-x" id="rdp-vkbd-close" aria-label="收起">✕</button>
+          </div>
         </div>
-        <div class="rdp-hotkey-group">
-          <span class="rdp-hotkey-label">导航</span>
-          <div id="rdp-hk-nav" class="rdp-hotkey-row"></div>
-        </div>
-        <div class="rdp-hotkey-group">
-          <span class="rdp-hotkey-label">系统</span>
-          <div id="rdp-hk-sys" class="rdp-hotkey-row"></div>
-        </div>
+        <div id="rdp-vkbd-qwerty" class="rdp-vkbd-grid"></div>
+        <div id="rdp-vkbd-fn" class="rdp-vkbd-grid hidden"></div>
       </div>
 
       <!-- 中英文直输弹窗栏 -->
@@ -441,8 +526,8 @@
         </div>
         <span class="rdp-divider"></span>
         <button id="rdp-right-click-btn" class="rdp-key-btn" type="button" title="触发右键">右键</button>
-        <button id="rdp-kbd-toggle-btn" class="rdp-key-btn rdp-key-primary" type="button" title="打开中英文输入框">⌨ 输入</button>
-        <button id="rdp-hotkey-toggle-btn" class="rdp-key-btn" type="button" title="展开快捷键与系统指令">⌘ 快捷键</button>
+        <button id="rdp-kbd-toggle-btn" class="rdp-key-btn rdp-key-primary" type="button" title="打开中英文输入框">输中文</button>
+        <button id="rdp-vkbd-toggle-btn" class="rdp-key-btn" type="button" title="展开完整虚拟键盘与系统指令">⌨ 键盘</button>
         <div id="rdp-quick-keys" class="rdp-quick-keys"></div>
       </div>
     </div>

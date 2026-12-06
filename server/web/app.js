@@ -3780,6 +3780,17 @@
     attachFiles: (files) => addAttachmentFiles(files),
     showToast: (msg, type) => showToast(msg, type),
     focusComposer: () => { if (composer) composer.focus(); },
+    fillComposerAndSend: async (text, autoSend) => {
+      if (composer && text) {
+        composer.value = composer.value ? `${composer.value}\n${text}` : text;
+        composer.dispatchEvent(new Event("input"));
+      }
+      if (autoSend) {
+        await handleSend();
+      } else if (composer) {
+        composer.focus();
+      }
+    },
   };
 
   initNativeDesktopChrome();

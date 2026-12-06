@@ -75,6 +75,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if p == "/hub/api/ws" || p == "/hub/api/rdp/ws" || p == "/hub/api/events" ||
+			p == "/hub/api/rdp/files/download" || p == "/hub/api/rdp/files/upload" ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -585,6 +586,11 @@ func main() {
 	mux.HandleFunc("GET /hub/api/rdp/info", auth.RequireAuth(rdp.HandleInfo))
 	mux.HandleFunc("GET /hub/api/rdp/clipboard", auth.RequireAuth(rdp.HandleClipboard))
 	mux.HandleFunc("POST /hub/api/rdp/clipboard", auth.RequireAuth(rdp.HandleClipboard))
+	mux.HandleFunc("GET /hub/api/rdp/files/list", auth.RequireAuth(rdp.HandleFilesList))
+	mux.HandleFunc("GET /hub/api/rdp/files/download", auth.RequireAuth(rdp.HandleFilesDownload))
+	mux.HandleFunc("POST /hub/api/rdp/files/upload", auth.RequireAuth(rdp.HandleFilesUpload))
+	mux.HandleFunc("POST /hub/api/rdp/files/transfer", auth.RequireAuth(rdp.HandleFilesTransfer))
+	mux.HandleFunc("POST /hub/api/rdp/p2p/offer", auth.RequireAuth(rdp.HandleP2POffer))
 	mux.HandleFunc("GET /hub/api/rdp/ws", auth.RequireAuth(rdp.HandleWebSocket))
 	mux.HandleFunc("GET /hub/api/events", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)

@@ -75,6 +75,9 @@ internal static class Program
         var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
+        // 后台异步预探测最佳 H.264 硬件编码器，避免首次 /rdp/info 阻塞
+        _ = Task.Run(() => { try { _ = H264Streamer.DetectBestEncoder(); } catch { } });
+
         // 后台定期清理超时会话缓存
         _ = Task.Run(async () =>
         {
@@ -203,6 +206,15 @@ internal static class Program
                     os = "windows",
                     hostname = Environment.MachineName,
                     displays,
+                    capabilities = new
+                    {
+                        h264 = H264Streamer.IsAvailable,
+                        encoder = H264Streamer.IsAvailable ? H264Streamer.DetectBestEncoder() : "",
+                        audio = true,
+                        privacy = true,
+                        files = true
+                    },
+                    privacyActive = PrivacyCurtain.IsActive,
                     permissions = new
                     {
                         screenRecording = true,
@@ -219,6 +231,60 @@ internal static class Program
                 return;
             }
 
+            if (path == "/rdp/stream" && req.HttpMethod == "GET")
+            {
+                var screens = GetOrderedScreens();
+                int displayIdx = ParseInt(req.QueryString["display"], 0, 0, Math.Max(0, screens.Length - 1));
+                var b = screens.Length > 0 ? screens[displayIdx].Bounds : new Rectangle(0, 0, 1920, 1080);
+                int maxW = ParseInt(req.QueryString["maxW"], 1280, 320, 2560);
+                int fps = ParseInt(req.QueryString["fps"], 30, 10, 60);
+                int bitrate = ParseInt(req.QueryString["bitrate"], 1000, 250, 6000);
+                using var streamCts = new CancellationTokenSource();
+                await H264Streamer.StreamAsync(resp, displayIdx, b.Width, b.Height, maxW, fps, bitrate, streamCts.Token);
+                return;
+            }
+
+            if (path == "/rdp/audio" && req.HttpMethod == "GET")
+            {
+                using var audioCts = new CancellationTokenSource();
+                await AudioCapture.StreamAsync(resp, audioCts.Token);
+                return;
+            }
+
+            if (path == "/rdp/privacy" && req.HttpMethod == "POST")
+            {
+                using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                string body = await reader.ReadToEndAsync();
+                using var doc = JsonDocument.Parse(body);
+                bool enabled = doc.RootElement.TryGetProperty("enabled", out var en) && en.GetBoolean();
+                bool ok = PrivacyCurtain.SetEnabled(enabled);
+                await WriteJsonAsync(resp, ok ? 200 : 500, new
+                {
+                    ok,
+                    privacyActive = PrivacyCurtain.IsActive,
+                    message = ok ? "" : "未能启用隐私黑屏（请确认 Windows 版本支持 WDA_EXCLUDEFROMCAPTURE）"
+                });
+                return;
+            }
+
+            if (path == "/rdp/files/list" && req.HttpMethod == "GET")
+            {
+                await FileTransferHandler.HandleListAsync(req, resp);
+                return;
+            }
+
+            if (path == "/rdp/files/download" && req.HttpMethod == "GET")
+            {
+                await FileTransferHandler.HandleDownloadAsync(req, resp);
+                return;
+            }
+
+            if (path == "/rdp/files/upload" && req.HttpMethod == "POST")
+            {
+                await FileTransferHandler.HandleUploadAsync(req, resp);
+                return;
+            }
+
             if (path == "/rdp/input" && req.HttpMethod == "POST")
             {
                 await HandleInputAsync(req, resp);
@@ -228,6 +294,12 @@ internal static class Program
             if (path == "/rdp/clipboard")
             {
                 await HandleClipboardAsync(req, resp);
+                return;
+            }
+
+            if (path == "/rdp/p2p/offer" && req.HttpMethod == "POST")
+            {
+                await HandleP2POfferProxyAsync(req, resp);
                 return;
             }
 
@@ -634,6 +706,25 @@ internal static class Program
         for (int i = vks.Count - 1; i >= 0; i--) inputs.Add(Native.KeyInput(vks[i], 0, (IsExtendedKey(vks[i]) ? Native.KEYEVENTF_EXTENDEDKEY : 0) | Native.KEYEVENTF_KEYUP));
         var arr = inputs.ToArray();
         Native.SendInput((uint)arr.Length, arr, Marshal.SizeOf<Native.INPUT>());
+    }
+
+    private static readonly System.Net.Http.HttpClient LocalP2pClient = new() { Timeout = TimeSpan.FromSeconds(8) };
+
+    private static async Task HandleP2POfferProxyAsync(HttpListenerRequest req, HttpListenerResponse resp)
+    {
+        using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+        string body = await reader.ReadToEndAsync();
+        using var msg = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Post, "http://127.0.0.1:18094/p2p/offer")
+        {
+            Content = new System.Net.Http.StringContent(body, Encoding.UTF8, "application/json")
+        };
+        msg.Headers.TryAddWithoutValidation("Authorization", "Bearer " + _authToken);
+        using var upResp = await LocalP2pClient.SendAsync(msg);
+        byte[] data = await upResp.Content.ReadAsByteArrayAsync();
+        resp.StatusCode = (int)upResp.StatusCode;
+        resp.ContentType = "application/json; charset=utf-8";
+        resp.ContentLength64 = data.Length;
+        await resp.OutputStream.WriteAsync(data, 0, data.Length);
     }
 
     private static async Task HandleClipboardAsync(HttpListenerRequest req, HttpListenerResponse resp)

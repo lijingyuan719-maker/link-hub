@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -18,20 +19,22 @@ import (
 	"time"
 )
 
-// rdpPreset 定义远程桌面画质、动态压缩与渐进清晰档位（针对 6Mbps 左右公网带宽优化）
+// rdpPreset 定义远程桌面画质档位：同时覆盖 H.264 硬件视频流与 JPEG 脏瓦片降级模式
 type rdpPreset struct {
 	Name        string
 	MaxW        int
-	BaseQ       int           // 首帧/常规质量
-	MotionQ     int           // 连续高帧率动态画面质量（压缩提速）
-	SharpQ      int           // 静止后自动补发的高清锐化帧质量
-	MinInterval time.Duration // 帧间隔下限
+	H264Fps     int
+	H264Bitrate int           // kbps
+	BaseQ       int           // JPEG 首帧/常规质量
+	MotionQ     int           // JPEG 连续动态画面质量
+	SharpQ      int           // JPEG 静止锐化帧质量
+	MinInterval time.Duration // JPEG 帧间隔下限
 }
 
 var rdpPresets = map[string]rdpPreset{
-	"eco":      {Name: "eco", MaxW: 960, BaseQ: 50, MotionQ: 44, SharpQ: 72, MinInterval: 65 * time.Millisecond},
-	"balanced": {Name: "balanced", MaxW: 1280, BaseQ: 60, MotionQ: 52, SharpQ: 80, MinInterval: 42 * time.Millisecond},
-	"hd":       {Name: "hd", MaxW: 1600, BaseQ: 72, MotionQ: 64, SharpQ: 86, MinInterval: 48 * time.Millisecond},
+	"eco":      {Name: "eco", MaxW: 960, H264Fps: 24, H264Bitrate: 480, BaseQ: 50, MotionQ: 44, SharpQ: 72, MinInterval: 65 * time.Millisecond},
+	"balanced": {Name: "balanced", MaxW: 1280, H264Fps: 30, H264Bitrate: 1100, BaseQ: 60, MotionQ: 52, SharpQ: 80, MinInterval: 42 * time.Millisecond},
+	"hd":       {Name: "hd", MaxW: 1600, H264Fps: 45, H264Bitrate: 2200, BaseQ: 72, MotionQ: 64, SharpQ: 86, MinInterval: 48 * time.Millisecond},
 }
 
 func resolveRdpPreset(name string) rdpPreset {
@@ -41,7 +44,7 @@ func resolveRdpPreset(name string) rdpPreset {
 	return rdpPresets["balanced"]
 }
 
-// RDPProxy 负责通过节点独立 SSH 反向隧道代理远程桌面帧流、键鼠控制与双向剪贴板
+// RDPProxy 负责代理远程桌面 H.264/JPEG 画面、WASAPI 音频、隐私黑屏、剪贴板、文件传输与 P2P 信令
 type RDPProxy struct {
 	nodes  *NodeManager
 	client *http.Client
@@ -50,8 +53,8 @@ type RDPProxy struct {
 // NewRDPProxy 创建远程桌面代理（复用长连接并禁用冗余 gzip 压缩）
 func NewRDPProxy(nodes *NodeManager) *RDPProxy {
 	tr := &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 8,
+		MaxIdleConns:        24,
+		MaxIdleConnsPerHost: 12,
 		IdleConnTimeout:     90 * time.Second,
 		DisableCompression:  true,
 	}
@@ -91,7 +94,7 @@ func (p *RDPProxy) fetchNodeInfo(ctx context.Context, cfg NodeConfig) (map[strin
 	return obj, resp.StatusCode, nil
 }
 
-// HandleInfo 返回指定节点的显示器清单与远程桌面权限状态
+// HandleInfo 返回指定节点的显示器清单、编码能力与权限状态
 func (p *RDPProxy) HandleInfo(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
 	cfg, ok := p.nodes.FindNode(nodeID)
@@ -161,6 +164,62 @@ func (p *RDPProxy) HandleClipboard(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+// HandleP2POffer 代理 WebRTC P2P SDP Offer 到目标电脑的打洞伴生进程，返回含 ICE 候选地址的 SDP Answer
+func (p *RDPProxy) HandleP2POffer(w http.ResponseWriter, r *http.Request) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
+	cfg, ok := p.nodes.FindNode(nodeID)
+	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持 P2P 信令"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取 Offer 失败"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	upReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RDPURL+"/rdp/p2p/offer", bytes.NewReader(raw))
+	upReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+	upReq.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(upReq)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "节点 P2P 伴生进程未运行"})
+		return
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(data)
+}
+
+func (p *RDPProxy) setNodePrivacy(ctx context.Context, cfg NodeConfig, enabled bool) (bool, string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	payload, _ := json.Marshal(map[string]any{"enabled": enabled})
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.RDPURL+"/rdp/privacy", bytes.NewReader(payload))
+	if err != nil {
+		return false, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false, "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	active, _ := obj["privacyActive"].(bool)
+	msg, _ := obj["message"].(string)
+	if resp.StatusCode != http.StatusOK && msg == "" {
+		msg = fmt.Sprintf("设置隐私黑屏失败 (HTTP %d)", resp.StatusCode)
+	}
+	return active, msg, nil
+}
+
 func (p *RDPProxy) sendNodeInput(ctx context.Context, cfg NodeConfig, payload []byte) (int, string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -179,12 +238,29 @@ func (p *RDPProxy) sendNodeInput(ctx context.Context, cfg NodeConfig, payload []
 	return resp.StatusCode, string(body), nil
 }
 
+// readLengthPrefixedPacket 从节点流式 HTTP 响应中读取 4 字节大端长度 + 完整负载
+func readLengthPrefixedPacket(r io.Reader, maxLen uint32) ([]byte, error) {
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	n := binary.BigEndian.Uint32(lenBuf[:])
+	if n == 0 || n > maxLen {
+		return nil, fmt.Errorf("无效数据包长度: %d", n)
+	}
+	pkt := make([]byte, n)
+	if _, err := io.ReadFull(r, pkt); err != nil {
+		return nil, err
+	}
+	return pkt, nil
+}
+
 type prefetchedFrame struct {
 	gen  uint64
 	body []byte
 }
 
-// HandleWebSocket 升级并驱动单会话远程桌面二进制流与键鼠控制通道（含单帧流水线预取 + 动态压缩 + 渐进清晰）
+// HandleWebSocket 升级并驱动单会话远程桌面（优先 H.264 硬件流 + 自动降级 JPEG 脏瓦片 + WASAPI 音频 + 隐私黑屏自动恢复）
 func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		http.Error(w, "需要 WebSocket 升级请求", http.StatusUpgradeRequired)
@@ -211,6 +287,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	if initDisplay < 0 {
 		initDisplay = 0
 	}
+	wantCodec := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("codec")))
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -247,7 +324,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return wc.writeFrame(0x1, b)
 	}
 
-	// 1. 首包先下发节点显示器与权限状态，权限不足时明确告知前端
+	// 1. 首包先下发节点显示器、编码能力与权限状态
 	info, status, ierr := p.fetchNodeInfo(ctx, cfg)
 	if ierr != nil || status != http.StatusOK {
 		errMsg := "远程桌面代理未响应"
@@ -262,12 +339,24 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	nodeSupportsH264 := false
+	if caps, ok := info["capabilities"].(map[string]any); ok {
+		if h264, ok2 := caps["h264"].(bool); ok2 && h264 {
+			nodeSupportsH264 = true
+		}
+	}
+	activeCodec := "jpeg"
+	if wantCodec == "h264" && nodeSupportsH264 {
+		activeCodec = "h264"
+	}
+
 	infoMsg := map[string]any{
-		"type":     "rdp.info",
-		"nodeId":   cfg.ID,
-		"nodeName": cfg.Name,
-		"preset":   initPreset.Name,
-		"display":  initDisplay,
+		"type":        "rdp.info",
+		"nodeId":      cfg.ID,
+		"nodeName":    cfg.Name,
+		"preset":      initPreset.Name,
+		"display":     initDisplay,
+		"activeCodec": activeCodec,
 	}
 	for k, v := range info {
 		infoMsg[k] = v
@@ -295,25 +384,96 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	var stateMu sync.Mutex
 	curPreset := initPreset
 	curDisplay := initDisplay
+	curCodec := activeCodec
 	paused := false
 	needKeyframe := true
+	privacyEnabledByMe := false
 	var cfgGen uint64
-	var curFetchCancel context.CancelFunc
+	var curStreamCancel context.CancelFunc
+	var audioCancel context.CancelFunc
+
+	// 断开 WebSocket 时自动解除本会话开启的隐私黑屏并停掉音频流，防止锁死物理显示器
+	defer func() {
+		stateMu.Lock()
+		ac := audioCancel
+		audioCancel = nil
+		shouldRestorePrivacy := privacyEnabledByMe
+		stateMu.Unlock()
+		if ac != nil {
+			ac()
+		}
+		if shouldRestorePrivacy {
+			bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _, _ = p.setNodePrivacy(bgCtx, cfg, false)
+			bgCancel()
+		}
+	}()
 
 	ackCh := make(chan struct{}, 2)
-	prodWakeCh := make(chan struct{}, 1)
-	sendWakeCh := make(chan struct{}, 1)
-	readyFrameCh := make(chan prefetchedFrame, 1) // 深度 1 预取队列：客户端收发/解码同时后台采下一帧
+	videoWakeCh := make(chan struct{}, 1)
+	notifyVideo := func() {
+		select {
+		case videoWakeCh <- struct{}{}:
+		default:
+		}
+	}
 
-	notifyCfg := func() {
-		select {
-		case prodWakeCh <- struct{}{}:
-		default:
+	// 启动/停止 WASAPI 系统音频回环流
+	setAudioEnabled := func(enable bool) {
+		stateMu.Lock()
+		if audioCancel != nil {
+			audioCancel()
+			audioCancel = nil
 		}
-		select {
-		case sendWakeCh <- struct{}{}:
-		default:
+		if !enable {
+			stateMu.Unlock()
+			_ = sendJSON(map[string]any{"type": "rdp.audio_state", "enabled": false})
+			return
 		}
+		aCtx, aCancel := context.WithCancel(ctx)
+		audioCancel = aCancel
+		stateMu.Unlock()
+
+		go func() {
+			defer aCancel()
+			req, _ := http.NewRequestWithContext(aCtx, http.MethodGet, cfg.RDPURL+"/rdp/audio", nil)
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			resp, aerr := p.client.Do(req)
+			if aerr != nil {
+				if aCtx.Err() == nil {
+					_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": "无法连接目标电脑音频通道"})
+					_ = sendJSON(map[string]any{"type": "rdp.audio_state", "enabled": false})
+				}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				msg := "目标电脑不支持或未就绪音频回传"
+				var errObj map[string]any
+				if json.Unmarshal(body, &errObj) == nil {
+					if m, _ := errObj["message"].(string); m != "" {
+						msg = m
+					}
+				}
+				_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": msg})
+				_ = sendJSON(map[string]any{"type": "rdp.audio_state", "enabled": false})
+				return
+			}
+			_ = sendJSON(map[string]any{"type": "rdp.audio_state", "enabled": true})
+			for {
+				pkt, rerr := readLengthPrefixedPacket(resp.Body, 256*1024)
+				if rerr != nil {
+					break
+				}
+				if werr := wc.writeFrame(0x2, pkt); werr != nil {
+					return
+				}
+			}
+			if ctx.Err() == nil && aCtx.Err() == nil {
+				_ = sendJSON(map[string]any{"type": "rdp.audio_state", "enabled": false})
+			}
+		}()
 	}
 
 	// 独立鼠标移动合并通道 + 有序键鼠输入队列
@@ -384,8 +544,10 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					Type            string `json:"type"`
 					Action          string `json:"action"`
 					Preset          string `json:"preset"`
+					Codec           string `json:"codec"`
 					Display         *int   `json:"display"`
 					Paused          *bool  `json:"paused"`
+					Enabled         *bool  `json:"enabled"`
 					RequestKeyframe bool   `json:"requestKeyframe"`
 				}
 				if json.Unmarshal(data, &head) != nil {
@@ -399,10 +561,41 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					case ackCh <- struct{}{}:
 					default:
 					}
+				case "audio":
+					if head.Enabled != nil {
+						setAudioEnabled(*head.Enabled)
+					}
+				case "privacy":
+					if head.Enabled != nil {
+						want := *head.Enabled
+						go func(enable bool) {
+							active, msg, perr := p.setNodePrivacy(ctx, cfg, enable)
+							if perr != nil {
+								_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "error", "message": "切换隐私黑屏失败: " + perr.Error()})
+								return
+							}
+							stateMu.Lock()
+							privacyEnabledByMe = active
+							stateMu.Unlock()
+							_ = sendJSON(map[string]any{"type": "rdp.privacy_state", "enabled": active})
+							if msg != "" {
+								_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": msg})
+							}
+						}(want)
+					}
 				case "config":
 					stateMu.Lock()
 					if head.Preset != "" {
 						curPreset = resolveRdpPreset(head.Preset)
+						needKeyframe = true
+					}
+					if head.Codec != "" {
+						c := strings.ToLower(strings.TrimSpace(head.Codec))
+						if c == "h264" && nodeSupportsH264 {
+							curCodec = "h264"
+						} else if c == "jpeg" {
+							curCodec = "jpeg"
+						}
 						needKeyframe = true
 					}
 					if head.Display != nil && *head.Display >= 0 {
@@ -419,9 +612,9 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 						needKeyframe = true
 					}
 					cfgGen++
-					cancelFn := curFetchCancel
+					cancelFn := curStreamCancel
 					stateMu.Unlock()
-					notifyCfg()
+					notifyVideo()
 					if cancelFn != nil {
 						cancelFn()
 					}
@@ -452,7 +645,167 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// 生产者协程：向目标节点拉取差分帧并支持「动态压缩 + 静止后渐进清晰」
+	// 主视频调度循环：根据 curCodec 自动运行 H.264 硬件流或 JPEG 脏瓦片流水线
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		stateMu.Lock()
+		isPaused := paused
+		codec := curCodec
+		preset := curPreset
+		disp := curDisplay
+		loopGen := cfgGen
+		stateMu.Unlock()
+
+		if isPaused {
+			select {
+			case <-ctx.Done():
+				return
+			case <-videoWakeCh:
+				continue
+			case <-pingTicker.C:
+				if err := wc.writeFrame(0x9, []byte("hb")); err != nil {
+					return
+				}
+				continue
+			}
+		}
+
+		// ===== 模式 A：H.264 硬件流（DXGI + h264_amf/nvenc/qsv/x264 -> WebCodecs 30~45fps）=====
+		if codec == "h264" {
+			streamCtx, streamCancel := context.WithCancel(ctx)
+			stateMu.Lock()
+			if cfgGen != loopGen {
+				stateMu.Unlock()
+				streamCancel()
+				continue
+			}
+			curStreamCancel = streamCancel
+			stateMu.Unlock()
+
+			u := fmt.Sprintf("%s/rdp/stream?display=%d&maxW=%d&fps=%d&bitrate=%d",
+				cfg.RDPURL, disp, preset.MaxW, preset.H264Fps, preset.H264Bitrate)
+			req, _ := http.NewRequestWithContext(streamCtx, http.MethodGet, u, nil)
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			resp, serr := p.client.Do(req)
+
+			if serr != nil || resp.StatusCode != http.StatusOK {
+				if resp != nil {
+					resp.Body.Close()
+				}
+				streamCancel()
+				stateMu.Lock()
+				curStreamCancel = nil
+				changed := (cfgGen != loopGen)
+				stateMu.Unlock()
+				if ctx.Err() != nil {
+					return
+				}
+				if changed {
+					continue
+				}
+				// H.264 流启动失败时诚实通知前端并自动回退到 JPEG 脏瓦片模式
+				_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": "硬件 H.264 流暂不可用，已切换为 JPEG 脏瓦片模式"})
+				stateMu.Lock()
+				curCodec = "jpeg"
+				needKeyframe = true
+				stateMu.Unlock()
+				continue
+			}
+
+			// 异步写入队列 + 弱网拥塞智能丢 P 帧保低延迟
+			sendCh := make(chan []byte, 4)
+			sendDone := make(chan struct{})
+			go func() {
+				defer close(sendDone)
+				for pkt := range sendCh {
+					if err := wc.writeFrame(0x2, pkt); err != nil {
+						streamCancel()
+						cancel()
+						return
+					}
+				}
+			}()
+
+			waitingKey := true
+			for {
+				pkt, rerr := readLengthPrefixedPacket(resp.Body, 4*1024*1024)
+				if rerr != nil {
+					break
+				}
+				if len(pkt) < 16 || pkt[0] != 0x4D || pkt[1] != 0x56 {
+					continue
+				}
+				isKey := (pkt[2] & 1) != 0
+				if waitingKey {
+					if !isKey {
+						continue
+					}
+					waitingKey = false
+				}
+				select {
+				case sendCh <- pkt:
+				default:
+					// 通道满说明客户端公网暂时拥塞：丢弃旧 P 帧等待下个 IDR 关键帧，绝不堆积高延迟
+					if isKey {
+						select {
+						case <-sendCh:
+						default:
+						}
+						sendCh <- pkt
+					} else {
+						waitingKey = true
+					}
+				}
+			}
+
+			resp.Body.Close()
+			close(sendCh)
+			<-sendDone
+			streamCancel()
+			stateMu.Lock()
+			curStreamCancel = nil
+			changed := (cfgGen != loopGen)
+			stateMu.Unlock()
+			if ctx.Err() != nil {
+				return
+			}
+			if !changed {
+				time.Sleep(250 * time.Millisecond)
+			}
+			continue
+		}
+
+		// ===== 模式 B：JPEG 8×6 脏瓦片流水线 + 动态渐进清晰（全平台兜底与 macOS 主力）=====
+		p.runJpegLoop(ctx, wc, cfg, &stateMu, &curPreset, &curDisplay, &curCodec, &paused, &needKeyframe, &cfgGen, &curStreamCancel, ackCh, videoWakeCh, sendJSON)
+	}
+}
+
+func (p *RDPProxy) runJpegLoop(
+	ctx context.Context,
+	wc *wsConn,
+	cfg NodeConfig,
+	stateMu *sync.Mutex,
+	curPreset *rdpPreset,
+	curDisplay *int,
+	curCodec *string,
+	paused *bool,
+	needKeyframe *bool,
+	cfgGen *uint64,
+	curStreamCancel *context.CancelFunc,
+	ackCh <-chan struct{},
+	wakeCh <-chan struct{},
+	sendJSON func(map[string]any) error,
+) {
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+
+	readyFrameCh := make(chan prefetchedFrame, 1)
+
 	go func() {
 		defer close(readyFrameCh)
 		sid := randomHexID(8)
@@ -460,99 +813,79 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		needsSharpRefine := false
 
 		for {
-			if ctx.Err() != nil {
+			if subCtx.Err() != nil {
 				return
 			}
 			stateMu.Lock()
-			isPaused := paused
-			preset := curPreset
-			disp := curDisplay
-			kf := needKeyframe
-			needKeyframe = false
-			loopGen := cfgGen
+			if *paused || *curCodec != "jpeg" {
+				stateMu.Unlock()
+				return
+			}
+			preset := *curPreset
+			disp := *curDisplay
+			kf := *needKeyframe
+			*needKeyframe = false
+			loopGen := *cfgGen
 			stateMu.Unlock()
 
-			if isPaused {
-				select {
-				case <-ctx.Done():
-					return
-				case <-prodWakeCh:
-					continue
-				}
-			}
-
-			// 连续运动时略降质量提高帧率，停稳后自动补发一张高清锐化帧
 			q := preset.BaseQ
 			waitMs := 1200
 			if !kf && consecutiveMotion >= 2 {
 				q = preset.MotionQ
-				waitMs = 360 // 缩短静止检测窗口，停下来后 360ms 立即补高清帧
+				waitMs = 360
 			} else if kf && needsSharpRefine && consecutiveMotion == 0 {
 				q = preset.SharpQ
 				needsSharpRefine = false
 			}
-
 			kfFlag := "0"
 			if kf {
 				kfFlag = "1"
 			}
-			url := fmt.Sprintf("%s/rdp/frame?display=%d&maxW=%d&q=%d&keyframe=%s&sid=%s&waitMs=%d",
+			u := fmt.Sprintf("%s/rdp/frame?display=%d&maxW=%d&q=%d&keyframe=%s&sid=%s&waitMs=%d",
 				cfg.RDPURL, disp, preset.MaxW, q, kfFlag, sid, waitMs)
 
-			// fetchCancel 必须在 io.ReadAll(resp.Body) 完成后再调用，绝不提前截断大帧
-			fetchCtx, fetchCancel := context.WithTimeout(ctx, 10*time.Second)
+			fetchCtx, fetchCancel := context.WithTimeout(subCtx, 10*time.Second)
 			stateMu.Lock()
-			curFetchCancel = fetchCancel
+			*curStreamCancel = fetchCancel
 			stateMu.Unlock()
-
 			clearFetch := func() {
 				fetchCancel()
 				stateMu.Lock()
-				curFetchCancel = nil
+				*curStreamCancel = nil
 				stateMu.Unlock()
 			}
 
-			req, _ := http.NewRequestWithContext(fetchCtx, http.MethodGet, url, nil)
+			req, _ := http.NewRequestWithContext(fetchCtx, http.MethodGet, u, nil)
 			req.Header.Set("Authorization", "Bearer "+cfg.Token)
 			resp, ferr := p.client.Do(req)
-
 			if ferr != nil {
 				clearFetch()
-				if ctx.Err() != nil {
+				if subCtx.Err() != nil {
 					return
 				}
 				stateMu.Lock()
-				changed := (cfgGen != loopGen)
+				changed := (*cfgGen != loopGen)
 				if kf {
-					needKeyframe = true
+					*needKeyframe = true
 				}
 				stateMu.Unlock()
 				if changed {
 					consecutiveMotion = 0
 					needsSharpRefine = false
-					select {
-					case <-prodWakeCh:
-					default:
-					}
 					continue
 				}
-				_ = sendJSON(map[string]any{
-					"type":    "rdp.error",
-					"code":    "stream_lost",
-					"message": fmt.Sprintf("与 %s 画面通道中断: %v", cfg.Name, ferr),
-				})
-				cancel()
+				_ = sendJSON(map[string]any{"type": "rdp.error", "code": "stream_lost", "message": fmt.Sprintf("与 %s 画面通道中断: %v", cfg.Name, ferr)})
+				subCancel()
 				return
 			}
 
 			if resp.StatusCode == http.StatusNoContent {
 				resp.Body.Close()
 				clearFetch()
-				// 画面刚停稳且之前以动态压缩质量传过帧 -> 下轮自动补 1 帧高清锐化关键帧，之后归零流量
 				if consecutiveMotion >= 2 && needsSharpRefine {
 					consecutiveMotion = 0
 					stateMu.Lock()
-					needKeyframe = true
+					*needKeyframe = true
 					stateMu.Unlock()
 				} else {
 					consecutiveMotion = 0
@@ -564,17 +897,16 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			resp.Body.Close()
 			clearFetch()
 			if rerr != nil {
-				if ctx.Err() != nil {
+				if subCtx.Err() != nil {
 					return
 				}
 				if kf {
 					stateMu.Lock()
-					needKeyframe = true
+					*needKeyframe = true
 					stateMu.Unlock()
 				}
 				continue
 			}
-
 			if resp.StatusCode == http.StatusForbidden {
 				msg := "目标设备缺少屏幕录制权限"
 				var errObj map[string]any
@@ -584,7 +916,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				_ = sendJSON(map[string]any{"type": "rdp.error", "code": "permission_denied", "message": msg})
-				cancel()
+				subCancel()
 				return
 			}
 			if resp.StatusCode != http.StatusOK || len(body) < 16 {
@@ -597,43 +929,45 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if !kf || q != preset.SharpQ {
 				consecutiveMotion++
 			}
-
-			// 放入深度 1 预取槽（等待消费者取走，天然背压防止过度采集）
 			select {
 			case readyFrameCh <- prefetchedFrame{gen: loopGen, body: body}:
-			case <-ctx.Done():
+			case <-subCtx.Done():
 				return
-			case <-prodWakeCh:
-				consecutiveMotion = 0
-				needsSharpRefine = false
 			}
 		}
 	}()
 
-	// 消费者主循环：向浏览器写出二进制帧 + 异步 ACK 节流
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer pingTicker.Stop()
 
 	for {
 		select {
-		case <-ctx.Done():
+		case <-subCtx.Done():
 			return
 		case <-pingTicker.C:
 			if err := wc.writeFrame(0x9, []byte("hb")); err != nil {
 				return
 			}
-		case <-sendWakeCh:
-			continue
+		case <-wakeCh:
+			stateMu.Lock()
+			exitJpeg := *paused || *curCodec != "jpeg"
+			stateMu.Unlock()
+			if exitJpeg {
+				return
+			}
 		case frame, ok := <-readyFrameCh:
 			if !ok {
 				return
 			}
 			stateMu.Lock()
-			curGen := cfgGen
-			isPaused := paused
+			curGen := *cfgGen
+			exitJpeg := *paused || *curCodec != "jpeg"
 			minInt := curPreset.MinInterval
 			stateMu.Unlock()
-			if isPaused || frame.gen != curGen {
+			if exitJpeg {
+				return
+			}
+			if frame.gen != curGen {
 				continue
 			}
 
@@ -641,28 +975,25 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if err := wc.writeFrame(0x2, frame.body); err != nil {
 				return
 			}
-
-			// 等待客户端解码 ACK（最多 1.8s 防假死）；与此同时生产者已在后台并行采集下一帧！
 			ackTimer := time.NewTimer(1800 * time.Millisecond)
 			select {
-			case <-ctx.Done():
+			case <-subCtx.Done():
 				ackTimer.Stop()
 				return
 			case <-ackCh:
 				ackTimer.Stop()
-			case <-sendWakeCh:
+			case <-wakeCh:
 				ackTimer.Stop()
 				continue
 			case <-ackTimer.C:
 			}
-
 			if elapsed := time.Since(sendStart); elapsed < minInt {
 				sleepTimer := time.NewTimer(minInt - elapsed)
 				select {
-				case <-ctx.Done():
+				case <-subCtx.Done():
 					sleepTimer.Stop()
 					return
-				case <-sendWakeCh:
+				case <-wakeCh:
 					sleepTimer.Stop()
 				case <-sleepTimer.C:
 				}

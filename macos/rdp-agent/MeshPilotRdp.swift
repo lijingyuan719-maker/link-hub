@@ -56,6 +56,8 @@ final class MeshPilotRdpMac {
     private var sessions: [String: RdpSessionState] = [:]
     private let captureLock = NSLock()
     private let inputWake = InputWakeSignal()
+    private var privacyWindows: [NSWindow] = []
+    private var privacyActive = false
 
     init(authToken: String, port: UInt16) {
         self.authToken = authToken
@@ -198,15 +200,53 @@ final class MeshPilotRdpMac {
             }
         }
 
-        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
-        if contentLen > 2_097_152 { return nil }
-        while leftover.count < contentLen {
-            let n = recv(fd, &buf, buf.count, 0)
-            if n <= 0 { return nil }
-            leftover.append(buf, count: n)
+        let isChunked = (headers["transfer-encoding"]?.lowercased().contains("chunked") == true)
+        var body = Data()
+        let maxBody = 128 * 1024 * 1024
+        if isChunked {
+            let crlf = Data("\r\n".utf8)
+            while true {
+                while leftover.range(of: crlf) == nil {
+                    let n = recv(fd, &buf, buf.count, 0)
+                    if n <= 0 { return nil }
+                    leftover.append(buf, count: n)
+                }
+                guard let lineEnd = leftover.range(of: crlf) else { return nil }
+                let sizeStr = (String(data: leftover.subdata(in: 0..<lineEnd.lowerBound), encoding: .utf8) ?? "").split(separator: ";").first.map(String.init) ?? "0"
+                leftover.removeSubrange(0..<lineEnd.upperBound)
+                let chunkSize = Int(sizeStr.trimmingCharacters(in: .whitespaces), radix: 16) ?? 0
+                if chunkSize == 0 {
+                    // 消费末尾 CRLF
+                    while leftover.count < 2 {
+                        let n = recv(fd, &buf, buf.count, 0)
+                        if n <= 0 { break }
+                        leftover.append(buf, count: n)
+                    }
+                    if leftover.count >= 2 { leftover.removeSubrange(0..<2) }
+                    break
+                }
+                if body.count + chunkSize > maxBody { return nil }
+                while leftover.count < chunkSize + 2 {
+                    let n = recv(fd, &buf, buf.count, 0)
+                    if n <= 0 { return nil }
+                    leftover.append(buf, count: n)
+                }
+                body.append(leftover.subdata(in: 0..<chunkSize))
+                leftover.removeSubrange(0..<(chunkSize + 2))
+            }
+        } else {
+            let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+            if contentLen > maxBody { return nil }
+            while leftover.count < contentLen {
+                let n = recv(fd, &buf, buf.count, 0)
+                if n <= 0 { return nil }
+                leftover.append(buf, count: n)
+            }
+            if contentLen > 0 {
+                body = leftover.subdata(in: 0..<contentLen)
+                leftover.removeSubrange(0..<contentLen)
+            }
         }
-        let body = contentLen > 0 ? leftover.subdata(in: 0..<contentLen) : Data()
-        if contentLen > 0 { leftover.removeSubrange(0..<contentLen) }
 
         return HTTPRequest(method: method, path: path, query: query, headers: headers, body: body)
     }
@@ -285,6 +325,27 @@ final class MeshPilotRdpMac {
         if req.path == "/rdp/clipboard" {
             return handleClipboard(req)
         }
+        if req.path == "/rdp/privacy" && req.method == "POST" {
+            return handlePrivacy(req)
+        }
+        if req.path == "/rdp/audio" && req.method == "GET" {
+            return jsonResponse(501, [
+                "error": "audio_not_supported",
+                "message": "macOS 系统音频回传需安装虚拟声卡（如 BlackHole）；Windows 端支持原生零配置系统音频回传。"
+            ])
+        }
+        if req.path == "/rdp/files/list" && req.method == "GET" {
+            return handleFilesList(req)
+        }
+        if req.path == "/rdp/files/download" && req.method == "GET" {
+            return handleFilesDownload(req)
+        }
+        if req.path == "/rdp/files/upload" && req.method == "POST" {
+            return handleFilesUpload(req)
+        }
+        if req.path == "/rdp/p2p/offer" && req.method == "POST" {
+            return handleP2POfferProxy(req)
+        }
         return jsonResponse(404, ["error": "not_found"])
     }
 
@@ -338,6 +399,14 @@ final class MeshPilotRdpMac {
             "os": "macos",
             "hostname": Host.current().localizedName ?? "Mac",
             "displays": displays,
+            "capabilities": [
+                "h264": false,
+                "encoder": "",
+                "audio": false,
+                "privacy": true,
+                "files": true
+            ],
+            "privacyActive": privacyActive,
             "permissions": [
                 "screenRecording": hasScreen,
                 "accessibility": hasAx,
@@ -637,6 +706,28 @@ final class MeshPilotRdpMac {
         return jsonResponse(200, ["ok": true])
     }
 
+    private func handleP2POfferProxy(_ req: HTTPRequest) -> HTTPResponse {
+        guard let url = URL(string: "http://127.0.0.1:18093/p2p/offer") else {
+            return jsonResponse(500, ["error": "bad_url"])
+        }
+        var urlReq = URLRequest(url: url, timeoutInterval: 8)
+        urlReq.httpMethod = "POST"
+        urlReq.httpBody = req.body
+        urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlReq.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+
+        let sema = DispatchSemaphore(value: 0)
+        var outStatus = 502
+        var outData = Data("{\"error\":\"p2p_unreachable\"}".utf8)
+        URLSession.shared.dataTask(with: urlReq) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse { outStatus = http.statusCode }
+            if let d = data, !d.isEmpty { outData = d }
+            sema.signal()
+        }.resume()
+        _ = sema.wait(timeout: .now() + 8.5)
+        return HTTPResponse(status: outStatus, contentType: "application/json; charset=utf-8", body: outData)
+    }
+
     private func handleClipboard(_ req: HTTPRequest) -> HTTPResponse {
         if req.method == "GET" {
             let text = NSPasteboard.general.string(forType: .string) ?? ""
@@ -654,6 +745,119 @@ final class MeshPilotRdpMac {
             return jsonResponse(200, ["ok": true])
         }
         return jsonResponse(405, ["error": "method_not_allowed"])
+    }
+
+    private func handlePrivacy(_ req: HTTPRequest) -> HTTPResponse {
+        guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+            return jsonResponse(400, ["error": "invalid_json"])
+        }
+        let enabled = (obj["enabled"] as? Bool) ?? false
+        DispatchQueue.main.sync {
+            for w in self.privacyWindows { w.orderOut(nil) }
+            self.privacyWindows.removeAll()
+            if enabled {
+                for scr in NSScreen.screens {
+                    let w = NSWindow(contentRect: scr.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                    w.backgroundColor = .black
+                    w.isOpaque = true
+                    w.level = .screenSaver
+                    w.ignoresMouseEvents = true
+                    w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                    // sharingType = .none 使物理屏纯黑但 ScreenCaptureKit 采集完全穿透！
+                    w.sharingType = .none
+                    w.orderFrontRegardless()
+                    self.privacyWindows.append(w)
+                }
+                self.privacyActive = !self.privacyWindows.isEmpty
+            } else {
+                self.privacyActive = false
+            }
+        }
+        return jsonResponse(200, ["ok": true, "privacyActive": privacyActive])
+    }
+
+    private func isBlockedCloudPath(_ path: String) -> Bool {
+        let norm = path.lowercased()
+        return norm.contains("library/cloudstorage") ||
+               norm.contains("library/mobile documents") ||
+               norm.contains("onedrive") ||
+               norm.contains("icloud")
+    }
+
+    private func handleFilesList(_ req: HTTPRequest) -> HTTPResponse {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var target = (req.query["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.isEmpty { target = home }
+        if isBlockedCloudPath(target) {
+            return jsonResponse(403, ["error": "已禁止访问 OneDrive / iCloud 云盘按需占位目录"])
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: target, isDirectory: &isDir), isDir.boolValue else {
+            return jsonResponse(404, ["error": "目录不存在: \(target)"])
+        }
+        let url = URL(fileURLWithPath: target).standardizedFileURL
+        let parent = url.path == "/" ? "" : url.deletingLastPathComponent().path
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
+            return jsonResponse(500, ["error": "无法读取目录内容"])
+        }
+        var dirs: [[String: Any]] = []
+        var files: [[String: Any]] = []
+        for name in names.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            if name.hasPrefix(".") { continue }
+            let full = url.appendingPathComponent(name).path
+            if isBlockedCloudPath(full) { continue }
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: full) else { continue }
+            let ftype = attrs[.type] as? FileAttributeType
+            let mtime = Int(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970) ?? 0)
+            if ftype == .typeDirectory {
+                dirs.append(["name": name, "path": full, "isDir": true, "size": 0, "mtime": mtime])
+            } else if ftype == .typeRegular {
+                let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                files.append(["name": name, "path": full, "isDir": false, "size": sz, "mtime": mtime])
+            }
+        }
+        return jsonResponse(200, ["ok": true, "path": url.path, "parent": parent, "entries": dirs + files])
+    }
+
+    private func handleFilesDownload(_ req: HTTPRequest) -> HTTPResponse {
+        let path = (req.query["path"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.isEmpty || isBlockedCloudPath(path) {
+            return jsonResponse(403, ["error": "路径非法或禁止访问云盘目录"])
+        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular else {
+            return jsonResponse(404, ["error": "文件不存在"])
+        }
+        let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        if sz > 128 * 1024 * 1024 {
+            return jsonResponse(413, ["error": "单文件超过 128MB 传输上限"])
+        }
+        guard let data = FileManager.default.contents(atPath: path) else {
+            return jsonResponse(500, ["error": "读取文件失败"])
+        }
+        return HTTPResponse(status: 200, contentType: "application/octet-stream", body: data)
+    }
+
+    private func handleFilesUpload(_ req: HTTPRequest) -> HTTPResponse {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var dir = (req.query["dir"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if dir.isEmpty { dir = "\(home)/Downloads" }
+        if isBlockedCloudPath(dir) {
+            return jsonResponse(403, ["error": "禁止写入 OneDrive / iCloud 云盘目录"])
+        }
+        let rawName = (req.query["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = URL(fileURLWithPath: rawName).lastPathComponent
+        if safeName.isEmpty || safeName == "." || safeName == ".." || safeName == "/" {
+            return jsonResponse(400, ["error": "文件名无效"])
+        }
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let dst = URL(fileURLWithPath: dir).appendingPathComponent(safeName).path
+            try req.body.write(to: URL(fileURLWithPath: dst))
+            return jsonResponse(200, ["ok": true, "path": dst, "size": req.body.count])
+        } catch {
+            return jsonResponse(500, ["error": "保存文件失败: \(error.localizedDescription)"])
+        }
     }
 
     private func mapNormalizedPoint(displayIdx: Int, nx: Double, ny: Double) -> CGPoint {
@@ -881,5 +1085,10 @@ guard !token.isEmpty else {
     exit(1)
 }
 let port = UInt16(ProcessInfo.processInfo.environment["MESHPILOT_RDP_PORT"] ?? "18091") ?? 18091
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
 let server = MeshPilotRdpMac(authToken: token, port: port)
-server.start()
+DispatchQueue.global(qos: .userInteractive).async {
+    server.start()
+}
+app.run()
