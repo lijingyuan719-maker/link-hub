@@ -1,0 +1,14 @@
+[Unit]
+Description=Link (link-hub) Multi-Device AI & Remote Desktop Hub
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/link-hub/env
+ExecStart=/opt/link-hub/bin/link-server
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
