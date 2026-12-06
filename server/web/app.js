@@ -2077,9 +2077,13 @@
         let localIdx = -1;
         for (let j = state.messages.length - 1; j >= 0; j--) {
           const x = state.messages[j];
-          if (x && x.role === "user" && x.id && x.id.startsWith("local-") && (x.text || "").trim() === (m.text || "").trim()) {
-            localIdx = j;
-            break;
+          if (x && x.role === "user" && x.id && x.id.startsWith("local-")) {
+            const sameText = (x.text || "").trim() === (m.text || "").trim();
+            const recentTail = (j >= state.messages.length - 2) && (Date.now() - (x.createdAt || 0) < 20000);
+            if (sameText || recentTail) {
+              localIdx = j;
+              break;
+            }
           }
         }
         if (localIdx >= 0) {
@@ -2129,6 +2133,7 @@
 
   let sessionSyncInFlight = false;
   let lastResumeSyncAt = 0;
+  let lastStreamDeltaAt = 0;
   let listRefreshTimer = null;
 
   function scheduleLoadSessions() {
@@ -2137,6 +2142,19 @@
       listRefreshTimer = null;
       if (state.authenticated) loadSessions();
     }, 220);
+  }
+
+  function calcLocalLastContentSig() {
+    if (!state.messages.length) return 0;
+    const m = state.messages[state.messages.length - 1];
+    if (!m || m.pending) return 0;
+    const parts = Array.isArray(m.parts) ? m.parts : [];
+    let sig = (m.text || "").length + parts.length * 100;
+    for (const p of parts) {
+      sig += (p.text || "").length + (p.output || "").length;
+      if (p.status === "completed" || p.status === "error") sig += 50;
+    }
+    return sig;
   }
 
   function getLocalSyncMeta() {
@@ -2150,7 +2168,7 @@
     const localCount = typeof state.totalMessages === "number" && state.totalMessages > 0
       ? state.totalMessages
       : state.messages.filter((m) => m && m.id && !m.pending && !m.id.startsWith("local-") && !m.id.startsWith("pending-")).length;
-    return { lastMessageID: lastServerId, messageCount: localCount };
+    return { lastMessageID: lastServerId, messageCount: localCount, lastContentSig: calcLocalLastContentSig() };
   }
 
   function syncCurrentSessionMessages(sid, scrollOnNew = true) {
@@ -2165,10 +2183,12 @@
         const total = typeof r.total === "number" ? r.total : fresh.length;
         const hasMore = Boolean(r.hasMore);
         const freshLastId = fresh.length ? (fresh[fresh.length - 1].id || "") : "";
-        const changed = (freshLastId !== prevMeta.lastMessageID) || (total !== prevMeta.messageCount) || (fresh.length !== state.messages.length);
         state.messages = fresh;
         state.totalMessages = total;
         state.hasMoreHistory = hasMore;
+        lastStreamDeltaAt = Date.now();
+        const nextSig = calcLocalLastContentSig();
+        const changed = (freshLastId !== prevMeta.lastMessageID) || (total !== prevMeta.messageCount) || (nextSig !== prevMeta.lastContentSig);
         writeSessionCache(sid, fresh, total, hasMore);
         if (typeof r.busy === "boolean") {
           state.streaming = r.busy;
@@ -2194,14 +2214,26 @@
     const meta = getLocalSyncMeta();
     const serverLastId = d.lastMessageID || "";
     const serverCount = typeof d.messageCount === "number" ? d.messageCount : -1;
+    const serverSig = typeof d.lastContentSig === "number" ? d.lastContentSig : -1;
     const serverBusy = typeof d.busy === "boolean" ? d.busy : null;
     const missedMsg = (serverLastId && serverLastId !== meta.lastMessageID) ||
-      (serverCount >= 0 && serverCount !== meta.messageCount);
+      (serverCount >= 0 && serverCount !== meta.messageCount) ||
+      (serverSig >= 0 && serverSig !== meta.lastContentSig);
     const busyMismatch = serverBusy !== null && serverBusy !== Boolean(state.streaming);
     if (missedMsg || busyMismatch) {
       syncCurrentSessionMessages(d.sessionID, true);
     }
   }
+
+  // 进行中会话防卡死看门狗：若正在运行（或停在 Connecting）且超过 2.5s 未收到流式增量，自动拉取最新进度，彻底根除假 Connecting！
+  setInterval(() => {
+    if (!state.authenticated || !state.currentSessionId || state.sending) return;
+    const lastMsg = state.messages[state.messages.length - 1];
+    const stuckConnecting = Boolean(lastMsg && lastMsg.role === "assistant" && (lastMsg.pending || (!lastMsg.parts || lastMsg.parts.length === 0)));
+    if ((state.streaming || stuckConnecting) && (Date.now() - lastStreamDeltaAt > 2500)) {
+      syncCurrentSessionMessages(state.currentSessionId, true);
+    }
+  }, 2500);
 
   function handleSSEEvent(ev) {
     if (!ev || !ev.type) return;
@@ -2218,8 +2250,7 @@
     if (ev.type === "session.status") {
       if (d.sessionID && d.sessionID === state.currentSessionId) {
         const busy = Boolean(d.busy);
-        const lastMsg = state.messages[state.messages.length - 1];
-        if (!busy && (state.sending || (lastMsg && lastMsg.pending))) {
+        if (!busy && state.sending) {
           return;
         }
         state.streaming = busy;
@@ -2244,6 +2275,7 @@
         } else {
           state.messages = mergePreviewUrls(d.messages);
         }
+        lastStreamDeltaAt = Date.now();
         if (typeof d.total === "number" && d.total >= state.messages.length) {
           state.totalMessages = d.total;
         } else {
@@ -2298,6 +2330,7 @@
       }
       state.streaming = true;
       state.streamStartedAt = d.busyStartedAt || Date.now();
+      lastStreamDeltaAt = Date.now();
       state.livePhase = "收到新消息，Agent 正在思考…";
       if (d.assistantMessageID) {
         const lastMsg = state.messages[state.messages.length - 1];
@@ -2319,6 +2352,7 @@
     if (ev.type === "session.execution.started") {
       state.streaming = true;
       state.streamStartedAt = d.busyStartedAt || state.streamStartedAt || Date.now();
+      lastStreamDeltaAt = Date.now();
       state.livePhase = "Agent 已接收指令，正在开始推理…";
       startLiveTimer();
       refreshLivePhaseDOM();
@@ -2329,6 +2363,7 @@
 
     if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
       state.streaming = false;
+      lastStreamDeltaAt = Date.now();
       stopLiveTimer();
       state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
       syncSessionBusy(sid, false);
@@ -2350,7 +2385,11 @@
         }
         state.sessions = sr.sessions || [];
         renderSessions();
-      }).catch(() => {});
+      }).catch(() => {
+        setTimeout(() => {
+          if (state.currentSessionId === sid) syncCurrentSessionMessages(sid, true);
+        }, 1500);
+      });
       loadQuota(false);
       return;
     }
@@ -2364,6 +2403,7 @@
 
     const msgId = d.assistantMessageID;
     if (!msgId) return;
+    lastStreamDeltaAt = Date.now();
     const lastMsg = state.messages[state.messages.length - 1];
     let upgradedPending = false;
     if (lastMsg && lastMsg.role === "assistant" && lastMsg.pending) {
@@ -2456,12 +2496,15 @@
   function subscribeSessionWS(sessionId) {
     if (!sessionId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     try {
-      const meta = (sessionId === state.currentSessionId) ? getLocalSyncMeta() : { lastMessageID: "", messageCount: 0 };
+      const meta = (sessionId === state.currentSessionId)
+        ? getLocalSyncMeta()
+        : { lastMessageID: "", messageCount: 0, lastContentSig: 0 };
       state.ws.send(JSON.stringify({
         type: "subscribe",
         sessionID: sessionId,
         lastMessageID: meta.lastMessageID,
         messageCount: meta.messageCount,
+        lastContentSig: meta.lastContentSig,
       }));
     } catch {}
   }
@@ -2514,13 +2557,15 @@
       if (state.currentSessionId) {
         subscribeSessionWS(state.currentSessionId);
       }
+      const tailMsg = state.messages[state.messages.length - 1];
+      const needActiveSync = Boolean(state.streaming || (tailMsg && tailMsg.role === "assistant" && (tailMsg.pending || !tailMsg.parts || tailMsg.parts.length === 0)));
       if (wasRetry) {
         loadSessions();
         loadModels();
         loadNodes();
-        if (state.currentSessionId) {
-          syncCurrentSessionMessages(state.currentSessionId, true);
-        }
+      }
+      if (state.currentSessionId && (wasRetry || needActiveSync)) {
+        syncCurrentSessionMessages(state.currentSessionId, true);
       }
       state.wsPingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
@@ -3153,6 +3198,10 @@
         }
       });
       $("login-password").value = "";
+      if (isStandaloneRdp) {
+        location.reload();
+        return;
+      }
       showApp();
       await loadAll();
     } catch (err) {
@@ -3918,6 +3967,7 @@
     attachFiles: (files) => addAttachmentFiles(files),
     showToast: (msg, type) => showToast(msg, type),
     focusComposer: () => { if (composer) composer.focus(); },
+    resyncChat: () => resyncOnResume(true),
     fillComposerAndSend: async (text, autoSend) => {
       if (composer && text) {
         composer.value = composer.value ? `${composer.value}\n${text}` : text;
@@ -3942,37 +3992,39 @@
   }
 
   (async () => {
+    let authed = false;
     try {
       const res = await fetch("/hub/api/auth/me", { credentials: "same-origin" }).then((r) => r.json());
-      if (res.authenticated) {
-        if (isStandaloneRdp) {
-          state.authenticated = true;
-          loginView.classList.add("hidden");
-          appShell.classList.add("hidden");
-          await loadNodes().catch(() => {});
-          const targetNode = urlParams.get("node") || "";
-          const dispParam = parseInt(urlParams.get("display") || "0", 10);
-          const multiView = urlParams.get("view") === "all";
-          if (window.MeshPilotRDP) {
-            window.MeshPilotRDP.initDesktopTabs?.({ standalone: true, mode: "rdp" });
-            window.MeshPilotRDP.open(targetNode, {
-              display: Number.isFinite(dispParam) && dispParam >= 0 ? dispParam : 0,
-              multiView,
-              standalone: true,
-            });
-          }
-        } else {
-          showApp();
-          await loadAll();
-          if (window.MeshPilotRDP) {
-            window.MeshPilotRDP.initDesktopTabs?.({ standalone: isDetachedWindow, mode: "chat" });
-          }
-        }
-      } else {
-        showLogin();
-      }
+      authed = Boolean(res && res.authenticated);
     } catch {
+      authed = false;
+    }
+    if (!authed) {
       showLogin();
+      return;
+    }
+    if (isStandaloneRdp) {
+      state.authenticated = true;
+      $("login-view")?.classList.add("hidden");
+      $("app-view")?.classList.add("hidden");
+      await loadNodes().catch(() => {});
+      const targetNode = urlParams.get("node") || "";
+      const dispParam = parseInt(urlParams.get("display") || "0", 10);
+      const multiView = urlParams.get("view") === "all";
+      if (window.MeshPilotRDP) {
+        window.MeshPilotRDP.initDesktopTabs?.({ standalone: true, mode: "rdp" });
+        window.MeshPilotRDP.open(targetNode, {
+          display: Number.isFinite(dispParam) && dispParam >= 0 ? dispParam : 0,
+          multiView,
+          standalone: true,
+        });
+      }
+    } else {
+      showApp();
+      await loadAll().catch(() => {});
+      if (window.MeshPilotRDP) {
+        window.MeshPilotRDP.initDesktopTabs?.({ standalone: isDetachedWindow, mode: "chat" });
+      }
     }
   })();
 })();

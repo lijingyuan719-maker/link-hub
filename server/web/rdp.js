@@ -124,6 +124,8 @@
   const supportsWebCodecs = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
   const isClientMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
   const isDesktopViewport = () => window.innerWidth > 768;
+  const pageUrlParams = new URLSearchParams(location.search);
+  const isDetachedPage = pageUrlParams.get("detached") === "1" || pageUrlParams.get("mode") === "rdp";
   const winId = `rdp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const dragChannel = (typeof window.BroadcastChannel === "function") ? new BroadcastChannel("link_rdp_drag") : null;
 
@@ -131,6 +133,7 @@
   const state = {
     open: false,
     standalone: false,
+    tabReturnedToMain: false,
     desktopTabsReady: false,
     desktopTabs: [],
     activeTabId: "chat",
@@ -1217,12 +1220,19 @@
       } else if (m.type === "drag_done" && m.nodeId === state.nodeId) {
         state.remoteHandoff = null;
         state.activeButtons = 0;
+      } else if (m.type === "tab_return" && m.tab) {
+        reclaimDetachedTab(m.tab);
       }
     };
     setInterval(() => {
       if (state.open && state.nodeId) broadcastPeer({ type: "alive" });
     }, 4000);
-    window.addEventListener("beforeunload", () => broadcastPeer({ type: "bye" }));
+    const handleWindowUnload = () => {
+      returnCurrentTabToMain();
+      broadcastPeer({ type: "bye" });
+    };
+    window.addEventListener("pagehide", handleWindowUnload);
+    window.addEventListener("beforeunload", handleWindowUnload);
   }
 
   // ==================== 状态条与连接生命周期 ====================
@@ -1451,6 +1461,7 @@
       document.exitFullscreen?.().catch(() => {});
     }
     if (state.standalone) {
+      returnCurrentTabToMain();
       window.close();
       setTimeout(() => {
         if (!window.closed) location.href = "/";
@@ -2831,22 +2842,128 @@
     renderWorkspaceTabs();
   }
 
+  function parseTabFromUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.origin);
+      const mode = u.searchParams.get("mode") || "";
+      if (mode === "chat") {
+        return { id: "chat", kind: "chat", label: "💬 对话", sub: "", closable: false };
+      }
+      if (mode === "rdp") {
+        const nodeId = u.searchParams.get("node") || "";
+        if (!nodeId) return null;
+        const dispRaw = parseInt(u.searchParams.get("display") || "0", 10);
+        const display = Number.isFinite(dispRaw) && dispRaw >= 0 ? dispRaw : 0;
+        const multiView = u.searchParams.get("view") === "all";
+        const dev = shortNodeTitle(nodeId);
+        const label = multiView
+          ? `⊞ ${dev} · 双屏并排`
+          : `🖥 ${dev} · ${display === 0 ? "主显示器" : `显示器 ${display + 1}`}`;
+        return {
+          id: makeRdpTabId(nodeId, display, multiView),
+          kind: "rdp",
+          nodeId,
+          display,
+          multiView,
+          label,
+          sub: "",
+          closable: true,
+        };
+      }
+    } catch {}
+    return null;
+  }
+
+  function buildCurrentDetachedTabInfo() {
+    const cur = state.desktopTabs.find((t) => t.id === state.activeTabId) || state.desktopTabs[0];
+    if (cur) {
+      return {
+        id: cur.id,
+        kind: cur.kind,
+        nodeId: cur.nodeId || "",
+        display: cur.display || 0,
+        multiView: Boolean(cur.multiView),
+        label: cur.label,
+        sub: cur.sub || "",
+        closable: cur.kind !== "chat",
+      };
+    }
+    return parseTabFromUrl(location.href);
+  }
+
+  function returnCurrentTabToMain() {
+    if (!(state.standalone || isDetachedPage) || state.tabReturnedToMain) return;
+    state.tabReturnedToMain = true;
+    const tab = buildCurrentDetachedTabInfo();
+    if (tab) {
+      broadcastPeer({ type: "tab_return", tab });
+    }
+  }
+
+  function sortDesktopTabs() {
+    state.desktopTabs.sort((a, b) => {
+      if (a.kind === "chat" && b.kind !== "chat") return -1;
+      if (b.kind === "chat" && a.kind !== "chat") return 1;
+      const na = a.nodeId || "";
+      const nb = b.nodeId || "";
+      if (na !== nb) return na.localeCompare(nb);
+      const ra = a.multiView ? 9999 : (a.display || 0);
+      const rb = b.multiView ? 9999 : (b.display || 0);
+      return ra - rb;
+    });
+  }
+
+  function reclaimDetachedTab(tabOrUrl) {
+    if (state.standalone || isDetachedPage || !state.desktopTabsReady) return;
+    const raw = (typeof tabOrUrl === "string") ? parseTabFromUrl(tabOrUrl) : tabOrUrl;
+    if (!raw || !raw.id) return;
+    if (state.desktopTabs.some((t) => t.id === raw.id)) return;
+    const tab = {
+      id: raw.id,
+      kind: raw.kind || "rdp",
+      nodeId: raw.nodeId || "",
+      display: Number.isFinite(raw.display) ? raw.display : 0,
+      multiView: Boolean(raw.multiView),
+      label: raw.label || (raw.kind === "chat" ? "💬 对话" : `🖥 ${shortNodeTitle(raw.nodeId)}`),
+      sub: raw.sub || "",
+      closable: raw.kind !== "chat",
+    };
+    if (tab.kind === "rdp" && state.nodeId === tab.nodeId && state.displays.length && !tab.multiView) {
+      const d = state.displays.find((x) => x.id === tab.display);
+      if (d) {
+        tab.label = `🖥 ${shortNodeTitle(tab.nodeId)} · ${d.primary ? "主显示器" : `显示器 ${d.id + 1}`}`;
+        tab.sub = (d.width && d.height) ? `${d.width}×${d.height}` : tab.sub;
+      }
+    }
+    state.desktopTabs.push(tab);
+    sortDesktopTabs();
+    renderWorkspaceTabs();
+    toast(`已将「${tab.label}」收回主窗口标签栏`, "info");
+  }
+
   function renderWorkspaceTabs() {
     if (!linkTabList || !state.desktopTabsReady) return;
-    linkTabList.innerHTML = state.desktopTabs.map((t) => {
+    const tabsHtml = state.desktopTabs.map((t) => {
       const act = t.id === state.activeTabId ? "active" : "";
       const closeHtml = t.closable
         ? `<button type="button" class="link-wtab-close" data-wtab-close="${esc(t.id)}" title="关闭标签页">✕</button>`
         : "";
       const subHtml = t.sub ? `<span class="link-wtab-sub">${esc(t.sub)}</span>` : "";
+      const tip = (state.standalone || isDetachedPage)
+        ? "独立窗口 · 关闭窗口自动收回主窗口标签栏"
+        : "单击切换 · 向下/向外拖出即拆为独立原生窗口";
       return `
-        <div class="link-wtab ${act}" role="tab" data-wtab-id="${esc(t.id)}" title="单击切换 · 向下/向外拖出即拆为独立原生窗口">
+        <div class="link-wtab ${act}" role="tab" data-wtab-id="${esc(t.id)}" title="${tip}">
           <span>${esc(t.label)}</span>
           ${subHtml}
           ${closeHtml}
         </div>
       `;
     }).join("");
+    const dockBtnHtml = (state.standalone || isDetachedPage)
+      ? `<button type="button" class="link-wtab-dock" data-wtab-dock="1" title="关闭独立窗口并将此标签收回主窗口">↩ 收回主窗</button>`
+      : "";
+    linkTabList.innerHTML = tabsHtml + dockBtnHtml;
 
     const activeTab = state.desktopTabs.find((t) => t.id === state.activeTabId);
     const showingRdp = Boolean(activeTab && activeTab.kind === "rdp" && state.open);
@@ -2863,9 +2980,10 @@
     state.activeTabId = tab.id;
     closePopovers();
     if (tab.kind === "chat") {
-      // 切回 AI 对话：隐藏远控画布并暂停视频流（0 流量，随时秒切回）
+      // 切回 AI 对话：隐藏远控画布并暂停视频流（0 流量，随时秒切回），并立即同步最新对话消息
       if (state.open) {
         releaseAllInputs();
+        state.paused = true;
         setStreamsPaused(true);
         overlay.classList.add("hidden");
         document.body.classList.remove("rdp-active");
@@ -2873,29 +2991,38 @@
       const appView = $("app-view");
       if (appView) appView.classList.remove("hidden");
       renderWorkspaceTabs();
+      bridge()?.resyncChat?.();
       return;
     }
 
     // 切到某个远控标签页
     overlay.classList.remove("hidden");
     document.body.classList.add("rdp-active");
-    if (!state.open || state.nodeId !== tab.nodeId) {
+    const wsAlive = Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
+    if (!state.open || state.nodeId !== tab.nodeId || !wsAlive) {
       open(tab.nodeId, { display: tab.display || 0, multiView: Boolean(tab.multiView), standalone: state.standalone });
       return;
     }
-    // 同一台设备：秒切单屏/双屏并排并自动恢复视频流
+    // 同一台设备且长连接存活：秒切单屏/双屏并排并自动恢复视频流
     state.paused = false;
+    state.autoPausedByHide = false;
     syncPauseUI();
     if (tab.multiView) {
+      hideStatus();
       if (!state.multiView) enterMultiView();
       else setStreamsPaused(false);
     } else {
+      const nextDisp = tab.display || 0;
       if (state.multiView) {
-        exitMultiView(tab.display || 0);
+        exitMultiView(nextDisp);
       } else {
-        const changedDisp = state.display !== (tab.display || 0);
-        state.display = tab.display || 0;
-        if (changedDisp) resetH264Decoder();
+        const changedDisp = state.display !== nextDisp;
+        state.display = nextDisp;
+        if (changedDisp) {
+          resetH264Decoder();
+          state.hasFrame = false;
+          showStatus("正在切换显示器...", "正在请求新显示器关键帧", { loading: true });
+        }
         syncDeviceUI();
         sendControl({ type: "config", paused: false, display: state.display, requestKeyframe: true });
       }
@@ -2911,8 +3038,17 @@
     state.desktopTabs.splice(idx, 1);
 
     if (state.desktopTabs.length === 0) {
-      if (state.open) close();
-      else window.close();
+      if (state.standalone || isDetachedPage) {
+        returnCurrentTabToMain();
+        if (state.open) close();
+        else window.close();
+      } else {
+        // 主窗口绝不自我关闭：若标签清空则自动恢复「对话」标签
+        state.desktopTabs = [{ id: "chat", kind: "chat", label: "💬 对话", sub: "", closable: false }];
+        state.activeTabId = "chat";
+        if (state.open) close();
+        else activateWorkspaceTab("chat");
+      }
       return;
     }
 
@@ -2939,16 +3075,24 @@
       ok = openDetachedWindow(tab.nodeId, tab.display || 0, Boolean(tab.multiView), dropPos);
     }
     if (!ok) return;
-    // 若当前窗口还保留有其它标签，则将撕出的标签从本窗口移除（完全对齐 Chrome 标签页体验）
-    if (state.desktopTabs.length > 1 && tab.closable) {
+    // 若当前窗口还保留有其它标签，则将撕出的标签从本窗口移除（关闭独立窗口时会自动收回！）
+    if (state.desktopTabs.length > 1) {
       closeWorkspaceTab(tab.id);
     }
   }
 
-  // 绑定顶部浏览器式标签栏的点击、拖拽撕窗与「＋」菜单
+  // 绑定顶部浏览器式标签栏的点击、拖拽撕窗与「＋」菜单（严禁在 pointerdown 抢占 PointerCapture，否则吞掉单击事件！）
   if (linkTabList) {
     let wtabDrag = null;
     linkTabList.addEventListener("click", (e) => {
+      const dockEl = e.target.closest("[data-wtab-dock]");
+      if (dockEl) {
+        e.stopPropagation();
+        returnCurrentTabToMain();
+        if (state.open) close();
+        else window.close();
+        return;
+      }
       const closeEl = e.target.closest("[data-wtab-close]");
       if (closeEl) {
         e.stopPropagation();
@@ -2956,26 +3100,25 @@
         return;
       }
       const tabEl = e.target.closest("[data-wtab-id]");
-      if (tabEl && !tabEl._justTorn) {
+      if (tabEl && !tabEl._justHandled) {
         activateWorkspaceTab(tabEl.dataset.wtabId);
       }
     });
 
     linkTabList.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("[data-wtab-close]")) return;
+      if (e.button !== 0 || e.target.closest("[data-wtab-close], [data-wtab-dock]")) return;
       const tabEl = e.target.closest("[data-wtab-id]");
       if (!tabEl) return;
       const tab = state.desktopTabs.find((t) => t.id === tabEl.dataset.wtabId);
       if (!tab) return;
       wtabDrag = { tab, tabEl, sx: e.clientX, sy: e.clientY, torn: false, pointerId: e.pointerId };
-      try { linkTabList.setPointerCapture(e.pointerId); } catch {}
     });
 
-    linkTabList.addEventListener("pointermove", (e) => {
-      if (!wtabDrag) return;
+    window.addEventListener("pointermove", (e) => {
+      if (!wtabDrag || e.pointerId !== wtabDrag.pointerId) return;
       const dy = e.clientY - wtabDrag.sy;
       const dist = Math.hypot(e.clientX - wtabDrag.sx, dy);
-      if (!wtabDrag.torn && (dy > 34 || dist > 52)) {
+      if (!wtabDrag.torn && !(state.standalone || isDetachedPage) && (dy > 34 || dist > 52)) {
         wtabDrag.torn = true;
         if (tearGhost) {
           tearGhost.textContent = `↗ 松手拆出独立窗口：${wtabDrag.tab.label}`;
@@ -2989,24 +3132,32 @@
     });
 
     const finishWtabDrag = (e) => {
-      if (!wtabDrag) return;
+      if (!wtabDrag || (e.pointerId !== undefined && e.pointerId !== wtabDrag.pointerId)) return;
       const d = wtabDrag;
       wtabDrag = null;
-      try { linkTabList.releasePointerCapture(d.pointerId); } catch {}
       if (tearGhost) tearGhost.classList.add("hidden");
       if (d.torn) {
-        d.tabEl._justTorn = true;
-        setTimeout(() => { d.tabEl._justTorn = false; }, 120);
+        d.tabEl._justHandled = true;
+        setTimeout(() => { d.tabEl._justHandled = false; }, 160);
         const dropPos = {
           x: (window.screenX || 0) + e.clientX - 420,
           y: (window.screenY || 0) + e.clientY - 24,
         };
         tearOutWorkspaceTab(d.tab, dropPos);
+      } else if (e.type === "pointerup") {
+        const dist = Math.hypot(e.clientX - d.sx, e.clientY - d.sy);
+        if (dist <= 16) {
+          d.tabEl._justHandled = true;
+          setTimeout(() => { d.tabEl._justHandled = false; }, 160);
+          activateWorkspaceTab(d.tab.id);
+        }
       }
     };
-    linkTabList.addEventListener("pointerup", finishWtabDrag);
-    linkTabList.addEventListener("pointercancel", finishWtabDrag);
+    window.addEventListener("pointerup", finishWtabDrag);
+    window.addEventListener("pointercancel", finishWtabDrag);
   }
+
+  window.__linkReturnDetachedTab = reclaimDetachedTab;
 
   if (linkTabAddBtn && linkTabAddMenu) {
     linkTabAddBtn.addEventListener("click", (e) => {

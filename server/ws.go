@@ -152,6 +152,33 @@ func (w *wsSSEBridgeWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func calcLastMessageSignature(msgs []HubMessage) (string, int) {
+	if len(msgs) == 0 {
+		return "", 0
+	}
+	m := msgs[len(msgs)-1]
+	sig := utf16Len(m.Text) + len(m.Parts)*100
+	for _, p := range m.Parts {
+		sig += utf16Len(p.Text) + utf16Len(p.Output)
+		if p.Status == "completed" || p.Status == "error" {
+			sig += 50
+		}
+	}
+	return m.ID, sig
+}
+
 // handleWebSocket 升级并维持客户端长连接：推送实时对话事件、心跳保活、版本信息并响应会话快照订阅
 func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter, frontendVersion string) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -230,10 +257,11 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 					return
 				}
 				var req struct {
-					Type          string `json:"type"`
-					SessionID     string `json:"sessionID"`
-					LastMessageID string `json:"lastMessageID"`
-					MessageCount  *int   `json:"messageCount"`
+					Type           string `json:"type"`
+					SessionID      string `json:"sessionID"`
+					LastMessageID  string `json:"lastMessageID"`
+					MessageCount   *int   `json:"messageCount"`
+					LastContentSig *int   `json:"lastContentSig"`
 				}
 				if json.Unmarshal(msgBuf.Bytes(), &req) != nil {
 					msgBuf.Reset()
@@ -250,10 +278,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 						msgs, merr := brain.GetMessages(sctx, req.SessionID)
 						scancel()
 						if serr == nil && merr == nil {
-							lastID := ""
-							if len(msgs) > 0 {
-								lastID = msgs[len(msgs)-1].ID
-							}
+							lastID, lastSig := calcLastMessageSignature(msgs)
 							busyStarted := int64(0)
 							if sess.Busy {
 								busyStarted = sess.BusyStartedAt
@@ -261,11 +286,12 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 							pong, _ := json.Marshal(map[string]any{
 								"type": "pong",
 								"data": map[string]any{
-									"sessionID":     req.SessionID,
-									"busy":          sess.Busy,
-									"busyStartedAt": busyStarted,
-									"messageCount":  len(msgs),
-									"lastMessageID": lastID,
+									"sessionID":      req.SessionID,
+									"busy":           sess.Busy,
+									"busyStartedAt":  busyStarted,
+									"messageCount":   len(msgs),
+									"lastMessageID":  lastID,
+									"lastContentSig": lastSig,
 								},
 							})
 							_ = wc.writeFrame(0x1, pong)
@@ -282,21 +308,20 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 							scancel()
 							if merr == nil {
 								msgCount := len(msgs)
-								lastID := ""
-								if msgCount > 0 {
-									lastID = msgs[msgCount-1].ID
-								}
+								lastID, lastSig := calcLastMessageSignature(msgs)
 								stale := (req.MessageCount != nil && *req.MessageCount != msgCount) ||
-									(req.LastMessageID != "" && req.LastMessageID != lastID)
+									(req.LastMessageID != "" && req.LastMessageID != lastID) ||
+									(req.LastContentSig != nil && *req.LastContentSig != lastSig)
 								if !sess.Busy && !stale {
 									st, _ := json.Marshal(map[string]any{
 										"type": "session.status",
 										"data": map[string]any{
-											"sessionID":     req.SessionID,
-											"busy":          false,
-											"busyStartedAt": 0,
-											"messageCount":  msgCount,
-											"lastMessageID": lastID,
+											"sessionID":      req.SessionID,
+											"busy":           false,
+											"busyStartedAt":  0,
+											"messageCount":   msgCount,
+											"lastMessageID":  lastID,
+											"lastContentSig": lastSig,
 										},
 									})
 									_ = wc.writeFrame(0x1, st)
@@ -312,13 +337,14 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 									snap, _ := json.Marshal(map[string]any{
 										"type": "session.snapshot",
 										"data": map[string]any{
-											"sessionID":     req.SessionID,
-											"busy":          sess.Busy,
-											"busyStartedAt": busyStarted,
-											"partial":       true,
-											"total":         msgCount,
-											"lastMessageID": lastID,
-											"messages":      compactMessagesForLite(tail),
+											"sessionID":      req.SessionID,
+											"busy":           sess.Busy,
+											"busyStartedAt":  busyStarted,
+											"partial":        true,
+											"total":          msgCount,
+											"lastMessageID":  lastID,
+											"lastContentSig": lastSig,
+											"messages":       compactMessagesForLite(tail),
 										},
 									})
 									_ = wc.writeFrame(0x1, snap)

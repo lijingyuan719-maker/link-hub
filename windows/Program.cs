@@ -477,6 +477,22 @@ internal sealed class HubForm : Form
             DefaultBackgroundColor = popup.BackColor,
         };
         popup.Controls.Add(childView);
+        popup.FormClosed += (_, _) =>
+        {
+            if (IsDisposed || _webView.CoreWebView2 == null) return;
+            var jsUrl = JsonSerializer.Serialize(uri.AbsoluteUri);
+            try
+            {
+                BeginInvoke(() =>
+                {
+                    if (!IsDisposed && _webView.CoreWebView2 != null)
+                    {
+                        _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__linkReturnDetachedTab && window.__linkReturnDetachedTab({jsUrl});");
+                    }
+                });
+            }
+            catch { }
+        };
         popup.Show();
         try
         {
@@ -484,6 +500,51 @@ internal sealed class HubForm : Form
             childView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             childView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             childView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
+            // 同步主窗口 Cookie 到独立窗口，避免重复登录
+            bool hasSessionCookie = false;
+            try
+            {
+                if (_webView.CoreWebView2 != null)
+                {
+                    var mainCookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(_hubUrl);
+                    foreach (var c in mainCookies)
+                    {
+                        if (string.Equals(c.Name, "agenthub_session", StringComparison.Ordinal))
+                        {
+                            hasSessionCookie = true;
+                        }
+                        childView.CoreWebView2.CookieManager.AddOrUpdateCookie(c);
+                    }
+                }
+            }
+            catch { }
+            if (!hasSessionCookie && !string.IsNullOrEmpty(_hubPassword))
+            {
+                await AutoLoginCookieAsync(childView.CoreWebView2.CookieManager);
+            }
+            bool childFallbackDone = false;
+            childView.CoreWebView2.NavigationCompleted += async (_, args) =>
+            {
+                if (childFallbackDone || !args.IsSuccess || string.IsNullOrEmpty(_hubPassword)) return;
+                var src = childView.CoreWebView2.Source ?? "";
+                if (!src.StartsWith(_hubUrl, StringComparison.OrdinalIgnoreCase)) return;
+                childFallbackDone = true;
+                var jsPw = JsonSerializer.Serialize(_hubPassword);
+                var js = $@"(function(){{
+                  fetch('/hub/api/auth/me', {{credentials:'same-origin'}})
+                    .then(function(r){{ return r.json(); }})
+                    .then(function(d){{
+                      if (d && d.authenticated) return;
+                      return fetch('/hub/api/auth/login', {{
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {{'Content-Type': 'application/json'}},
+                        body: JSON.stringify({{password: {jsPw}}})
+                      }}).then(function(r){{ if (r.ok) location.reload(); }});
+                    }});
+                }})();";
+                try { await childView.CoreWebView2.ExecuteScriptAsync(js); } catch { }
+            };
             childView.CoreWebView2.DocumentTitleChanged += (_, _) =>
             {
                 if (!popup.IsDisposed && !string.IsNullOrWhiteSpace(childView.CoreWebView2.DocumentTitle))
@@ -538,11 +599,13 @@ internal sealed class HubForm : Form
     }
 
     // 启动时若配置了口令则自动换取 30 天 HttpOnly Cookie 并写入 WebView2 CookieStore
-    private async Task AutoLoginCookieAsync()
+    private async Task AutoLoginCookieAsync(CoreWebView2CookieManager? targetMgr = null)
     {
         if (string.IsNullOrEmpty(_hubPassword)) return;
         try
         {
+            var mgr = targetMgr ?? _webView.CoreWebView2?.CookieManager;
+            if (mgr == null) return;
             using var handler = new HttpClientHandler { UseCookies = false };
             using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
             var payload = JsonSerializer.Serialize(new { password = _hubPassword });
@@ -562,7 +625,7 @@ internal sealed class HubForm : Form
                     continue;
                 }
                 var val = firstPart.Substring(prefix.Length);
-                var cookie = _webView.CoreWebView2.CookieManager.CreateCookie(
+                var cookie = mgr.CreateCookie(
                     "agenthub_session",
                     val,
                     host,
@@ -572,7 +635,7 @@ internal sealed class HubForm : Form
                 cookie.IsSecure = true;
                 cookie.SameSite = CoreWebView2CookieSameSiteKind.Lax;
                 cookie.Expires = DateTime.UtcNow.AddDays(30);
-                _webView.CoreWebView2.CookieManager.AddOrUpdateCookie(cookie);
+                mgr.AddOrUpdateCookie(cookie);
             }
         }
         catch

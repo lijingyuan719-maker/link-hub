@@ -6,10 +6,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var window: NSWindow!
     private var webView: WKWebView!
     private var childWindows: [NSWindow] = []
+    private var childWindowUrls: [ObjectIdentifier: String] = [:]
+    private var fallbackCheckedViews: Set<ObjectIdentifier> = []
     private var statusItem: NSStatusItem!
     private var nodeStatusMenuItem: NSMenuItem!
     private var probeTimer: Timer?
-    private var webFallbackDone = false
     private var startupAutoChecked = false
     private var restartingNode = false
     private var lastAutoReconnect = Date.distantPast
@@ -291,6 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             pop.contentView = childWeb
             pop.delegate = self
             childWindows.append(pop)
+            childWindowUrls[ObjectIdentifier(pop)] = url.absoluteString
             pop.makeKeyAndOrderFront(nil)
             return childWeb
         }
@@ -310,8 +312,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func windowWillClose(_ notification: Notification) {
         if let win = notification.object as? NSWindow, win !== self.window {
+            if let childWeb = win.contentView as? WKWebView {
+                fallbackCheckedViews.remove(ObjectIdentifier(childWeb))
+            }
+            let closedUrl = childWindowUrls.removeValue(forKey: ObjectIdentifier(win))
             childWindows.removeAll { $0 === win }
+            if let closedUrl,
+               let data = try? JSONSerialization.data(withJSONObject: [closedUrl]),
+               let arrStr = String(data: data, encoding: .utf8),
+               arrStr.count >= 2 {
+                let jsStr = String(arrStr.dropFirst().dropLast())
+                DispatchQueue.main.async { [weak self] in
+                    self?.webView.evaluateJavaScript("window.__linkReturnDetachedTab && window.__linkReturnDetachedTab(\(jsStr));", completionHandler: nil)
+                }
+            }
         }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let win = webView.window, win !== self.window, let t = webView.title, !t.isEmpty {
+            win.title = t
+        }
+        let vid = ObjectIdentifier(webView)
+        guard !fallbackCheckedViews.contains(vid),
+              let urlStr = webView.url?.absoluteString,
+              urlStr.hasPrefix(hubURL.absoluteString) else { return }
+        fallbackCheckedViews.insert(vid)
+        let pw = resolvePassword()
+        guard !pw.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: [pw]),
+              let arrStr = String(data: data, encoding: .utf8),
+              arrStr.count >= 2 else { return }
+        let jsPw = String(arrStr.dropFirst().dropLast())
+        let js = """
+        (function(){
+          fetch('/hub/api/auth/me', {credentials:'same-origin'})
+            .then(function(r){ return r.json(); })
+            .then(function(d){
+              if (d && d.authenticated) return;
+              return fetch('/hub/api/auth/login', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({password: \(jsPw)})
+              }).then(function(r){ if (r.ok) location.reload(); });
+            });
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     @objc private func openPrivacySettings() {
