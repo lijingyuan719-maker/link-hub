@@ -2122,12 +2122,92 @@
     }
   }
 
+  let sessionSyncInFlight = false;
+  let lastResumeSyncAt = 0;
+  let listRefreshTimer = null;
+
+  function scheduleLoadSessions() {
+    if (listRefreshTimer) return;
+    listRefreshTimer = setTimeout(() => {
+      listRefreshTimer = null;
+      if (state.authenticated) loadSessions();
+    }, 220);
+  }
+
+  function getLocalSyncMeta() {
+    let lastServerId = "";
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const m = state.messages[i];
+      if (!m || !m.id || m.pending || m.id.startsWith("local-") || m.id.startsWith("pending-")) continue;
+      lastServerId = m.id;
+      break;
+    }
+    const localCount = typeof state.totalMessages === "number" && state.totalMessages > 0
+      ? state.totalMessages
+      : state.messages.filter((m) => m && m.id && !m.pending && !m.id.startsWith("local-") && !m.id.startsWith("pending-")).length;
+    return { lastMessageID: lastServerId, messageCount: localCount };
+  }
+
+  function syncCurrentSessionMessages(sid, scrollOnNew = true) {
+    if (!sid || sid !== state.currentSessionId || !state.authenticated) return;
+    if (state.sending || sessionSyncInFlight) return;
+    sessionSyncInFlight = true;
+    const prevMeta = getLocalSyncMeta();
+    api(messagesUrl(sid))
+      .then((r) => {
+        if (state.currentSessionId !== sid || state.sending) return;
+        const fresh = mergePreviewUrls(r.messages);
+        const total = typeof r.total === "number" ? r.total : fresh.length;
+        const hasMore = Boolean(r.hasMore);
+        const freshLastId = fresh.length ? (fresh[fresh.length - 1].id || "") : "";
+        const changed = (freshLastId !== prevMeta.lastMessageID) || (total !== prevMeta.messageCount) || (fresh.length !== state.messages.length);
+        state.messages = fresh;
+        state.totalMessages = total;
+        state.hasMoreHistory = hasMore;
+        writeSessionCache(sid, fresh, total, hasMore);
+        if (typeof r.busy === "boolean") {
+          state.streaming = r.busy;
+          if (r.busy) {
+            if (r.busyStartedAt) state.streamStartedAt = r.busyStartedAt;
+            startLiveTimer();
+          } else {
+            stopLiveTimer();
+          }
+          syncSessionBusy(sid, r.busy);
+          updateSendButton();
+        }
+        renderMessages((scrollOnNew && changed && state.autoScrollLocked) ? "auto" : "none");
+      })
+      .catch(() => {})
+      .finally(() => {
+        sessionSyncInFlight = false;
+      });
+  }
+
+  function reconcileServerSyncState(d) {
+    if (!d || !d.sessionID || d.sessionID !== state.currentSessionId || state.sending) return;
+    const meta = getLocalSyncMeta();
+    const serverLastId = d.lastMessageID || "";
+    const serverCount = typeof d.messageCount === "number" ? d.messageCount : -1;
+    const serverBusy = typeof d.busy === "boolean" ? d.busy : null;
+    const missedMsg = (serverLastId && serverLastId !== meta.lastMessageID) ||
+      (serverCount >= 0 && serverCount !== meta.messageCount);
+    const busyMismatch = serverBusy !== null && serverBusy !== Boolean(state.streaming);
+    if (missedMsg || busyMismatch) {
+      syncCurrentSessionMessages(d.sessionID, true);
+    }
+  }
+
   function handleSSEEvent(ev) {
     if (!ev || !ev.type) return;
     pulseWsRx();
     const d = ev.data || {};
     if (ev.type === "server.hello") {
       handleServerHello(d.frontendVersion);
+      return;
+    }
+    if (ev.type === "session.list.changed") {
+      scheduleLoadSessions();
       return;
     }
     if (ev.type === "session.status") {
@@ -2146,16 +2226,25 @@
         }
         syncSessionBusy(d.sessionID, busy);
         updateSendButton();
+        reconcileServerSyncState(d);
       }
       return;
     }
     if (ev.type === "session.snapshot") {
       if (d.sessionID && d.sessionID === state.currentSessionId) {
+        const prevCount = state.messages.length;
+        const prevLastId = prevCount ? (state.messages[prevCount - 1].id || "") : "";
         if (d.partial) {
           mergePartialSnapshot(d.messages);
         } else {
           state.messages = mergePreviewUrls(d.messages);
         }
+        if (typeof d.total === "number" && d.total >= state.messages.length) {
+          state.totalMessages = d.total;
+        } else {
+          state.totalMessages = Math.max(state.totalMessages || 0, state.messages.length);
+        }
+        writeSessionCache(d.sessionID, state.messages, state.totalMessages, state.hasMoreHistory);
         const busy = Boolean(d.busy);
         state.streaming = busy;
         if (busy) {
@@ -2166,16 +2255,19 @@
         }
         syncSessionBusy(d.sessionID, busy);
         updateSendButton();
-        scheduleRenderMessages("none", null);
+        const nextLastId = state.messages.length ? (state.messages[state.messages.length - 1].id || "") : "";
+        const appended = (state.messages.length > prevCount) || (nextLastId !== prevLastId);
+        scheduleRenderMessages((appended && state.autoScrollLocked) ? "auto" : "none", null);
       }
       return;
     }
 
     const sid = d.sessionID;
     if (!sid || sid !== state.currentSessionId) {
-      if (ev.type === "session.execution.started") {
+      if (ev.type === "session.user.message" || ev.type === "session.execution.started") {
+        state.sessionCache.delete(sid);
         if (!syncSessionBusy(sid, true)) {
-          api("/hub/api/sessions").then((r) => { state.sessions = r.sessions || []; renderSessions(); }).catch(() => {});
+          scheduleLoadSessions();
         }
       } else if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
         state.sessionCache.delete(sid);
@@ -2187,8 +2279,35 @@
         if (ev.type === "session.execution.succeeded" && bgSess && bgSess.title) {
           showToast(`「${bgSess.title}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
         }
-        api("/hub/api/sessions").then((r) => { state.sessions = r.sessions || []; renderSessions(); }).catch(() => {});
+        scheduleLoadSessions();
       }
+      return;
+    }
+
+    if (ev.type === "session.user.message") {
+      if (d.message) {
+        mergePartialSnapshot([d.message]);
+      }
+      if (typeof d.messageCount === "number" && d.messageCount > (state.totalMessages || 0)) {
+        state.totalMessages = d.messageCount;
+      }
+      state.streaming = true;
+      state.streamStartedAt = d.busyStartedAt || Date.now();
+      state.livePhase = "收到新消息，Agent 正在思考…";
+      if (d.assistantMessageID) {
+        const lastMsg = state.messages[state.messages.length - 1];
+        if (lastMsg && lastMsg.role === "assistant" && lastMsg.pending) {
+          lastMsg.id = d.assistantMessageID;
+          lastMsg.pending = false;
+        } else {
+          ensureAssistantMsg(d.assistantMessageID);
+        }
+      }
+      writeSessionCache(sid, state.messages, state.totalMessages || state.messages.length, state.hasMoreHistory);
+      startLiveTimer();
+      syncSessionBusy(sid, true);
+      updateSendButton();
+      scheduleRenderMessages(state.autoScrollLocked ? "auto" : "none", null);
       return;
     }
 
@@ -2332,7 +2451,13 @@
   function subscribeSessionWS(sessionId) {
     if (!sessionId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     try {
-      state.ws.send(JSON.stringify({ type: "subscribe", sessionID: sessionId }));
+      const meta = (sessionId === state.currentSessionId) ? getLocalSyncMeta() : { lastMessageID: "", messageCount: 0 };
+      state.ws.send(JSON.stringify({
+        type: "subscribe",
+        sessionID: sessionId,
+        lastMessageID: meta.lastMessageID,
+        messageCount: meta.messageCount,
+      }));
     } catch {}
   }
 
@@ -2388,19 +2513,31 @@
         loadSessions();
         loadModels();
         loadNodes();
+        if (state.currentSessionId) {
+          syncCurrentSessionMessages(state.currentSessionId, true);
+        }
       }
       state.wsPingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
-          try { ws.send('{"type":"ping"}'); } catch {}
+          try {
+            ws.send(JSON.stringify({
+              type: "ping",
+              sessionID: state.currentSessionId || "",
+            }));
+          } catch {}
         }
-      }, 20000);
+      }, 10000);
     };
 
     ws.onmessage = (e) => {
       if (!e.data) return;
       try {
         const msg = JSON.parse(e.data);
-        if (msg.type === "pong") return;
+        if (msg.type === "pong") {
+          pulseWsRx();
+          if (msg.data) reconcileServerSyncState(msg.data);
+          return;
+        }
         handleSSEEvent(msg);
       } catch {}
     };
@@ -3729,36 +3866,32 @@
     }).catch(() => {});
   }, 15000);
 
+  function resyncOnResume(force = false) {
+    if (!state.authenticated) return;
+    const now = Date.now();
+    if (!force && now - lastResumeSyncAt < 1800) return;
+    lastResumeSyncAt = now;
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      connectRealtime();
+    } else if (state.currentSessionId) {
+      subscribeSessionWS(state.currentSessionId);
+    }
+    loadSessions();
+    loadModels();
+    loadNodes();
+    loadQuota(false);
+    if (state.currentSessionId) {
+      syncCurrentSessionMessages(state.currentSessionId, true);
+    }
+  }
+
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && state.authenticated) {
-      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        connectRealtime();
-      } else if (state.currentSessionId) {
-        subscribeSessionWS(state.currentSessionId);
-      }
-      loadSessions();
-      loadModels();
-      loadNodes();
-      loadQuota(false);
-      if (state.currentSessionId) {
-        const sid = state.currentSessionId;
-        api(messagesUrl(sid))
-          .then((r) => {
-            if (state.currentSessionId !== sid) return;
-            const fresh = mergePreviewUrls(r.messages);
-            const total = typeof r.total === "number" ? r.total : fresh.length;
-            const hasMore = Boolean(r.hasMore);
-            state.messages = fresh;
-            state.totalMessages = total;
-            state.hasMoreHistory = hasMore;
-            writeSessionCache(sid, fresh, total, hasMore);
-            if (typeof r.busy === "boolean") state.streaming = r.busy;
-            renderMessages("none");
-          })
-          .catch(() => {});
-      }
+    if (document.visibilityState === "visible") {
+      resyncOnResume(false);
     }
   });
+  window.addEventListener("focus", () => resyncOnResume(false));
+  window.addEventListener("online", () => resyncOnResume(true));
 
   // 检测 Windows/macOS 原生桌面壳，去掉与系统标题栏重复的品牌栏，改为 Codex 风格单行侧边栏头部
   function initNativeDesktopChrome() {

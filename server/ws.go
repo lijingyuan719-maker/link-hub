@@ -230,8 +230,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 					return
 				}
 				var req struct {
-					Type      string `json:"type"`
-					SessionID string `json:"sessionID"`
+					Type          string `json:"type"`
+					SessionID     string `json:"sessionID"`
+					LastMessageID string `json:"lastMessageID"`
+					MessageCount  *int   `json:"messageCount"`
 				}
 				if json.Unmarshal(msgBuf.Bytes(), &req) != nil {
 					msgBuf.Reset()
@@ -240,38 +242,82 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 				msgBuf.Reset()
 				switch req.Type {
 				case "ping":
-					_ = wc.writeFrame(0x1, []byte(`{"type":"pong"}`))
+					if req.SessionID == "" {
+						_ = wc.writeFrame(0x1, []byte(`{"type":"pong"}`))
+					} else {
+						sctx, scancel := context.WithTimeout(ctx, 3*time.Second)
+						sess, serr := brain.GetSession(sctx, req.SessionID)
+						msgs, merr := brain.GetMessages(sctx, req.SessionID)
+						scancel()
+						if serr == nil && merr == nil {
+							lastID := ""
+							if len(msgs) > 0 {
+								lastID = msgs[len(msgs)-1].ID
+							}
+							busyStarted := int64(0)
+							if sess.Busy {
+								busyStarted = sess.BusyStartedAt
+							}
+							pong, _ := json.Marshal(map[string]any{
+								"type": "pong",
+								"data": map[string]any{
+									"sessionID":     req.SessionID,
+									"busy":          sess.Busy,
+									"busyStartedAt": busyStarted,
+									"messageCount":  len(msgs),
+									"lastMessageID": lastID,
+								},
+							})
+							_ = wc.writeFrame(0x1, pong)
+						} else {
+							_ = wc.writeFrame(0x1, []byte(`{"type":"pong"}`))
+						}
+					}
 				case "subscribe":
 					if req.SessionID != "" {
 						sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
 						sess, serr := brain.GetSession(sctx, req.SessionID)
 						if serr == nil {
-							if !sess.Busy {
-								scancel()
-								st, _ := json.Marshal(map[string]any{
-									"type": "session.status",
-									"data": map[string]any{
-										"sessionID":     req.SessionID,
-										"busy":          false,
-										"busyStartedAt": 0,
-									},
-								})
-								_ = wc.writeFrame(0x1, st)
-							} else {
-								msgs, merr := brain.GetMessages(sctx, req.SessionID)
-								scancel()
-								if merr == nil {
+							msgs, merr := brain.GetMessages(sctx, req.SessionID)
+							scancel()
+							if merr == nil {
+								msgCount := len(msgs)
+								lastID := ""
+								if msgCount > 0 {
+									lastID = msgs[msgCount-1].ID
+								}
+								stale := (req.MessageCount != nil && *req.MessageCount != msgCount) ||
+									(req.LastMessageID != "" && req.LastMessageID != lastID)
+								if !sess.Busy && !stale {
+									st, _ := json.Marshal(map[string]any{
+										"type": "session.status",
+										"data": map[string]any{
+											"sessionID":     req.SessionID,
+											"busy":          false,
+											"busyStartedAt": 0,
+											"messageCount":  msgCount,
+											"lastMessageID": lastID,
+										},
+									})
+									_ = wc.writeFrame(0x1, st)
+								} else {
 									tail := msgs
-									if len(tail) > 10 {
-										tail = tail[len(tail)-10:]
+									if len(tail) > 20 {
+										tail = tail[len(tail)-20:]
+									}
+									busyStarted := int64(0)
+									if sess.Busy {
+										busyStarted = sess.BusyStartedAt
 									}
 									snap, _ := json.Marshal(map[string]any{
 										"type": "session.snapshot",
 										"data": map[string]any{
 											"sessionID":     req.SessionID,
-											"busy":          true,
-											"busyStartedAt": sess.BusyStartedAt,
+											"busy":          sess.Busy,
+											"busyStartedAt": busyStarted,
 											"partial":       true,
+											"total":         msgCount,
+											"lastMessageID": lastID,
 											"messages":      compactMessagesForLite(tail),
 										},
 									})

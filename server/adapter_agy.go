@@ -254,6 +254,20 @@ func (a *AGYAdapter) cmdEnv() []string {
 	return out
 }
 
+func isCriticalSSEEvent(evType string) bool {
+	switch evType {
+	case "session.user.message",
+		"session.execution.started",
+		"session.execution.succeeded",
+		"session.execution.failed",
+		"session.execution.interrupted",
+		"session.list.changed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *AGYAdapter) publishSSE(evType string, data map[string]any) {
 	payload, err := json.Marshal(map[string]any{
 		"type": evType,
@@ -262,13 +276,24 @@ func (a *AGYAdapter) publishSSE(evType string, data map[string]any) {
 	if err != nil {
 		return
 	}
+	critical := isCriticalSSEEvent(evType)
 	a.sseMu.Lock()
 	defer a.sseMu.Unlock()
 	for ch := range a.sseSubs {
 		select {
 		case ch <- payload:
 		default:
-			// 单个慢消费者不阻塞事件广播
+			if critical {
+				// 关键生命周期事件绝不丢弃：淘汰一条最旧缓存事件后重新入队
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- payload:
+				default:
+				}
+			}
 		}
 	}
 }
@@ -310,13 +335,15 @@ func (a *AGYAdapter) CreateSession(ctx context.Context, title, nodeID, projectDi
 	}
 
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.sessions[rec.ID] = rec
 	if err := a.saveLocked(rec); err != nil {
 		delete(a.sessions, rec.ID)
+		a.mu.Unlock()
 		return nil, err
 	}
 	hs := rec.HubSession
+	a.mu.Unlock()
+	a.publishSSE("session.list.changed", map[string]any{"sessionID": hs.ID, "action": "created"})
 	return &hs, nil
 }
 
@@ -333,9 +360,9 @@ func (a *AGYAdapter) GetSession(ctx context.Context, id string) (*HubSession, er
 
 func (a *AGYAdapter) UpdateSession(ctx context.Context, id string, title *string, nodeID, projectDir *string, model *ModelRef) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	rec, ok := a.sessions[id]
 	if !ok {
+		a.mu.Unlock()
 		return fmt.Errorf("会话不存在: %s", id)
 	}
 	if title != nil && strings.TrimSpace(*title) != "" {
@@ -351,7 +378,12 @@ func (a *AGYAdapter) UpdateSession(ctx context.Context, id string, title *string
 		rec.Model = model
 	}
 	rec.UpdatedAt = time.Now().UnixMilli()
-	return a.saveLocked(rec)
+	err := a.saveLocked(rec)
+	a.mu.Unlock()
+	if err == nil {
+		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "updated"})
+	}
+	return err
 }
 
 func (a *AGYAdapter) DeleteSession(ctx context.Context, id string) error {
@@ -373,6 +405,7 @@ func (a *AGYAdapter) DeleteSession(ctx context.Context, id string) error {
 	if w != nil {
 		w.close()
 	}
+	a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "deleted"})
 	return nil
 }
 
@@ -553,7 +586,17 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		Model:     useModel,
 		Parts:     []HubPart{},
 	}
+	msgCount := len(rec.Messages)
 	a.mu.Unlock()
+
+	// 立刻向所有已连接设备广播本条用户消息，保证跨端 0ms 同步呈现
+	a.publishSSE("session.user.message", map[string]any{
+		"sessionID":          id,
+		"message":            userMsg,
+		"assistantMessageID": assistantMsgID,
+		"busyStartedAt":      now,
+		"messageCount":       msgCount,
+	})
 
 	var promptBody strings.Builder
 	if len(images) > 0 {
@@ -1425,7 +1468,7 @@ func (a *AGYAdapter) GetQuota(ctx context.Context, forceRefresh bool) (*HubQuota
 
 // SubscribeEvents 订阅当前大脑适配器的实时事件流
 func (a *AGYAdapter) SubscribeEvents() (<-chan []byte, func()) {
-	ch := make(chan []byte, 64)
+	ch := make(chan []byte, 512)
 	a.sseMu.Lock()
 	a.sseSubs[ch] = struct{}{}
 	a.sseMu.Unlock()

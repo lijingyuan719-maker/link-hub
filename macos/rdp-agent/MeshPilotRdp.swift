@@ -132,6 +132,27 @@ final class MeshPilotRdpMac {
         var leftover = Data()
         while true {
             guard let req = readHTTPRequest(fd: fd, leftover: &leftover) else { return }
+            if req.method == "GET" && (req.path == "/rdp/stream" || req.path == "/rdp/audio") {
+                if !checkAuth(req) {
+                    let unauth = jsonResponse(401, ["error": "unauthorized"])
+                    _ = writeHTTPResponse(fd: fd, status: unauth.status, contentType: unauth.contentType, body: unauth.body, keepAlive: false)
+                    return
+                }
+                if !CGPreflightScreenCaptureAccess() {
+                    let denied = jsonResponse(403, [
+                        "error": "permission_denied",
+                        "message": "MacBook Air 尚未授予「录屏与系统录音」权限。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选 LinkRDP 后重试。"
+                    ])
+                    _ = writeHTTPResponse(fd: fd, status: denied.status, contentType: denied.contentType, body: denied.body, keepAlive: false)
+                    return
+                }
+                if req.path == "/rdp/stream" {
+                    handleH264Stream(fd: fd, req: req)
+                } else {
+                    handleAudioStream(fd: fd)
+                }
+                return
+            }
             let keepAlive = (req.headers["connection"]?.lowercased() != "close")
             let resp = routeRequest(req)
             if !writeHTTPResponse(fd: fd, status: resp.status, contentType: resp.contentType, body: resp.body, keepAlive: keepAlive) {
@@ -139,6 +160,38 @@ final class MeshPilotRdpMac {
             }
             if !keepAlive { return }
         }
+    }
+
+    private func handleH264Stream(fd: Int32, req: HTTPRequest) {
+        let displayIdx = max(0, min(16, Int(req.query["display"] ?? "0") ?? 0))
+        let maxW = max(320, min(2560, Int(req.query["maxW"] ?? "1280") ?? 1280))
+        let fps = max(10, min(60, Int(req.query["fps"] ?? "30") ?? 30))
+        let bitrate = max(250, min(6000, Int(req.query["bitrate"] ?? "1400") ?? 1400))
+
+        guard let display = resolveSCDisplay(displayIdx: displayIdx) else {
+            let err = jsonResponse(503, ["error": "no_display", "message": "未检测到可用显示器"])
+            _ = writeHTTPResponse(fd: fd, status: err.status, contentType: err.contentType, body: err.body, keepAlive: false)
+            return
+        }
+
+        // Retina 2x 显示器下可按原生像素上限缩放，兼顾清晰度与低带宽；强制偶尺寸符合 H.264 规范
+        let nativeMaxW = max(display.width, display.width * 2)
+        let dstW = max(320, min(maxW, nativeMaxW) & ~1)
+        let aspect = Double(max(1, display.height)) / Double(max(1, display.width))
+        let dstH = max(180, Int((Double(dstW) * aspect).rounded()) & ~1)
+
+        let session = MacH264StreamSession(fd: fd, dstW: dstW, dstH: dstH, fps: fps, bitrateKbps: bitrate)
+        session.run(display: display)
+    }
+
+    private func handleAudioStream(fd: Int32) {
+        guard let display = resolveSCDisplay(displayIdx: 0) else {
+            let err = jsonResponse(503, ["error": "no_display", "message": "未检测到可用音频采集会话"])
+            _ = writeHTTPResponse(fd: fd, status: err.status, contentType: err.contentType, body: err.body, keepAlive: false)
+            return
+        }
+        let session = MacAudioStreamSession(fd: fd)
+        session.run(display: display)
     }
 
     private struct HTTPRequest {
@@ -415,9 +468,9 @@ final class MeshPilotRdpMac {
             "hostname": Host.current().localizedName ?? "Mac",
             "displays": displays,
             "capabilities": [
-                "h264": false,
-                "encoder": "",
-                "audio": false,
+                "h264": true,
+                "encoder": "videotoolbox",
+                "audio": true,
                 "privacy": true,
                 "files": true
             ],
@@ -1416,52 +1469,68 @@ final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// 独立权限引导模式：通过 `open -n /Applications/LinkRDP.app --args --request-permissions` 运行，
-// 在真实 AppKit 窗口与主事件循环中触发系统原生授权弹窗，并将 LinkRDP 写入隐私列表。
-if CommandLine.arguments.contains("--request-permissions") {
-    let targetArg: String
-    if let idx = CommandLine.arguments.firstIndex(of: "--target"), idx + 1 < CommandLine.arguments.count {
-        targetArg = CommandLine.arguments[idx + 1]
-    } else {
-        targetArg = "all"
+@main
+enum LinkRDPMain {
+    private static var p2pSupervisor: P2PSupervisor?
+    private static var sigTermSrc: DispatchSourceSignal?
+    private static var sigIntSrc: DispatchSourceSignal?
+    private static var promptDelegate: PermissionPromptAppDelegate?
+
+    static func main() {
+        // 独立权限引导模式：通过 `open -n /Applications/LinkRDP.app --args --request-permissions` 运行，
+        // 在真实 AppKit 窗口与主事件循环中触发系统原生授权弹窗，并将 LinkRDP 写入隐私列表。
+        if CommandLine.arguments.contains("--request-permissions") {
+            let targetArg: String
+            if let idx = CommandLine.arguments.firstIndex(of: "--target"), idx + 1 < CommandLine.arguments.count {
+                targetArg = CommandLine.arguments[idx + 1]
+            } else {
+                targetArg = "all"
+            }
+            let app = NSApplication.shared
+            app.setActivationPolicy(.regular)
+            let delegate = PermissionPromptAppDelegate(target: targetArg)
+            promptDelegate = delegate
+            app.delegate = delegate
+            app.run()
+            exit(0)
+        }
+
+        let token = loadAuthToken()
+        guard !token.isEmpty else {
+            fputs("未找到访问令牌（MESHPILOT_RDP_TOKEN 或 mcp-proxy.json），拒绝启动。\n", stderr)
+            exit(1)
+        }
+        let port = UInt16(ProcessInfo.processInfo.environment["MESHPILOT_RDP_PORT"] ?? "18091") ?? 18091
+        let sup = P2PSupervisor(authToken: token, rdpPort: port)
+        p2pSupervisor = sup
+        sup?.start()
+
+        // 优雅处理 SIGPIPE / SIGTERM / SIGINT，避免客户端断开流触发崩溃，退出时同步回收子进程
+        signal(SIGPIPE, SIG_IGN)
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSrc.setEventHandler {
+            sup?.stop()
+            exit(0)
+        }
+        termSrc.resume()
+        sigTermSrc = termSrc
+
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intSrc.setEventHandler {
+            sup?.stop()
+            exit(0)
+        }
+        intSrc.resume()
+        sigIntSrc = intSrc
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let server = MeshPilotRdpMac(authToken: token, port: port)
+        DispatchQueue.global(qos: .userInteractive).async {
+            server.start()
+        }
+        app.run()
     }
-    let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    let delegate = PermissionPromptAppDelegate(target: targetArg)
-    app.delegate = delegate
-    app.run()
-    exit(0)
 }
-
-let token = loadAuthToken()
-guard !token.isEmpty else {
-    fputs("未找到访问令牌（MESHPILOT_RDP_TOKEN 或 mcp-proxy.json），拒绝启动。\n", stderr)
-    exit(1)
-}
-let port = UInt16(ProcessInfo.processInfo.environment["MESHPILOT_RDP_PORT"] ?? "18091") ?? 18091
-let p2pSupervisor = P2PSupervisor(authToken: token, rdpPort: port)
-p2pSupervisor?.start()
-
-// 优雅处理 SIGTERM / SIGINT，退出时同步回收子进程
-signal(SIGTERM, SIG_IGN)
-signal(SIGINT, SIG_IGN)
-let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-sigTermSrc.setEventHandler {
-    p2pSupervisor?.stop()
-    exit(0)
-}
-sigTermSrc.resume()
-let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigIntSrc.setEventHandler {
-    p2pSupervisor?.stop()
-    exit(0)
-}
-sigIntSrc.resume()
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let server = MeshPilotRdpMac(authToken: token, port: port)
-DispatchQueue.global(qos: .userInteractive).async {
-    server.start()
-}
-app.run()

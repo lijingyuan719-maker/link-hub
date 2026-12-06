@@ -22,16 +22,21 @@ done
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$LOG_DIR"
 
-echo "==> [1/4] 编译 LinkRDP 原生守护进程..."
+echo "==> [1/4] 编译 LinkRDP 原生守护进程（ScreenCaptureKit + VideoToolbox 硬件 H.264 / 音频）..."
 swiftc -O \
   "$SCRIPT_DIR/MeshPilotRdp.swift" \
+  "$SCRIPT_DIR/MacVideoAudioStream.swift" \
   -o "$APP_DIR/Contents/MacOS/LinkRDP.new" \
   -framework AppKit \
   -framework CoreGraphics \
   -framework ImageIO \
   -framework UniformTypeIdentifiers \
   -framework ApplicationServices \
-  -framework ScreenCaptureKit
+  -framework ScreenCaptureKit \
+  -framework VideoToolbox \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework AudioToolbox
 mv -f "$APP_DIR/Contents/MacOS/LinkRDP.new" "$APP_DIR/Contents/MacOS/LinkRDP"
 chmod +x "$APP_DIR/Contents/MacOS/LinkRDP"
 
