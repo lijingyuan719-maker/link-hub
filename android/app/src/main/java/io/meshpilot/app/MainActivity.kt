@@ -1,0 +1,311 @@
+package io.meshpilot.app
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.View
+import android.view.WindowInsetsController
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+// MeshPilot Android 客户端主页面：原生 WebView 外壳 + 服务端配置 + 持久 Cookie + 文件上传 + 状态栏主题桥接
+class MainActivity : Activity() {
+
+    private lateinit var webView: WebView
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserReqCode = 1001
+    private var backCallback: OnBackInvokedCallback? = null
+
+    private fun prefs() = getSharedPreferences("meshpilot", MODE_PRIVATE)
+
+    private fun configuredHubUrl(): String {
+        val raw = prefs().getString("hub_url", "")?.trim() ?: ""
+        if (raw.isEmpty()) return ""
+        return if (raw.endsWith("/")) raw else "$raw/"
+    }
+
+    private fun configuredPassword(): String {
+        return prefs().getString("auto_password", "")?.trim() ?: ""
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        webView = WebView(this)
+        setContentView(webView)
+        applySystemBarsTheme(false)
+
+        webView.addJavascriptInterface(AndroidThemeBridge(), "AgentHubAndroid")
+        webView.addJavascriptInterface(SetupBridge(), "MeshPilotSetup")
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            allowFileAccess = true
+            userAgentString = "$userAgentString MeshPilotAndroid/1.0"
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val uri = request.url
+                val targetHost = try { Uri.parse(configuredHubUrl()).host } catch (_: Exception) { null }
+                if (!targetHost.isNullOrEmpty() && uri.host == targetHost) {
+                    return false
+                }
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+                return true
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError
+            ) {
+                if (request.isForMainFrame) {
+                    val hub = configuredHubUrl()
+                    val offlineHtml = """
+                        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>
+                        <meta name="viewport" content="width=device-width,initial-scale=1"/>
+                        <style>
+                          body{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f7f8fa;color:#181c25;}
+                          .card{text-align:center;padding:28px 24px;background:#fff;border-radius:16px;box-shadow:0 6px 24px rgba(0,0,0,.08);max-width:310px;}
+                          button{margin-top:12px;background:#1664ff;color:#fff;border:none;padding:10px 20px;border-radius:10px;font-size:14px;}
+                          .ghost{background:#eef1f6;color:#333;margin-left:8px;}
+                        </style></head><body><div class="card">
+                          <h3>暂未连接到 MeshPilot 中枢</h3>
+                          <p style="font-size:13px;color:#687082;">请检查当前网络或服务端地址设置</p>
+                          <button onclick="location.replace('$hub')">重新连接</button>
+                          <button class="ghost" onclick="MeshPilotSetup.reset()">重设地址</button>
+                        </div></body></html>
+                    """.trimIndent()
+                    view.loadDataWithBaseURL(null, offlineHtml, "text/html", "utf-8", null)
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                CookieManager.getInstance().flush()
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>,
+                fileChooserParams: FileChooserParams
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+                return try {
+                    val intent = fileChooserParams.createIntent()
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, fileChooserReqCode)
+                    true
+                } catch (_: Exception) {
+                    this@MainActivity.filePathCallback = null
+                    false
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback = OnBackInvokedCallback { handleBackAction() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                backCallback!!
+            )
+        }
+
+        val hub = configuredHubUrl()
+        if (hub.isEmpty()) {
+            showSetupPage()
+        } else {
+            autoLoginAndLoad(hub, configuredPassword())
+        }
+    }
+
+    private fun showSetupPage() {
+        val setupHtml = """
+            <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"/>
+            <meta name="viewport" content="width=device-width,initial-scale=1"/>
+            <style>
+              body{font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f7f8fa;color:#181c25;}
+              .card{width:88%;max-width:340px;padding:28px 22px;background:#fff;border-radius:18px;box-shadow:0 8px 28px rgba(0,0,0,.08);}
+              h2{margin:0 0 8px;font-size:20px;}
+              p{margin:0 0 18px;font-size:13px;color:#687082;line-height:1.5;}
+              input{width:100%;box-sizing:border-box;padding:11px 12px;border:1px solid #d7dde8;border-radius:10px;font-size:14px;margin-bottom:12px;}
+              button{width:100%;padding:12px;background:#1664ff;color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:600;}
+            </style></head><body><div class="card">
+              <h2>MeshPilot</h2>
+              <p>请输入你部署的 MeshPilot HTTPS 服务端地址。</p>
+              <input id="url" type="url" placeholder="https://your-meshpilot.example.com" />
+              <button onclick="save()">连接工作台</button>
+            </div><script>
+              function save(){
+                var u = (document.getElementById('url').value || '').trim();
+                if(!u){ alert('请输入服务端地址'); return; }
+                MeshPilotSetup.saveUrl(u);
+              }
+            </script></body></html>
+        """.trimIndent()
+        webView.loadDataWithBaseURL(null, setupHtml, "text/html", "utf-8", null)
+    }
+
+    private fun autoLoginAndLoad(hubUrl: String, password: String) {
+        if (password.isEmpty()) {
+            webView.loadUrl(hubUrl)
+            return
+        }
+        val loginUrl = "${hubUrl}hub/api/auth/login"
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(loginUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val body = """{"password":"$password"}""".toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { it.write(body) }
+
+                if (conn.responseCode in 200..299) {
+                    val cookies = conn.headerFields
+                        .filterKeys { it != null && it.equals("Set-Cookie", ignoreCase = true) }
+                        .values
+                        .flatten()
+                        .filter { it.isNotBlank() }
+                    if (cookies.isNotEmpty()) {
+                        val cm = CookieManager.getInstance()
+                        val latch = CountDownLatch(cookies.size)
+                        for (cookieStr in cookies) {
+                            cm.setCookie(hubUrl, cookieStr) { latch.countDown() }
+                        }
+                        latch.await(2, TimeUnit.SECONDS)
+                        cm.flush()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("MeshPilot", "autoLogin preflight failed: ${e.message}")
+            } finally {
+                conn?.disconnect()
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        webView.loadUrl(hubUrl)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun handleBackAction() {
+        webView.evaluateJavascript(
+            "(function(){return window.__agentHubHandleBack ? window.__agentHubHandleBack() : false;})()"
+        ) { result ->
+            if (result == "true") return@evaluateJavascript
+            if (webView.canGoBack()) webView.goBack() else finish()
+        }
+    }
+
+    @Deprecated("兼容 Android 12 及以下系统返回键")
+    override fun onBackPressed() {
+        handleBackAction()
+    }
+
+    @Deprecated("文件选择结果回调")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == fileChooserReqCode) {
+            val res = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            filePathCallback?.onReceiveValue(res)
+            filePathCallback = null
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
+    private inner class AndroidThemeBridge {
+        @JavascriptInterface
+        fun setTheme(dark: Boolean) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) applySystemBarsTheme(dark)
+            }
+        }
+    }
+
+    private inner class SetupBridge {
+        @JavascriptInterface
+        fun saveUrl(rawUrl: String) {
+            val clean = rawUrl.trim()
+            if (clean.isEmpty()) return
+            val normalized = if (clean.endsWith("/")) clean else "$clean/"
+            prefs().edit().putString("hub_url", normalized).apply()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) webView.loadUrl(normalized)
+            }
+        }
+
+        @JavascriptInterface
+        fun reset() {
+            prefs().edit().remove("hub_url").apply()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) showSetupPage()
+            }
+        }
+    }
+
+    private fun applySystemBarsTheme(dark: Boolean) {
+        val bg = if (dark) Color.parseColor("#0F1117") else Color.WHITE
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+        window.decorView.post {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback != null) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback!!)
+        }
+        webView.destroy()
+        super.onDestroy()
+    }
+}

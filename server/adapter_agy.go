@@ -1,0 +1,1351 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// AGYAdapter 将腾讯云 Antigravity CLI（agy --input-format stream-json --output-format stream-json）适配为统一云端大脑
+type AGYAdapter struct {
+	agyBin       string
+	workspaceDir string
+	proxyURL     string
+	chatsDir     string
+	nodes        *NodeManager
+	uploads      *TempUploadStore
+
+	mu          sync.Mutex
+	sessions    map[string]*agySessionRecord
+	paths       map[string]string // sessionID -> .json 文件路径
+	cancels     map[string]context.CancelFunc
+	activeTurns map[string]*HubMessage
+	workers     map[string]*agyWorker
+
+	sseMu   sync.Mutex
+	sseSubs map[chan []byte]struct{}
+
+	modelsMu         sync.Mutex
+	cachedModels     []HubModel
+	modelsFetched    time.Time
+	modelsRefreshing bool
+
+	quotaMu         sync.Mutex
+	cachedQuota     *HubQuota
+	quotaFetched    time.Time
+	quotaRefreshing bool
+}
+
+type agyWorker struct {
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	lines    chan string
+	done     chan struct{}
+	cancel   context.CancelFunc
+	convID   string
+	modelID  string
+	lastUsed time.Time
+	busy     bool
+	errMu    sync.Mutex
+	stderr   strings.Builder
+}
+
+func (w *agyWorker) isAlive() bool {
+	if w == nil {
+		return false
+	}
+	select {
+	case <-w.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (w *agyWorker) close() {
+	if w == nil {
+		return
+	}
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+	}
+	if w.cancel != nil {
+		w.cancel()
+	}
+}
+
+func (w *agyWorker) stderrText() string {
+	w.errMu.Lock()
+	defer w.errMu.Unlock()
+	return strings.TrimSpace(w.stderr.String())
+}
+
+type agySessionRecord struct {
+	HubSession
+	AGYConversationID string       `json:"agyConversationId,omitempty"`
+	Messages          []HubMessage `json:"messages"`
+}
+
+// NewAGYAdapter 初始化 AGY 适配器并从 <chatsDir>/<电脑>/<项目>/<sessionID>.json 加载纯文本会话
+func NewAGYAdapter(agyBin, workspaceDir, proxyURL, chatsDir string, nodes *NodeManager) *AGYAdapter {
+	a := &AGYAdapter{
+		agyBin:       agyBin,
+		workspaceDir: workspaceDir,
+		proxyURL:     strings.TrimSpace(proxyURL),
+		chatsDir:     filepath.Clean(chatsDir),
+		nodes:        nodes,
+		sessions:     make(map[string]*agySessionRecord),
+		paths:        make(map[string]string),
+		cancels:      make(map[string]context.CancelFunc),
+		activeTurns:  make(map[string]*HubMessage),
+		workers:      make(map[string]*agyWorker),
+		sseSubs:      make(map[chan []byte]struct{}),
+	}
+	_ = os.MkdirAll(a.chatsDir, 0700)
+	a.loadFromDisk()
+	go a.reapIdleWorkers()
+	return a
+}
+
+// SetUploadStore 绑定临时图片上传管理器，用于每轮结束后立即清理临时图片
+func (a *AGYAdapter) SetUploadStore(u *TempUploadStore) {
+	a.uploads = u
+}
+
+func (a *AGYAdapter) reapIdleWorkers() {
+	ticker := time.NewTicker(1 * time.Minute)
+	defer ticker.Stop()
+	for range ticker.C {
+		cutoff := time.Now().Add(-15 * time.Minute)
+		var toClose []*agyWorker
+		a.mu.Lock()
+		for sid, w := range a.workers {
+			if !w.isAlive() || (!w.busy && w.lastUsed.Before(cutoff)) {
+				toClose = append(toClose, w)
+				delete(a.workers, sid)
+			}
+		}
+		a.mu.Unlock()
+		for _, w := range toClose {
+			w.close()
+		}
+	}
+}
+
+func (a *AGYAdapter) Name() string {
+	return "agy"
+}
+
+func (a *AGYAdapter) loadFromDisk() {
+	_ = filepath.WalkDir(a.chatsDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		var rec agySessionRecord
+		if err := json.Unmarshal(raw, &rec); err != nil || rec.ID == "" {
+			return nil
+		}
+		rec.Busy = false
+		a.sessions[rec.ID] = &rec
+		a.paths[rec.ID] = p
+		return nil
+	})
+}
+
+func newSessionID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("agy_%d_%s", time.Now().UnixMilli(), hex.EncodeToString(b[:]))
+}
+
+func (a *AGYAdapter) jsonPath(nodeID, projectDir, sessionID string) string {
+	nodeFolder := sanitizeSegment(strings.ToLower(nodeID), "mac")
+	projFolder := projectFolderName(projectDir)
+	fileName := sanitizeSegment(sessionID, "session") + ".json"
+	return filepath.Join(a.chatsDir, nodeFolder, projFolder, fileName)
+}
+
+func (a *AGYAdapter) pruneEmptyDirs(dir string) {
+	cur := filepath.Clean(dir)
+	for cur != a.chatsDir && strings.HasPrefix(cur, a.chatsDir+string(filepath.Separator)) {
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			break
+		}
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
+// saveLocked 要求调用方已持有 a.mu，把纯文本会话记录原子写入 <chatsDir>/<电脑>/<项目>/<sessionID>.json
+func (a *AGYAdapter) saveLocked(rec *agySessionRecord) error {
+	target := a.jsonPath(rec.NodeID, rec.ProjectDir, rec.ID)
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if prev, ok := a.paths[rec.ID]; ok && prev != target {
+		_ = os.Remove(prev)
+		a.pruneEmptyDirs(filepath.Dir(prev))
+	}
+	a.paths[rec.ID] = target
+	return nil
+}
+
+func (a *AGYAdapter) cmdEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+6)
+	for _, e := range env {
+		up := strings.ToUpper(e)
+		if strings.HasPrefix(up, "HTTP_PROXY=") ||
+			strings.HasPrefix(up, "HTTPS_PROXY=") ||
+			strings.HasPrefix(up, "ALL_PROXY=") ||
+			strings.HasPrefix(up, "NO_PROXY=") {
+			continue
+		}
+		out = append(out, e)
+	}
+	if a.proxyURL != "" {
+		out = append(out,
+			"HTTP_PROXY="+a.proxyURL,
+			"HTTPS_PROXY="+a.proxyURL,
+			"ALL_PROXY="+a.proxyURL,
+			"http_proxy="+a.proxyURL,
+			"https_proxy="+a.proxyURL,
+			"all_proxy="+a.proxyURL,
+			"NO_PROXY=127.0.0.1,localhost",
+			"no_proxy=127.0.0.1,localhost",
+		)
+	}
+	return out
+}
+
+func (a *AGYAdapter) publishSSE(evType string, data map[string]any) {
+	payload, err := json.Marshal(map[string]any{
+		"type": evType,
+		"data": data,
+	})
+	if err != nil {
+		return
+	}
+	a.sseMu.Lock()
+	defer a.sseMu.Unlock()
+	for ch := range a.sseSubs {
+		select {
+		case ch <- payload:
+		default:
+			// 单个慢消费者不阻塞事件广播
+		}
+	}
+}
+
+func (a *AGYAdapter) ListSessions(ctx context.Context) ([]HubSession, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]HubSession, 0, len(a.sessions))
+	for _, rec := range a.sessions {
+		hs := rec.HubSession
+		out = append(out, hs)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	return out, nil
+}
+
+func (a *AGYAdapter) CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	if nodeID == "" {
+		nodeID = "mac"
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "新对话"
+	}
+	now := time.Now().UnixMilli()
+	rec := &agySessionRecord{
+		HubSession: HubSession{
+			ID:         newSessionID(),
+			Title:      title,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+			NodeID:     nodeID,
+			ProjectDir: projectDir,
+			Model:      model,
+		},
+		Messages: []HubMessage{},
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sessions[rec.ID] = rec
+	if err := a.saveLocked(rec); err != nil {
+		delete(a.sessions, rec.ID)
+		return nil, err
+	}
+	hs := rec.HubSession
+	return &hs, nil
+}
+
+func (a *AGYAdapter) GetSession(ctx context.Context, id string) (*HubSession, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		return nil, fmt.Errorf("会话不存在: %s", id)
+	}
+	hs := rec.HubSession
+	return &hs, nil
+}
+
+func (a *AGYAdapter) UpdateSession(ctx context.Context, id string, title *string, nodeID, projectDir *string, model *ModelRef) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	if title != nil && strings.TrimSpace(*title) != "" {
+		rec.Title = strings.TrimSpace(*title)
+	}
+	if nodeID != nil && *nodeID != "" {
+		rec.NodeID = *nodeID
+	}
+	if projectDir != nil {
+		rec.ProjectDir = *projectDir
+	}
+	if model != nil && model.ID != "" {
+		rec.Model = model
+	}
+	rec.UpdatedAt = time.Now().UnixMilli()
+	return a.saveLocked(rec)
+}
+
+func (a *AGYAdapter) DeleteSession(ctx context.Context, id string) error {
+	a.mu.Lock()
+	if cancel, ok := a.cancels[id]; ok {
+		cancel()
+		delete(a.cancels, id)
+	}
+	w := a.workers[id]
+	delete(a.workers, id)
+	delete(a.activeTurns, id)
+	if prev, ok := a.paths[id]; ok {
+		_ = os.Remove(prev)
+		a.pruneEmptyDirs(filepath.Dir(prev))
+		delete(a.paths, id)
+	}
+	delete(a.sessions, id)
+	a.mu.Unlock()
+	if w != nil {
+		w.close()
+	}
+	return nil
+}
+
+func cloneHubMessage(m *HubMessage) HubMessage {
+	cp := *m
+	if len(m.Parts) > 0 {
+		cp.Parts = make([]HubPart, len(m.Parts))
+		for i, p := range m.Parts {
+			cp.Parts[i] = p
+			if len(p.SubTools) > 0 {
+				cp.Parts[i].SubTools = append([]string(nil), p.SubTools...)
+			}
+		}
+	}
+	return cp
+}
+
+func (a *AGYAdapter) GetMessages(ctx context.Context, id string) ([]HubMessage, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		return nil, fmt.Errorf("会话不存在: %s", id)
+	}
+	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+1)
+	copy(out, rec.Messages)
+	if live, ok := a.activeTurns[id]; ok && live != nil {
+		out = append(out, cloneHubMessage(live))
+	}
+	return out, nil
+}
+
+func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir string) string {
+	var nodeInfo NodeStatus
+	for _, st := range a.nodes.ProbeAll(ctx) {
+		if st.ID == nodeID {
+			nodeInfo = st
+			break
+		}
+	}
+	nodeDesc := nodeID
+	if nodeInfo.Name != "" {
+		nodeDesc = fmt.Sprintf("%s (%s)", nodeInfo.Name, nodeID)
+	}
+	dirText := projectDir
+	if strings.TrimSpace(dirText) == "" {
+		dirText = "(未指定具体目录)"
+	}
+
+	var b strings.Builder
+	b.WriteString("[上下文目标电脑]: ")
+	b.WriteString(nodeDesc)
+	b.WriteString("\n[目标工作目录]: ")
+	b.WriteString(dirText)
+	b.WriteString("\n[设备状态]: ")
+	if nodeInfo.HasLocalMCP && !nodeInfo.Online {
+		b.WriteString("离线 (" + nodeInfo.StatusText + ")\n")
+		b.WriteString("[约束]: 目标电脑当前离线，禁止伪造或降级为其它机器执行该电脑的本地操作；如任务无需本地操作可直接纯文本回答，否则明确告知用户目标设备离线。\n")
+	} else if nodeInfo.HasLocalMCP {
+		b.WriteString("在线 (" + nodeInfo.StatusText + ")\n")
+		if nodeID == "mac" {
+			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 MacBook Air。操作 Mac 文件/命令行/桌面 GUI/Chrome 浏览器必须通过 call_mcp_tool 调用 mac_desktop（文件与命令行）、mac_peekaboo（Mac 桌面 GUI 与截图）、mac_chrome（Mac Chrome 浏览器），严禁调用云端本机 run_command/view_file/list_dir 冒充 Mac 本机（老会话路径在云端也不存在）；严禁扫描 ~/Library/CloudStorage、OneDrive 或 iCloud。\n")
+		} else if nodeID == "win" {
+			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 Windows。操作 Windows 文件/PowerShell/手机 ADB/桌面 GUI/Chrome 浏览器必须通过 call_mcp_tool 调用 win_desktop（文件与 PowerShell，含手机 C:\\remote-agent-hub\\bin\\adb.cmd）、win_gui（Windows 桌面 GUI agent-desktop）、win_chrome（Windows Chrome 浏览器），严禁调用云端本机 run_command/view_file/list_dir 冒充 Windows 本机。\n")
+		}
+	} else {
+		b.WriteString("云端服务器本机在线\n")
+		b.WriteString("[约束]: 维护腾讯云 Linux 本机时工作目录请使用 /opt/remote-agent-hub/workspace（如为迁移会话，执行命令前请显式使用腾讯云真实路径或 cd /opt/remote-agent-hub/workspace）。\n")
+	}
+	b.WriteString("\n[用户请求]:\n")
+	return b.String()
+}
+
+func (a *AGYAdapter) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
+	return a.SendPromptWithImages(ctx, id, text, nil, model)
+}
+
+// SendPromptWithImages 支持附带临时图片路径发起提问，会话持久化始终保持纯文本
+func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, images []PromptImage, model *ModelRef) error {
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	if rec.Busy {
+		a.mu.Unlock()
+		return errors.New("当前对话仍在执行中，请先等待完成或点击中止")
+	}
+	if model != nil && model.ID != "" {
+		rec.Model = model
+	}
+
+	displayText := strings.TrimSpace(text)
+	if len(images) > 0 {
+		var imgTags []string
+		for _, img := range images {
+			label := strings.TrimSpace(img.Name)
+			if label == "" {
+				label = filepath.Base(img.Path)
+			}
+			imgTags = append(imgTags, fmt.Sprintf("[图片: %s]", label))
+		}
+		if displayText != "" {
+			displayText += "\n" + strings.Join(imgTags, " ")
+		} else {
+			displayText = strings.Join(imgTags, " ")
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	userMsg := HubMessage{
+		ID:        newSessionID(),
+		Role:      "user",
+		CreatedAt: now,
+		Model:     rec.Model,
+		Text:      displayText,
+	}
+	rec.Messages = append(rec.Messages, userMsg)
+	rec.UpdatedAt = now
+	rec.Busy = true
+	nodeID := rec.NodeID
+	projectDir := rec.ProjectDir
+	useModel := rec.Model
+	convID := rec.AGYConversationID
+	if err := a.saveLocked(rec); err != nil {
+		rec.Busy = false
+		a.mu.Unlock()
+		return err
+	}
+
+	turnCtx, cancel := context.WithCancel(context.Background())
+	a.cancels[id] = cancel
+	a.mu.Unlock()
+
+	var promptBody strings.Builder
+	if len(images) > 0 {
+		promptBody.WriteString("[用户随本条消息附带了以下临时图片（位于腾讯云本地临时目录，请直接调用 read_file 查看其图像内容，不要尝试从 Mac/Win 节点读取此路径）]:\n")
+		for _, img := range images {
+			promptBody.WriteString(fmt.Sprintf("- %s: %s\n", img.Name, img.Path))
+		}
+		promptBody.WriteString("\n")
+	}
+	promptBody.WriteString(text)
+	if strings.TrimSpace(text) == "" && len(images) > 0 {
+		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
+	}
+
+	fullPrompt := a.buildPromptPrefix(ctx, nodeID, projectDir) + promptBody.String()
+	imgPaths := make([]string, 0, len(images))
+	for _, img := range images {
+		if img.Path != "" {
+			imgPaths = append(imgPaths, img.Path)
+		}
+	}
+	go a.runTurn(turnCtx, id, convID, useModel, fullPrompt, imgPaths)
+	return nil
+}
+
+func (a *AGYAdapter) startWorker(convID, modelID string) (*agyWorker, error) {
+	wctx, wcancel := context.WithCancel(context.Background())
+	args := []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--dangerously-skip-permissions",
+	}
+	if convID != "" {
+		args = append(args, "--conversation", convID)
+	}
+	if modelID != "" {
+		args = append(args, "--model", modelID)
+	}
+	cmd := exec.CommandContext(wctx, a.agyBin, args...)
+	cmd.Dir = a.workspaceDir
+	cmd.Env = a.cmdEnv()
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		wcancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		wcancel()
+		return nil, err
+	}
+
+	w := &agyWorker{
+		cmd:      cmd,
+		stdin:    stdin,
+		lines:    make(chan string, 128),
+		done:     make(chan struct{}),
+		cancel:   wcancel,
+		convID:   convID,
+		modelID:  modelID,
+		lastUsed: time.Now(),
+	}
+	cmd.Stderr = &workerStderrWriter{w: w}
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		wcancel()
+		return nil, err
+	}
+
+	go func() {
+		defer close(w.lines)
+		defer close(w.done)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		for sc.Scan() {
+			w.lines <- sc.Text()
+		}
+		_ = cmd.Wait()
+	}()
+	return w, nil
+}
+
+type workerStderrWriter struct {
+	w *agyWorker
+}
+
+func (s *workerStderrWriter) Write(p []byte) (int, error) {
+	s.w.errMu.Lock()
+	if s.w.stderr.Len() < 64*1024 {
+		s.w.stderr.Write(p)
+	}
+	s.w.errMu.Unlock()
+	return len(p), nil
+}
+
+func (a *AGYAdapter) acquireWorker(sessionID, convID, modelID string) (*agyWorker, error) {
+	var stale *agyWorker
+	var evictOldest *agyWorker
+
+	a.mu.Lock()
+	if cur, ok := a.workers[sessionID]; ok {
+		if cur.isAlive() && cur.modelID == modelID && (convID == "" || cur.convID == convID) {
+			cur.busy = true
+			cur.lastUsed = time.Now()
+			a.mu.Unlock()
+			return cur, nil
+		}
+		stale = cur
+		delete(a.workers, sessionID)
+	}
+	// 常驻热进程最多保留 4 个，淘汰最久未用的空闲进程
+	if len(a.workers) >= 4 {
+		var oldestID string
+		var oldestTime time.Time
+		for sid, wk := range a.workers {
+			if !wk.busy && (oldestID == "" || wk.lastUsed.Before(oldestTime)) {
+				oldestID = sid
+				oldestTime = wk.lastUsed
+			}
+		}
+		if oldestID != "" {
+			evictOldest = a.workers[oldestID]
+			delete(a.workers, oldestID)
+		}
+	}
+	a.mu.Unlock()
+
+	if stale != nil {
+		stale.close()
+	}
+	if evictOldest != nil {
+		evictOldest.close()
+	}
+
+	w, err := a.startWorker(convID, modelID)
+	if err != nil {
+		return nil, err
+	}
+	w.busy = true
+	a.mu.Lock()
+	a.workers[sessionID] = w
+	a.mu.Unlock()
+	return w, nil
+}
+
+func (a *AGYAdapter) setActiveTurn(sessionID string, msg *HubMessage) {
+	a.mu.Lock()
+	a.activeTurns[sessionID] = msg
+	a.mu.Unlock()
+}
+
+func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID string, model *ModelRef, fullPrompt string, tempImagePaths []string) {
+	var w *agyWorker
+	var turnCompletedCleanly bool
+
+	defer func() {
+		if turnCompletedCleanly && len(tempImagePaths) > 0 {
+			if a.uploads != nil {
+				a.uploads.DeletePaths(tempImagePaths)
+			} else {
+				for _, p := range tempImagePaths {
+					if strings.HasPrefix(filepath.Clean(p), "/tmp/agenthub-uploads/") {
+						_ = os.Remove(p)
+					}
+				}
+			}
+		}
+		a.mu.Lock()
+		if cancel, ok := a.cancels[sessionID]; ok {
+			cancel()
+			delete(a.cancels, sessionID)
+		}
+		if w != nil {
+			w.busy = false
+			w.lastUsed = time.Now()
+			if !turnCompletedCleanly || !w.isAlive() {
+				if a.workers[sessionID] == w {
+					delete(a.workers, sessionID)
+				}
+			}
+		}
+		delete(a.activeTurns, sessionID)
+		if rec, ok := a.sessions[sessionID]; ok {
+			rec.Busy = false
+		}
+		a.mu.Unlock()
+		if w != nil && !turnCompletedCleanly {
+			w.close()
+		}
+	}()
+
+	a.publishSSE("session.execution.started", map[string]any{"sessionID": sessionID})
+
+	modelID := ""
+	if model != nil {
+		modelID = model.ID
+	}
+
+	var err error
+	w, err = a.acquireWorker(sessionID, convID, modelID)
+	if err != nil {
+		a.finishTurnError(sessionID, "", nil, fmt.Sprintf("启动 AGY 失败: %v", err), ctx.Err() != nil)
+		return
+	}
+
+	// 发送本轮 user 消息到常驻 stdin 管道；若遇到已关闭的陈旧进程则重建一次
+	inObj := map[string]any{
+		"event":   "user",
+		"message": map[string]any{"content": fullPrompt},
+	}
+	inLine, _ := json.Marshal(inObj)
+	inLine = append(inLine, '\n')
+	if _, werr := w.stdin.Write(inLine); werr != nil {
+		w.close()
+		a.mu.Lock()
+		if a.workers[sessionID] == w {
+			delete(a.workers, sessionID)
+		}
+		a.mu.Unlock()
+		w, err = a.acquireWorker(sessionID, convID, modelID)
+		if err != nil {
+			a.finishTurnError(sessionID, "", nil, fmt.Sprintf("重启 AGY 会话失败: %v", err), ctx.Err() != nil)
+			return
+		}
+		if _, werr2 := w.stdin.Write(inLine); werr2 != nil {
+			a.finishTurnError(sessionID, "", nil, fmt.Sprintf("写入 AGY 输入流失败: %v", werr2), ctx.Err() != nil)
+			return
+		}
+	}
+
+	assistantMsgID := newSessionID()
+	parts := make([]HubPart, 0, 8)
+	toolIdxByStep := make(map[int]int)
+	reasoningIdx := -1
+	textStarted := false
+	textPartIdx := -1
+	var finalText strings.Builder
+	newConvID := convID
+	var resultErr string
+	var resultStatus string
+	gotResult := false
+
+	syncActive := func() {
+		cpParts := make([]HubPart, len(parts))
+		for i, p := range parts {
+			cpParts[i] = p
+			if len(p.SubTools) > 0 {
+				cpParts[i].SubTools = append([]string(nil), p.SubTools...)
+			}
+		}
+		a.setActiveTurn(sessionID, &HubMessage{
+			ID:        assistantMsgID,
+			Role:      "assistant",
+			CreatedAt: time.Now().UnixMilli(),
+			Model:     model,
+			Parts:     cpParts,
+		})
+	}
+	syncActive()
+
+	appendReasoning := func(delta string) {
+		if delta == "" {
+			return
+		}
+		if reasoningIdx < 0 {
+			parts = append(parts, HubPart{Type: "reasoning", Text: delta})
+			reasoningIdx = len(parts) - 1
+			a.publishSSE("session.reasoning.started", map[string]any{
+				"sessionID":          sessionID,
+				"assistantMessageID": assistantMsgID,
+			})
+		} else {
+			parts[reasoningIdx].Text += delta
+		}
+		a.publishSSE("session.reasoning.delta", map[string]any{
+			"sessionID":          sessionID,
+			"assistantMessageID": assistantMsgID,
+			"delta":              delta,
+		})
+	}
+
+	appendText := func(delta string) {
+		if delta == "" {
+			return
+		}
+		if !textStarted {
+			textStarted = true
+			parts = append(parts, HubPart{Type: "text", Text: ""})
+			textPartIdx = len(parts) - 1
+			a.publishSSE("session.text.started", map[string]any{
+				"sessionID":          sessionID,
+				"assistantMessageID": assistantMsgID,
+			})
+		}
+		finalText.WriteString(delta)
+		parts[textPartIdx].Text = finalText.String()
+		a.publishSSE("session.text.delta", map[string]any{
+			"sessionID":          sessionID,
+			"assistantMessageID": assistantMsgID,
+			"delta":              delta,
+		})
+	}
+
+readLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			break readLoop
+		case line, ok := <-w.lines:
+			if !ok {
+				break readLoop
+			}
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var ev map[string]any
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				continue
+			}
+			evType, _ := ev["event"].(string)
+			if cid, _ := ev["conversation_id"].(string); cid != "" {
+				newConvID = cid
+			}
+
+			switch evType {
+			case "init":
+				if initObj, ok := ev["init"].(map[string]any); ok {
+					if cid, _ := initObj["conversation_id"].(string); cid != "" {
+						newConvID = cid
+					}
+				}
+			case "step_update":
+				su, _ := ev["step_update"].(map[string]any)
+				if su == nil {
+					continue
+				}
+				if cid, _ := su["conversation_id"].(string); cid != "" {
+					newConvID = cid
+				}
+				stepType, _ := su["step_type"].(string)
+				stepState, _ := su["state"].(string)
+				upperState := strings.ToUpper(strings.TrimSpace(stepState))
+				stepIndex := -1
+				if f, ok := su["step_index"].(float64); ok {
+					stepIndex = int(f)
+				}
+
+				for _, tk := range []string{"thinking_delta", "reasoning_delta", "thought"} {
+					if td, _ := su[tk].(string); td != "" {
+						appendReasoning(td)
+					}
+				}
+
+				switch stepType {
+				case "thinking", "reasoning", "planner_thought":
+					if td, _ := su["text_delta"].(string); td != "" {
+						appendReasoning(td)
+					} else if td, _ := su["text"].(string); td != "" && reasoningIdx < 0 {
+						appendReasoning(td)
+					}
+				case "agent_response":
+					delta, _ := su["text_delta"].(string)
+					appendText(delta)
+				case "tool":
+					toolName, _ := su["tool_name"].(string)
+					toolInfo, _ := su["tool_info"].(map[string]any)
+					if toolName == "" && toolInfo != nil {
+						toolName, _ = toolInfo["name"].(string)
+					}
+					if toolName == "" {
+						toolName = "工具执行"
+					}
+					toolID := fmt.Sprintf("%s-step-%d", assistantMsgID, stepIndex)
+					idx, exists := toolIdxByStep[stepIndex]
+					if !exists {
+						tp := HubPart{
+							Type:     "tool",
+							ToolID:   toolID,
+							ToolName: toolName,
+							Status:   "running",
+						}
+						if toolInfo != nil {
+							tp.Input = toolInfo["parameters"]
+						}
+						parts = append(parts, tp)
+						idx = len(parts) - 1
+						toolIdxByStep[stepIndex] = idx
+
+						a.publishSSE("session.tool.called", map[string]any{
+							"sessionID":          sessionID,
+							"assistantMessageID": assistantMsgID,
+							"id":                 toolID,
+							"input":              tp.Input,
+						})
+						a.publishSSE("session.tool.progress", map[string]any{
+							"sessionID":          sessionID,
+							"assistantMessageID": assistantMsgID,
+							"id":                 toolID,
+							"metadata": map[string]any{
+								"toolCalls": []map[string]any{{"tool": toolName}},
+							},
+						})
+					} else if toolInfo != nil && toolInfo["parameters"] != nil {
+						parts[idx].Input = toolInfo["parameters"]
+					}
+
+					isActive := upperState == "" || upperState == "ACTIVE" || upperState == "RUNNING" || upperState == "PENDING" || upperState == "IN_PROGRESS"
+					if !isActive {
+						var output string
+						var errObj map[string]any
+						if toolInfo != nil {
+							output, _ = toolInfo["output"].(string)
+							errObj, _ = toolInfo["error"].(map[string]any)
+						}
+						isFailed := upperState == "ERROR" || upperState == "FAILED" || upperState == "CANCELLED" || upperState == "CANCELED" || errObj != nil
+						if errObj != nil {
+							msg, _ := errObj["message"].(string)
+							if msg != "" {
+								output = strings.TrimSpace(output + "\nERROR: " + msg)
+							}
+						}
+						if isFailed {
+							parts[idx].Status = "error"
+							parts[idx].Output = output
+							a.publishSSE("session.tool.error", map[string]any{
+								"sessionID":          sessionID,
+								"assistantMessageID": assistantMsgID,
+								"id":                 toolID,
+								"content":            []map[string]any{{"type": "text", "text": output}},
+							})
+						} else {
+							parts[idx].Status = "completed"
+							parts[idx].Output = output
+							a.publishSSE("session.tool.success", map[string]any{
+								"sessionID":          sessionID,
+								"assistantMessageID": assistantMsgID,
+								"id":                 toolID,
+								"content":            []map[string]any{{"type": "text", "text": output}},
+							})
+						}
+					}
+				}
+				syncActive()
+			case "result":
+				gotResult = true
+				res, _ := ev["result"].(map[string]any)
+				if res != nil {
+					if cid, _ := res["conversation_id"].(string); cid != "" {
+						newConvID = cid
+					}
+					resultStatus, _ = res["status"].(string)
+					resultErr, _ = res["error"].(string)
+					if respTxt, _ := res["response"].(string); respTxt != "" && finalText.Len() == 0 {
+						appendText(respTxt)
+					}
+				}
+				break readLoop
+			}
+		}
+	}
+
+	// 本轮结束前扫尾：绝不遗留任何停在“执行中”的步骤
+	turnFailed := ctx.Err() != nil || !gotResult || (resultStatus != "" && resultStatus != "SUCCESS")
+	for i := range parts {
+		if parts[i].Type == "tool" && parts[i].Status == "running" {
+			if turnFailed {
+				parts[i].Status = "error"
+				a.publishSSE("session.tool.error", map[string]any{
+					"sessionID":          sessionID,
+					"assistantMessageID": assistantMsgID,
+					"id":                 parts[i].ToolID,
+					"content":            []map[string]any{{"type": "text", "text": parts[i].Output}},
+				})
+			} else {
+				parts[i].Status = "completed"
+				a.publishSSE("session.tool.success", map[string]any{
+					"sessionID":          sessionID,
+					"assistantMessageID": assistantMsgID,
+					"id":                 parts[i].ToolID,
+					"content":            []map[string]any{{"type": "text", "text": parts[i].Output}},
+				})
+			}
+		}
+	}
+
+	txt := strings.TrimSpace(finalText.String())
+	if txt != "" && textPartIdx >= 0 {
+		parts[textPartIdx].Text = txt
+		a.publishSSE("session.text.ended", map[string]any{
+			"sessionID":          sessionID,
+			"assistantMessageID": assistantMsgID,
+			"text":               txt,
+		})
+	}
+
+	if newConvID != "" {
+		w.convID = newConvID
+	}
+
+	if ctx.Err() != nil {
+		a.persistAssistantParts(sessionID, newConvID, assistantMsgID, parts, "已中止生成")
+		a.publishSSE("session.execution.interrupted", map[string]any{"sessionID": sessionID})
+		return
+	}
+
+	if !gotResult || (resultStatus != "" && resultStatus != "SUCCESS") {
+		errMsg := strings.TrimSpace(resultErr)
+		if errMsg == "" {
+			errMsg = w.stderrText()
+		}
+		if errMsg == "" {
+			if !gotResult {
+				errMsg = "AGY 常驻进程意外结束，未返回结果"
+			} else {
+				errMsg = "AGY 执行失败 (" + resultStatus + ")"
+			}
+		}
+		log.Printf("AGY 会话 %s 执行异常: %s", sessionID, errMsg)
+		a.finishTurnError(sessionID, newConvID, parts, errMsg, false)
+		return
+	}
+
+	turnCompletedCleanly = true
+	a.persistAssistantParts(sessionID, newConvID, assistantMsgID, parts, "")
+	a.publishSSE("session.execution.succeeded", map[string]any{"sessionID": sessionID})
+	// 对话结束后异步刷新一次额度缓存，前端可直接读到最新消耗
+	go func() {
+		qctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, _ = a.GetQuota(qctx, true)
+	}()
+}
+
+func (a *AGYAdapter) persistAssistantParts(sessionID, newConvID, assistantMsgID string, parts []HubPart, errorNote string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[sessionID]
+	if !ok {
+		return
+	}
+	if newConvID != "" {
+		rec.AGYConversationID = newConvID
+	}
+	now := time.Now().UnixMilli()
+	if len(parts) > 0 {
+		rec.Messages = append(rec.Messages, HubMessage{
+			ID:        assistantMsgID,
+			Role:      "assistant",
+			CreatedAt: now,
+			Model:     rec.Model,
+			Parts:     parts,
+		})
+	}
+	if errorNote != "" {
+		rec.Messages = append(rec.Messages, HubMessage{
+			ID:        newSessionID(),
+			Role:      "error",
+			CreatedAt: now,
+			Text:      errorNote,
+		})
+	}
+	rec.UpdatedAt = now
+	rec.Busy = false
+	delete(a.activeTurns, sessionID)
+	_ = a.saveLocked(rec)
+}
+
+func (a *AGYAdapter) finishTurnError(sessionID, newConvID string, parts []HubPart, errMsg string, interrupted bool) {
+	a.persistAssistantParts(sessionID, newConvID, newSessionID(), parts, errMsg)
+	if interrupted {
+		a.publishSSE("session.execution.interrupted", map[string]any{"sessionID": sessionID})
+	} else {
+		a.publishSSE("session.execution.failed", map[string]any{"sessionID": sessionID, "error": errMsg})
+	}
+}
+
+func (a *AGYAdapter) Interrupt(ctx context.Context, id string) error {
+	log.Printf("收到会话中止请求: %s", id)
+	a.mu.Lock()
+	cancel, ok := a.cancels[id]
+	w := a.workers[id]
+	delete(a.workers, id)
+	a.mu.Unlock()
+	if ok {
+		cancel()
+	}
+	if w != nil {
+		w.close()
+	}
+	return nil
+}
+
+func (a *AGYAdapter) fetchModels(ctx context.Context) ([]HubModel, error) {
+	mctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(mctx, a.agyBin, "models")
+	cmd.Dir = a.workspaceDir
+	cmd.Env = a.cmdEnv()
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("读取 AGY 模型列表失败: %v (%s)", err, strings.TrimSpace(string(raw)))
+	}
+
+	out := make([]HubModel, 0, 24)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Fetching") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		id := strings.TrimSpace(parts[0])
+		name := strings.TrimSpace(parts[1])
+		if id == "" || name == "" {
+			continue
+		}
+		out = append(out, HubModel{
+			ProviderID: "agy",
+			ID:         id,
+			Name:       name,
+			Free:       false,
+		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("AGY 未返回可用模型（请先确认已完成 Google 登录）")
+	}
+
+	a.modelsMu.Lock()
+	a.cachedModels = out
+	a.modelsFetched = time.Now()
+	a.modelsMu.Unlock()
+	return out, nil
+}
+
+func (a *AGYAdapter) ListModels(ctx context.Context) ([]HubModel, error) {
+	a.modelsMu.Lock()
+	if len(a.cachedModels) > 0 {
+		out := make([]HubModel, len(a.cachedModels))
+		copy(out, a.cachedModels)
+		if time.Since(a.modelsFetched) >= 5*time.Minute && !a.modelsRefreshing {
+			a.modelsRefreshing = true
+			go func() {
+				rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_, _ = a.fetchModels(rctx)
+				a.modelsMu.Lock()
+				a.modelsRefreshing = false
+				a.modelsMu.Unlock()
+			}()
+		}
+		a.modelsMu.Unlock()
+		return out, nil
+	}
+	a.modelsMu.Unlock()
+
+	out, err := a.fetchModels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	res := make([]HubModel, len(out))
+	copy(res, out)
+	return res, nil
+}
+
+func cloneQuota(q *HubQuota) *HubQuota {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	cp.Groups = make([]HubQuotaGroup, len(q.Groups))
+	for i, g := range q.Groups {
+		cp.Groups[i] = g
+		cp.Groups[i].Buckets = make([]HubQuotaBucket, len(g.Buckets))
+		copy(cp.Groups[i].Buckets, g.Buckets)
+	}
+	return &cp
+}
+
+func (a *AGYAdapter) fetchQuota(ctx context.Context) (*HubQuota, error) {
+	qctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(qctx, a.agyBin, "usage", "--json")
+	cmd.Dir = a.workspaceDir
+	cmd.Env = a.cmdEnv()
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("查询 AGY 额度失败: %v (%s)", err, strings.TrimSpace(string(raw)))
+	}
+
+	// agy usage --json 可能带前缀提示行，取最后一行合法 JSON
+	var jsonLine string
+	for _, ln := range strings.Split(string(raw), "\n") {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "{") {
+			jsonLine = ln
+		}
+	}
+	if jsonLine == "" {
+		return nil, errors.New("AGY 额度输出中未找到有效 JSON")
+	}
+
+	var parsed struct {
+		Status  string `json:"status"`
+		Error   string `json:"error"`
+		Command struct {
+			Data struct {
+				Description string `json:"description"`
+				Groups      []struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+					Buckets     []struct {
+						ID                string  `json:"id"`
+						Name              string  `json:"name"`
+						Description       string  `json:"description"`
+						Window            string  `json:"window"`
+						RemainingFraction float64 `json:"remaining_fraction"`
+						ResetTime         string  `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(jsonLine), &parsed); err != nil {
+		return nil, fmt.Errorf("解析 AGY 额度 JSON 失败: %w", err)
+	}
+	if parsed.Status != "" && parsed.Status != "SUCCESS" {
+		return nil, fmt.Errorf("AGY 额度返回异常 (%s): %s", parsed.Status, parsed.Error)
+	}
+
+	quota := &HubQuota{
+		Supported:   true,
+		Description: parsed.Command.Data.Description,
+		Groups:      make([]HubQuotaGroup, 0, len(parsed.Command.Data.Groups)),
+		UpdatedAt:   time.Now().UnixMilli(),
+	}
+	for _, g := range parsed.Command.Data.Groups {
+		hg := HubQuotaGroup{
+			Name:        g.Name,
+			Description: g.Description,
+			Buckets:     make([]HubQuotaBucket, 0, len(g.Buckets)),
+		}
+		for _, b := range g.Buckets {
+			rt := strings.TrimSpace(b.ResetTime)
+			if rt == "1970-01-01T00:00:00Z" {
+				rt = ""
+			}
+			pct := int(math.Round(b.RemainingFraction * 100))
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+			hg.Buckets = append(hg.Buckets, HubQuotaBucket{
+				ID:                b.ID,
+				Name:              b.Name,
+				Window:            b.Window,
+				RemainingFraction: b.RemainingFraction,
+				RemainingPercent:  pct,
+				ResetTime:         rt,
+				Description:       b.Description,
+			})
+		}
+		quota.Groups = append(quota.Groups, hg)
+	}
+
+	a.quotaMu.Lock()
+	a.cachedQuota = quota
+	a.quotaFetched = time.Now()
+	a.quotaMu.Unlock()
+	return quota, nil
+}
+
+// GetQuota 返回当前 AGY 账户剩余额度，支持缓存加速与后台静默刷新
+func (a *AGYAdapter) GetQuota(ctx context.Context, forceRefresh bool) (*HubQuota, error) {
+	a.quotaMu.Lock()
+	if !forceRefresh && a.cachedQuota != nil {
+		cp := cloneQuota(a.cachedQuota)
+		if time.Since(a.quotaFetched) >= 2*time.Minute && !a.quotaRefreshing {
+			a.quotaRefreshing = true
+			go func() {
+				rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				_, _ = a.fetchQuota(rctx)
+				a.quotaMu.Lock()
+				a.quotaRefreshing = false
+				a.quotaMu.Unlock()
+			}()
+		}
+		a.quotaMu.Unlock()
+		return cp, nil
+	}
+	a.quotaMu.Unlock()
+
+	q, err := a.fetchQuota(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return cloneQuota(q), nil
+}
+
+// SubscribeEvents 订阅当前大脑适配器的实时事件流
+func (a *AGYAdapter) SubscribeEvents() (<-chan []byte, func()) {
+	ch := make(chan []byte, 64)
+	a.sseMu.Lock()
+	a.sseSubs[ch] = struct{}{}
+	a.sseMu.Unlock()
+
+	unsub := func() {
+		a.sseMu.Lock()
+		delete(a.sseSubs, ch)
+		a.sseMu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (a *AGYAdapter) StreamEvents(ctx context.Context, w io.Writer, flusher func()) error {
+	ch, unsub := a.SubscribeEvents()
+	defer unsub()
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil {
+				return err
+			}
+			flusher()
+		case msg := <-ch:
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", msg); err != nil {
+				return err
+			}
+			flusher()
+		}
+	}
+}

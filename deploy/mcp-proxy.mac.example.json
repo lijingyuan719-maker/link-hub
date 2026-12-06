@@ -1,0 +1,33 @@
+{
+  "_comment": "macOS 节点本地 mcp-proxy 示例配置，通过 SSH 反向隧道映射到云端 127.0.0.1:18101",
+  "mcpProxy": {
+    "baseURL": "http://127.0.0.1:18080",
+    "addr": "127.0.0.1:18080",
+    "name": "mac-local-node",
+    "version": "1.0.0",
+    "type": "streamable-http",
+    "startupGracePeriod": "20s",
+    "options": {
+      "panicIfInvalid": false,
+      "logEnabled": true,
+      "autoReconnect": true,
+      "authTokens": [
+        "<替换为强随机 MAC_MCP_TOKEN>"
+      ]
+    }
+  },
+  "mcpServers": {
+    "desktop-commander": {
+      "command": "npx",
+      "args": ["-y", "@wonderwhy-er/desktop-commander"]
+    },
+    "peekaboo": {
+      "command": "peekaboo",
+      "args": ["mcp", "--allow-foreground"]
+    },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp", "--autoConnect"]
+    }
+  }
+}

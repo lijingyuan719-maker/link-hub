@@ -1,0 +1,14 @@
+[Unit]
+Description=MeshPilot Multi-Device AI Coordination Hub
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/meshpilot/env
+ExecStart=/opt/meshpilot/bin/meshpilot-server
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

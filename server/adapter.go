@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"io"
+)
+
+// HubSession 表示前端展示的统一会话对象（实际历史仍保存在底层大脑中，不存副本）
+type HubSession struct {
+	ID         string         `json:"id"`
+	Title      string         `json:"title"`
+	CreatedAt  int64          `json:"createdAt"`
+	UpdatedAt  int64          `json:"updatedAt"`
+	Busy       bool           `json:"busy"`
+	Outcome    string         `json:"outcome,omitempty"`
+	NodeID     string         `json:"nodeId"`
+	ProjectDir string         `json:"projectDir"`
+	Model      *ModelRef      `json:"model,omitempty"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
+}
+
+// ModelRef 表示模型标识
+type ModelRef struct {
+	ProviderID string `json:"providerID"`
+	ID         string `json:"id"`
+}
+
+// HubPart 表示消息内部片段（文本、思考过程、工具调用）
+type HubPart struct {
+	Type          string   `json:"type"` // text | reasoning | tool
+	Text          string   `json:"text,omitempty"`
+	ToolID        string   `json:"toolId,omitempty"`
+	ToolName      string   `json:"toolName,omitempty"`
+	Status        string   `json:"status,omitempty"`
+	Input         any      `json:"input,omitempty"`
+	Output        string   `json:"output,omitempty"`
+	DetailOmitted bool     `json:"detailOmitted,omitempty"`
+	SubTools      []string `json:"subTools,omitempty"`
+}
+
+// HubMessage 表示统一消息条目
+type HubMessage struct {
+	ID        string    `json:"id"`
+	Role      string    `json:"role"` // user | assistant | error
+	CreatedAt int64     `json:"createdAt"`
+	Model     *ModelRef `json:"model,omitempty"`
+	Text      string    `json:"text,omitempty"`
+	Parts     []HubPart `json:"parts,omitempty"`
+}
+
+// HubModel 表示可供用户选择的模型
+type HubModel struct {
+	ProviderID string `json:"providerID"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Free       bool   `json:"free"`
+}
+
+// AgentAdapter 定义云端大脑适配器接口；未来更换 Codex / Antigravity 时仅替换此接口实现
+type AgentAdapter interface {
+	Name() string
+	ListSessions(ctx context.Context) ([]HubSession, error)
+	CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error)
+	GetSession(ctx context.Context, id string) (*HubSession, error)
+	UpdateSession(ctx context.Context, id string, title *string, nodeID, projectDir *string, model *ModelRef) error
+	DeleteSession(ctx context.Context, id string) error
+	GetMessages(ctx context.Context, id string) ([]HubMessage, error)
+	SendPrompt(ctx context.Context, id, text string, model *ModelRef) error
+	Interrupt(ctx context.Context, id string) error
+	ListModels(ctx context.Context) ([]HubModel, error)
+	StreamEvents(ctx context.Context, w io.Writer, flusher func()) error
+}
+
+// HubQuotaBucket 表示单个额度窗口（5 小时或每周）
+type HubQuotaBucket struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Window            string  `json:"window"` // 5h | weekly
+	RemainingFraction float64 `json:"remainingFraction"`
+	RemainingPercent  int     `json:"remainingPercent"`
+	ResetTime         string  `json:"resetTime,omitempty"`
+	Description       string  `json:"description,omitempty"`
+}
+
+// HubQuotaGroup 表示一组共享额度的模型
+type HubQuotaGroup struct {
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	Buckets     []HubQuotaBucket `json:"buckets"`
+}
+
+// HubQuota 表示账户额度快照
+type HubQuota struct {
+	Supported   bool            `json:"supported"`
+	Description string          `json:"description,omitempty"`
+	Groups      []HubQuotaGroup `json:"groups"`
+	UpdatedAt   int64           `json:"updatedAt"`
+}
+
+// PromptImage 表示随消息临时上传的图片引用（仅保存在云端 /tmp，执行完毕即删）
+type PromptImage struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// QuotaProvider 可选接口：支持实时额度查询的大脑适配器可实现
+type QuotaProvider interface {
+	GetQuota(ctx context.Context, forceRefresh bool) (*HubQuota, error)
+}
+
+// ImagePromptAdapter 可选接口：支持附带临时图片路径执行提问
+type ImagePromptAdapter interface {
+	SendPromptWithImages(ctx context.Context, id, text string, images []PromptImage, model *ModelRef) error
+}
+
+// EventBroker 可选接口：支持 WebSocket/SSE 多路实时事件订阅
+type EventBroker interface {
+	SubscribeEvents() (<-chan []byte, func())
+}

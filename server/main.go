@@ -1,0 +1,612 @@
+package main
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed web/*
+var webFS embed.FS
+
+// computeWebVersion 计算内嵌前端资源摘要作为热更新版本标识
+func computeWebVersion(fsys fs.FS) string {
+	sub, err := fs.Sub(fsys, "web")
+	if err != nil {
+		return "unknown"
+	}
+	var names []string
+	_ = fs.WalkDir(sub, ".", func(p string, d fs.DirEntry, werr error) error {
+		if werr == nil && !d.IsDir() {
+			names = append(names, p)
+		}
+		return nil
+	})
+	sort.Strings(names)
+	h := sha256.New()
+	for _, name := range names {
+		_, _ = h.Write([]byte(name))
+		if b, rerr := fs.ReadFile(sub, name); rerr == nil {
+			_, _ = h.Write(b)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gw          *gzip.Writer
+	wroteHeader bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.gw.Write(p)
+}
+
+// gzipMiddleware 对普通 JSON 与静态资源启用 gzip 压缩；严格跳过 WebSocket 与 SSE 长连接
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/hub/api/ws" || p == "/hub/api/events" ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Del("Content-Length")
+		gw, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		defer gw.Close()
+		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, gw: gw}, r)
+	})
+}
+
+func truncateStr(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func compactToolInput(raw any) any {
+	if raw == nil {
+		return nil
+	}
+	var obj map[string]any
+	switch v := raw.(type) {
+	case map[string]any:
+		obj = v
+	case string:
+		var parsed map[string]any
+		if json.Unmarshal([]byte(v), &parsed) != nil {
+			return truncateStr(v, 140)
+		}
+		obj = parsed
+	default:
+		return nil
+	}
+	out := make(map[string]any, 4)
+	for _, k := range []string{"ServerName", "ToolName", "Path", "AbsolutePath", "TargetFile", "file_path", "path", "CommandLine", "DirectoryPath", "SearchDirectory", "Query", "Pattern"} {
+		if val, ok := obj[k]; ok && val != nil {
+			if sv, ok2 := val.(string); ok2 {
+				out[k] = truncateStr(sv, 120)
+			} else {
+				out[k] = val
+			}
+		}
+	}
+	if args, ok := obj["Arguments"].(map[string]any); ok {
+		compactArgs := make(map[string]any, 2)
+		for _, k := range []string{"path", "Path", "CommandLine", "command", "url", "app", "window_id", "query"} {
+			if val, ok2 := args[k]; ok2 && val != nil {
+				if sv, ok3 := val.(string); ok3 {
+					compactArgs[k] = truncateStr(sv, 100)
+				} else {
+					compactArgs[k] = val
+				}
+				break
+			}
+		}
+		if len(compactArgs) > 0 {
+			out["Arguments"] = compactArgs
+		}
+	}
+	return out
+}
+
+// compactMessagesForLite 生成轻量消息副本：裁剪工具大段参数/输出，正文和思考文本保持完整
+func compactMessagesForLite(msgs []HubMessage) []HubMessage {
+	out := make([]HubMessage, len(msgs))
+	for i, m := range msgs {
+		cp := m
+		if len(m.Parts) > 0 {
+			cp.Parts = make([]HubPart, len(m.Parts))
+			for j, p := range m.Parts {
+				if p.Type == "tool" {
+					p.Input = compactToolInput(p.Input)
+					p.Output = ""
+					p.DetailOmitted = true
+				}
+				if len(p.SubTools) > 0 {
+					p.SubTools = append([]string(nil), p.SubTools...)
+				}
+				cp.Parts[j] = p
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	listenAddr := envOr("AGENTHUB_LISTEN", "127.0.0.1:4100")
+	opencodeURL := envOr("OPENCODE_URL", "http://127.0.0.1:4096")
+	opencodeUser := envOr("OPENCODE_SERVER_USERNAME", "opencode")
+	opencodePass := envOr("OPENCODE_SERVER_PASSWORD", "")
+	if opencodePass == "" {
+		log.Fatal("缺少环境变量 OPENCODE_SERVER_PASSWORD，拒绝启动")
+	}
+	macToken := strings.TrimSpace(os.Getenv("MAC_MCP_TOKEN"))
+	winToken := strings.TrimSpace(os.Getenv("WIN_MCP_TOKEN"))
+	favPath := envOr("AGENTHUB_FAVORITES_PATH", "/opt/remote-agent-hub/hub-favorites.json")
+	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
+	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
+	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
+		log.Fatalf("创建数据目录失败: %v", err)
+	}
+
+	auth := NewAuthManager(opencodePass)
+	nodes := NewNodeManager(macToken, winToken, favPath)
+	uploads := NewTempUploadStore("/tmp/agenthub-uploads")
+	go uploads.StartCleaner(context.Background())
+
+	var brain AgentAdapter
+	switch adapterName {
+	case "agy":
+		agy := NewAGYAdapter(
+			envOr("AGY_BIN", "/root/.local/bin/agy"),
+			envOr("AGY_WORKSPACE", "/opt/remote-agent-hub/workspace"),
+			envOr("AGY_PROXY_URL", "http://127.0.0.1:17890"),
+			chatsDir,
+			nodes,
+		)
+		agy.SetUploadStore(uploads)
+		brain = agy
+	default:
+		brain = NewOpenCodeAdapter(opencodeURL, opencodeUser, opencodePass, nodes)
+	}
+	archive, err := NewChatArchive(chatsDir)
+	if err != nil {
+		log.Fatalf("初始化对话归档目录失败: %v", err)
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		archive.SyncAll(ctx, brain)
+	}()
+	// 启动时异步预热模型列表与账户额度，避免客户端首屏等待或超时
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		if _, err := brain.ListModels(ctx); err != nil {
+			log.Printf("预热模型列表失败: %v", err)
+		}
+		if qp, ok := brain.(QuotaProvider); ok {
+			if _, err := qp.GetQuota(ctx, true); err != nil {
+				log.Printf("预热额度查询失败: %v", err)
+			}
+		}
+	}()
+	go archive.StartEventWatcher(context.Background(), brain)
+
+	frontendVersion := computeWebVersion(webFS)
+	mux := http.NewServeMux()
+
+	// 健康检查（不含敏感数据）
+	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "adapter": brain.Name(), "frontendVersion": frontendVersion})
+	})
+
+	// 登录状态、登录与退出
+	mux.HandleFunc("GET /hub/api/auth/me", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": auth.IsAuthenticated(r)})
+	})
+	mux.HandleFunc("POST /hub/api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		if !auth.CheckPassword(req.Password) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "访问密码不正确"})
+			return
+		}
+		auth.IssueCookie(w, r)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /hub/api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		auth.ClearCookie(w)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// 终端节点探测与目录浏览
+	mux.HandleFunc("GET /hub/api/nodes", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes.ProbeAll(r.Context())})
+	}))
+	mux.HandleFunc("GET /hub/api/nodes/{id}/dirs", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		reqPath := r.URL.Query().Get("path")
+		cur, parent, dirs, err := nodes.ListDirs(r.Context(), nodeID, reqPath)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"nodeId": nodeID,
+			"path":   cur,
+			"parent": parent,
+			"dirs":   dirs,
+		})
+	}))
+
+	// 常用项目收藏
+	mux.HandleFunc("GET /hub/api/favorites", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		list, err := nodes.ListFavorites()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"favorites": list})
+	}))
+	mux.HandleFunc("POST /hub/api/favorites", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			NodeID     string `json:"nodeId"`
+			ProjectDir string `json:"projectDir"`
+			Label      string `json:"label"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		list, err := nodes.AddFavorite(req.NodeID, req.ProjectDir, req.Label)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"favorites": list})
+	}))
+	mux.HandleFunc("DELETE /hub/api/favorites", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		list, err := nodes.RemoveFavorite(id)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"favorites": list})
+	}))
+
+	// 模型列表与账户额度
+	mux.HandleFunc("GET /hub/api/models", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		models, err := brain.ListModels(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"models": models})
+	}))
+	mux.HandleFunc("GET /hub/api/quota", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		qp, ok := brain.(QuotaProvider)
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"supported": false, "groups": []any{}})
+			return
+		}
+		force := r.URL.Query().Get("refresh") == "1"
+		q, err := qp.GetQuota(r.Context(), force)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, q)
+	}))
+
+	// 会话增删改查与对话（单一历史源直连 OpenCode）
+	mux.HandleFunc("GET /hub/api/sessions", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		list, err := brain.ListSessions(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Title      string    `json:"title"`
+			NodeID     string    `json:"nodeId"`
+			ProjectDir string    `json:"projectDir"`
+			Model      *ModelRef `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		s, err := brain.CreateSession(r.Context(), req.Title, req.NodeID, req.ProjectDir, req.Model)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		go func(sid string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = archive.SyncSession(ctx, brain, sid)
+		}(s.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"session": s})
+	}))
+	mux.HandleFunc("PATCH /hub/api/sessions/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var req struct {
+			Title      *string   `json:"title"`
+			NodeID     *string   `json:"nodeId"`
+			ProjectDir *string   `json:"projectDir"`
+			Model      *ModelRef `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		if err := brain.UpdateSession(r.Context(), id, req.Title, req.NodeID, req.ProjectDir, req.Model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		go func(sid string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = archive.SyncSession(ctx, brain, sid)
+		}(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("DELETE /hub/api/sessions/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := brain.DeleteSession(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		archive.RemoveSession(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("GET /hub/api/sessions/{id}/messages", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		msgs, err := brain.GetMessages(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		total := len(msgs)
+		hasMore := false
+		outMsgs := msgs
+		if limitStr := strings.TrimSpace(r.URL.Query().Get("limit")); limitStr != "" {
+			if limit, perr := strconv.Atoi(limitStr); perr == nil && limit > 0 && total > limit {
+				outMsgs = msgs[total-limit:]
+				hasMore = true
+			}
+		}
+		if r.URL.Query().Get("lite") == "1" {
+			outMsgs = compactMessagesForLite(outMsgs)
+		}
+		sess, _ := brain.GetSession(r.Context(), id)
+		busy := sess != nil && sess.Busy
+		writeJSON(w, http.StatusOK, map[string]any{
+			"messages": outMsgs,
+			"total":    total,
+			"hasMore":  hasMore,
+			"busy":     busy,
+		})
+	}))
+	mux.HandleFunc("GET /hub/api/sessions/{id}/tools/{toolId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		toolID := r.PathValue("toolId")
+		msgs, err := brain.GetMessages(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		for _, m := range msgs {
+			for _, p := range m.Parts {
+				if p.Type == "tool" && p.ToolID == toolID {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"toolId": toolID,
+						"input":  p.Input,
+						"output": p.Output,
+					})
+					return
+				}
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "未找到对应工具记录"})
+	}))
+	mux.HandleFunc("POST /hub/api/uploads", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		ct := strings.ToLower(r.Header.Get("Content-Type"))
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+512*1024)
+			if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "图片解析失败或超过 15 MB"})
+				return
+			}
+			f, hdr, err := r.FormFile("file")
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 file 字段"})
+				return
+			}
+			defer f.Close()
+			data, rerr := io.ReadAll(io.LimitReader(f, maxUploadBytes+1))
+			if rerr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取图片流失败"})
+				return
+			}
+			if len(data) > maxUploadBytes {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "单张图片不能超过 15 MB"})
+				return
+			}
+			item, err := uploads.SaveBytes(hdr.Filename, hdr.Header.Get("Content-Type"), data)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, item)
+			return
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, 24<<20)
+		var req struct {
+			Name       string `json:"name"`
+			MimeType   string `json:"mimeType"`
+			DataBase64 string `json:"dataBase64"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "图片请求格式错误"})
+			return
+		}
+		item, err := uploads.SaveBase64(req.Name, req.MimeType, req.DataBase64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+	}))
+
+	mux.HandleFunc("POST /hub/api/sessions/{id}/prompt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var req struct {
+			Text   string        `json:"text"`
+			Images []PromptImage `json:"images"`
+			Model  *ModelRef     `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		validImages := make([]PromptImage, 0, len(req.Images))
+		for _, img := range req.Images {
+			cleanPath, verr := uploads.ValidatePath(img.Path)
+			if verr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": verr.Error()})
+				return
+			}
+			validImages = append(validImages, PromptImage{Name: img.Name, Path: cleanPath})
+		}
+		if len(validImages) > 0 {
+			if ia, ok := brain.(ImagePromptAdapter); ok {
+				if err := ia.SendPromptWithImages(r.Context(), id, req.Text, validImages, req.Model); err != nil {
+					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+					return
+				}
+			} else {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器暂不支持图片输入"})
+				return
+			}
+		} else if err := brain.SendPrompt(r.Context(), id, req.Text, req.Model); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		go func(sid string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = archive.SyncSession(ctx, brain, sid)
+		}(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := brain.Interrupt(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	// 实时 WebSocket 长连接与 SSE 事件流
+	mux.HandleFunc("GET /hub/api/ws", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		handleWebSocket(w, r, brain, frontendVersion)
+	}))
+	mux.HandleFunc("GET /hub/api/events", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "不支持流式输出", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		if err := brain.StreamEvents(r.Context(), w, flusher.Flush); err != nil && r.Context().Err() == nil {
+			log.Printf("SSE 流结束: %v", err)
+		}
+	}))
+
+	// 静态前端资源（全站兜底返回 index.html 支持前端路由）
+	subWeb, err := fs.Sub(webFS, "web")
+	if err != nil {
+		log.Fatalf("加载内嵌前端资源失败: %v", err)
+	}
+	fileSrv := http.FileServer(http.FS(subWeb))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(r.URL.Path, "/")
+		if p != "" {
+			if f, err := subWeb.Open(p); err == nil {
+				_ = f.Close()
+				// 禁止 WebView 缓存 JS/CSS，云端发版后各端立刻生效
+				w.Header().Set("Cache-Control", "no-store")
+				fileSrv.ServeHTTP(w, r)
+				return
+			}
+		}
+		indexBytes, err := fs.ReadFile(subWeb, "index.html")
+		if err != nil {
+			http.Error(w, "前端首页缺失", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(indexBytes)
+	})
+
+	log.Printf("AgentHub 薄中枢启动在 http://%s (大脑适配器: %s -> %s)", listenAddr, brain.Name(), opencodeURL)
+	if err := http.ListenAndServe(listenAddr, gzipMiddleware(mux)); err != nil {
+		log.Fatalf("服务启动失败: %v", err)
+	}
+}

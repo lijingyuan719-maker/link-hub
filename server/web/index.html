@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>MeshPilot</title>
+  <link rel="icon" href="/icon-192.png" type="image/png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- 登录页 -->
+  <div id="login-view" class="login-screen hidden">
+    <div class="login-card">
+      <img src="/icon-192.png" alt="MeshPilot" class="login-logo" />
+      <h1 class="login-title">MeshPilot</h1>
+      <p class="login-sub">连接你的 Mac、Windows、Linux 与手机的多端 AI 协同工作台</p>
+      <form id="login-form" class="login-form">
+        <input id="login-password" type="password" class="login-input" placeholder="输入访问密码" autocomplete="current-password" required />
+        <div id="login-error" class="login-error hidden"></div>
+        <button id="login-btn" type="submit" class="btn-primary login-submit">进入工作台</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主工作台 -->
+  <div id="app-view" class="app-shell hidden">
+    <!-- 手机端遮罩 -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+
+    <!-- 左侧会话栏 -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand">
+          <img src="/icon-192.png" alt="" class="brand-icon" />
+          <span class="brand-name">MeshPilot</span>
+        </div>
+        <button id="theme-btn" class="icon-btn" type="button" title="切换浅色/深色主题" aria-label="切换主题">
+          <svg class="icon-svg icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="icon-svg icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+      </div>
+
+      <button id="new-chat-btn" class="new-chat-btn" type="button">
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>开启新对话</span>
+      </button>
+
+      <div class="search-wrap">
+        <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input id="session-search" type="search" class="search-input" placeholder="搜索历史对话" />
+        <kbd id="search-kbd" class="search-kbd">⌘K</kbd>
+      </div>
+
+      <div id="session-list" class="session-list"></div>
+
+      <button id="quota-pill" class="quota-pill" type="button" title="查看 Antigravity 模型额度">
+        <span class="quota-pill-label">额度</span>
+        <span id="quota-pill-text" class="quota-pill-text">加载中...</span>
+      </button>
+
+      <div class="sidebar-foot">
+        <div class="sidebar-foot-left">
+          <div id="node-status-bar" class="node-status-bar"></div>
+          <span id="ws-status-dot" class="ws-status" title="云端实时通道状态">
+            <span class="dot"></span>
+            <span id="ws-status-text">连接中</span>
+          </span>
+        </div>
+        <button id="logout-btn" class="logout-link" type="button" title="退出登录">退出</button>
+      </div>
+    </aside>
+
+    <!-- 右侧主聊天区 -->
+    <main class="chat-main">
+      <!-- 顶部上下文栏 -->
+      <header class="topbar">
+        <button id="menu-btn" class="icon-btn mobile-only" type="button" aria-label="打开对话列表">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+        </button>
+
+        <button id="sidebar-toggle-btn" class="icon-btn desktop-only" type="button" title="收起/展开侧边栏 (⌘\ / Ctrl+\)" aria-label="收起或展开侧边栏">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+
+        <div class="context-pills">
+          <div class="pill-wrap">
+            <button id="pill-node" class="pill-btn" type="button">
+              <span id="pill-node-dot" class="dot"></span>
+              <span id="pill-node-text">MacBook Air</span>
+              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div id="node-menu" class="popover-menu hidden"></div>
+          </div>
+
+          <button id="pill-dir" class="pill-btn pill-dir" type="button" title="选择目标电脑上的项目文件夹">
+            <svg class="icon-svg dir-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span id="pill-dir-text">选择项目目录</span>
+            <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+
+          <div class="pill-wrap">
+            <button id="pill-model" class="pill-btn pill-model" type="button">
+              <span id="pill-model-text">加载模型...</span>
+              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div id="model-menu" class="popover-menu popover-model hidden">
+              <div id="model-quota-bar" class="model-quota-bar hidden" title="点击查看详细额度与重置时间"></div>
+              <div id="model-effort-section" class="model-effort-section hidden"></div>
+              <input id="model-search" type="search" class="menu-search" placeholder="筛选模型..." />
+              <div id="model-list" class="menu-list"></div>
+            </div>
+          </div>
+
+          <div id="effort-pill-wrap" class="pill-wrap effort-pill-wrap hidden">
+            <button id="pill-effort" class="pill-btn pill-effort" type="button" title="调节当前模型思考深度">
+              <span id="pill-effort-text">思考：高</span>
+              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div id="effort-menu" class="popover-menu popover-effort hidden"></div>
+          </div>
+        </div>
+        <div id="topbar-stream-bar" class="topbar-stream-bar" aria-hidden="true"></div>
+      </header>
+
+      <!-- 离线或版本更新轻提示条 -->
+      <div id="banner-notice" class="banner-notice hidden"></div>
+      <div id="update-notice" class="update-notice hidden">
+        <span>发现新版界面，草稿已保留</span>
+        <button id="update-reload-btn" class="update-reload-btn" type="button">立即更新</button>
+      </div>
+
+      <!-- 对话滚动区域 -->
+      <section id="chat-scroll" class="chat-scroll">
+        <div id="welcome-view" class="welcome-view hidden">
+          <img src="/icon-192.png" alt="" class="welcome-logo" />
+          <h2 class="welcome-title">今天想在哪台电脑上处理什么？</h2>
+          <p class="welcome-sub">选好电脑与项目文件夹直接开聊，需要时会自动跨机协同；电脑关机也不丢进度。</p>
+          <div id="welcome-favorites" class="welcome-favorites"></div>
+        </div>
+        <div id="messages-wrap" class="messages-wrap"></div>
+      </section>
+
+      <!-- 回到底部悬浮按钮（用 .visible 平滑过渡显隐） -->
+      <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" title="回到底部" aria-hidden="true">
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+        <span>回到底部</span>
+      </button>
+
+      <!-- 底部双层精致输入卡 -->
+      <footer class="composer-area">
+        <div id="attachment-bar" class="attachment-bar hidden"></div>
+        <div class="composer-box">
+          <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入任务或问题..."></textarea>
+          <div class="composer-bar">
+            <div class="composer-bar-left">
+              <label class="icon-btn attach-btn" title="选择图片或代码文本附件" aria-label="添加附件">
+                <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <input id="file-input" type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif,.txt,.md,.json,.yaml,.yml,.log,.py,.go,.js,.ts,.tsx,.sh,.ps1,.csv,.xml,.html,.css,.sql,.toml,.ini" />
+              </label>
+              <span class="composer-hint">支持粘贴或拖拽图片 · Enter 发送 / Shift+Enter 换行</span>
+            </div>
+            <div class="composer-actions">
+              <button id="send-btn" class="send-btn idle" type="button" title="发送" aria-label="发送消息">
+                <span id="send-btn-icon" class="send-icon-wrap">
+                  <svg class="icon-svg icon-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+                  <svg class="icon-svg icon-stop hidden" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- 项目文件夹选择弹窗 -->
+  <div id="dir-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-title">选择项目文件夹</span>
+          <span id="dir-modal-node" class="modal-badge"></span>
+        </div>
+        <button id="dir-modal-close" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div id="dir-favs-section" class="dir-favs-section">
+        <div class="section-label">常用项目</div>
+        <div id="dir-favs-list" class="dir-favs-list"></div>
+      </div>
+
+      <div class="dir-nav-bar">
+        <button id="dir-up-btn" class="btn-ghost" type="button">↑ 上一级</button>
+        <input id="dir-path-input" type="text" class="dir-path-input" placeholder="输入或粘贴路径" />
+        <button id="dir-go-btn" class="btn-ghost" type="button">跳转</button>
+        <button id="dir-fav-btn" class="btn-ghost" type="button" title="收藏当前路径">☆ 收藏</button>
+      </div>
+
+      <div id="dir-list" class="dir-list"></div>
+
+      <div class="modal-foot">
+        <button id="dir-clear-btn" class="btn-ghost" type="button">不绑定目录</button>
+        <div class="modal-foot-right">
+          <button id="dir-cancel-btn" class="btn-ghost" type="button">取消</button>
+          <button id="dir-confirm-btn" class="btn-primary" type="button">使用此文件夹</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账户模型额度详情弹窗 -->
+  <div id="quota-modal" class="modal-backdrop hidden">
+    <div class="modal-card quota-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-title">模型额度概览</span>
+          <span id="quota-updated-badge" class="modal-badge">实时同步</span>
+        </div>
+        <div class="modal-foot-right">
+          <button id="quota-refresh-btn" class="btn-ghost" type="button">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+            <span>刷新额度</span>
+          </button>
+          <button id="quota-modal-close" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="quota-modal-body" class="quota-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 应用内确认/输入弹窗 -->
+  <div id="dialog-modal" class="modal-backdrop hidden">
+    <div class="modal-card dialog-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span id="dialog-title" class="modal-title">提示</span>
+        </div>
+        <button id="dialog-close-btn" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="dialog-body">
+        <p id="dialog-message" class="dialog-message hidden"></p>
+        <input id="dialog-input" type="text" class="login-input dialog-input hidden" />
+      </div>
+      <div class="modal-foot">
+        <span></span>
+        <div class="modal-foot-right">
+          <button id="dialog-cancel-btn" class="btn-ghost" type="button">取消</button>
+          <button id="dialog-confirm-btn" class="btn-primary" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全屏图片灯箱 -->
+  <div id="img-lightbox" class="img-lightbox hidden" role="dialog" aria-modal="true">
+    <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭预览">
+      <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+    <img id="lightbox-img" class="lightbox-img" src="" alt="图片预览" />
+  </div>
+
+  <!-- 全窗口拖拽上传遮罩 -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+      <div class="drop-title">松开添加到对话附件</div>
+      <div class="drop-sub">支持 PNG/JPG/WebP 截图或代码文本文件</div>
+    </div>
+  </div>
+
+  <!-- 轻量 Toast 提示容器 -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

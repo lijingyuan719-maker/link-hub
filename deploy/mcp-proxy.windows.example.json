@@ -1,0 +1,44 @@
+{
+  "_comment": "Windows 终端（如 LI）接入示例：本机运行 mcp-proxy，并通过 Windows 自带 ssh.exe 映射到腾讯云 127.0.0.1:18102",
+  "mcpProxy": {
+    "baseURL": "http://127.0.0.1:18080",
+    "addr": "127.0.0.1:18080",
+    "name": "win-local-node",
+    "version": "1.0.0",
+    "type": "streamable-http",
+    "startupGracePeriod": "20s",
+    "options": {
+      "panicIfInvalid": false,
+      "logEnabled": true,
+      "autoReconnect": true,
+      "authTokens": [
+        "<替换为强随机 WIN_MCP_TOKEN>"
+      ]
+    }
+  },
+  "mcpServers": {
+    "desktop-commander": {
+      "command": "node",
+      "args": [
+        "C:\\remote-agent-hub\\local-tools\\node_modules\\@wonderwhy-er\\desktop-commander\\dist\\index.js"
+      ]
+    },
+    "chrome-devtools": {
+      "command": "node",
+      "args": [
+        "C:\\remote-agent-hub\\local-tools\\node_modules\\chrome-devtools-mcp\\out\\Default\\gen\\src\\bin\\chrome-devtools-mcp.js",
+        "--autoConnect"
+      ],
+      "timeout": "20s"
+    },
+    "cua-computer": {
+      "_comment": "Windows 桌面后台 Computer Use（可选开源方案：pip install cua-computer-server[mcp] 或 vercel-labs/agent-desktop）",
+      "command": "python",
+      "args": [
+        "-m",
+        "computer_server",
+        "--mcp"
+      ]
+    }
+  }
+}

@@ -1,0 +1,32 @@
+# Compiled binaries & build artifacts
+server/meshpilot-server
+server/agenthub-server*
+dist/
+*.exe
+*.dll
+*.pdb
+*.apk
+*.aab
+*.app/
+bin/
+obj/
+
+# Android Gradle local cache & signing
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+
+# Windows .NET local cache
+windows/bin/
+windows/obj/
+
+# Local secrets & runtime state
+.env
+*.secrets.env
+config.json
+*.key
+*.pem
+.DS_Store
