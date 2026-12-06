@@ -24,14 +24,17 @@ type NodeConfig struct {
 	OS          string `json:"os"`
 	DefaultDir  string `json:"defaultDir"`
 	BaseURL     string `json:"-"` // http://127.0.0.1:18101
+	RDPURL      string `json:"-"` // http://127.0.0.1:18201
 	Token       string `json:"-"`
 	HasLocalMCP bool   `json:"hasLocalMcp"`
+	SupportsRDP bool   `json:"supportsRdp"`
 }
 
 // NodeStatus 表示终端机器实时探测状态
 type NodeStatus struct {
 	NodeConfig
 	Online      bool   `json:"online"`
+	RDPOnline   bool   `json:"rdpOnline"`
 	LatencyMs   int64  `json:"latencyMs,omitempty"`
 	ServerCount int    `json:"serverCount,omitempty"`
 	StatusText  string `json:"statusText"`
@@ -76,8 +79,10 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				OS:          "macos",
 				DefaultDir:  envDefault("MAC_NODE_DIR", "/workspace/mac"),
 				BaseURL:     envDefault("MAC_NODE_URL", "http://127.0.0.1:18101"),
+				RDPURL:      envDefault("MAC_RDP_URL", "http://127.0.0.1:18201"),
 				Token:       macToken,
 				HasLocalMCP: true,
+				SupportsRDP: true,
 			},
 			{
 				ID:          "win",
@@ -85,8 +90,10 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				OS:          "windows",
 				DefaultDir:  envDefault("WIN_NODE_DIR", "C:\\workspace"),
 				BaseURL:     envDefault("WIN_NODE_URL", "http://127.0.0.1:18102"),
+				RDPURL:      envDefault("WIN_RDP_URL", "http://127.0.0.1:18202"),
 				Token:       winToken,
 				HasLocalMCP: true,
+				SupportsRDP: true,
 			},
 			{
 				ID:          "cloud",
@@ -94,6 +101,7 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				OS:          "linux",
 				DefaultDir:  envDefault("CLOUD_NODE_DIR", "/opt/meshpilot/workspace"),
 				HasLocalMCP: false,
+				SupportsRDP: false,
 			},
 		},
 		favPath: favPath,
@@ -131,6 +139,17 @@ func (m *NodeManager) ProbeAll(ctx context.Context) []NodeStatus {
 				st.StatusText = "未配置节点令牌"
 				res[idx] = st
 				return
+			}
+			// 同步探测远程桌面隧道健康状态（不影响主 MCP 状态判断）
+			if cfg.SupportsRDP && cfg.RDPURL != "" {
+				rdpCtx, rdpCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+				rreq, _ := http.NewRequestWithContext(rdpCtx, http.MethodGet, cfg.RDPURL+"/_health", nil)
+				if rresp, rerr := m.httpCli.Do(rreq); rerr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(rresp.Body, 512))
+					rresp.Body.Close()
+					st.RDPOnline = (rresp.StatusCode == http.StatusOK)
+				}
+				rdpCancel()
 			}
 			start := time.Now()
 			reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)

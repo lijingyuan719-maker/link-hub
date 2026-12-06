@@ -2140,6 +2140,392 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 }
 .load-more-history-btn:disabled { opacity: 0.6; cursor: wait; }
 
+/* ==================== 远程桌面（Adaptive Dirty-Tile RDP） ==================== */
+
+.rdp-open-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.topbar-live-pill:not(.hidden) + .rdp-open-btn {
+  margin-left: 0;
+}
+.rdp-open-btn:hover {
+  color: var(--accent);
+}
+
+.node-menu-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.node-rdp-chip {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.node-rdp-chip.online {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
+  color: #10b981;
+}
+.node-rdp-chip:hover {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+body.rdp-active {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.rdp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #0c0e13;
+  color: #eef1f6;
+  display: flex;
+  flex-direction: column;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  animation: rdpFadeIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes rdpFadeIn {
+  from { opacity: 0; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.rdp-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(20, 23, 31, 0.94);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.rdp-topbar-left,
+.rdp-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rdp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e6ebf4;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, transform 0.1s;
+}
+.rdp-btn:hover { background: rgba(255, 255, 255, 0.13); }
+.rdp-btn:active { transform: scale(0.96); }
+.rdp-btn .icon-svg { width: 14px; height: 14px; }
+.rdp-btn-close {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+.rdp-btn-close:hover { background: rgba(239, 68, 68, 0.28); }
+.rdp-btn-accent {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+.rdp-btn-accent:hover { background: rgba(59, 130, 246, 0.36); color: #fff; }
+.rdp-btn.active {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.rdp-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #1a1e28;
+  color: #eef1f6;
+  font-size: 12px;
+  max-width: 170px;
+  outline: none;
+}
+
+.rdp-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+.rdp-seg-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #9aa3b2;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+.rdp-seg-btn.active {
+  background: var(--accent, #2563eb);
+  color: #fff;
+}
+
+.rdp-stats {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.rdp-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at center, #141824 0%, #090b10 100%);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+}
+
+.rdp-viewport {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 100%;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.rdp-canvas {
+  display: block;
+  max-width: 100vw;
+  max-height: calc(100dvh - 118px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  box-shadow: 0 12px 42px rgba(0, 0, 0, 0.55);
+  border-radius: 4px;
+  background: #050608;
+  cursor: crosshair;
+}
+
+.rdp-virtual-cursor {
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  margin-top: -11px;
+  border-radius: 50%;
+  border: 2.5px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.2);
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.65), 0 0 12px rgba(56, 189, 248, 0.6);
+  pointer-events: none;
+  z-index: 5;
+}
+.rdp-virtual-cursor::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  margin-top: -2px;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.rdp-tap-ripple {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin-left: -17px;
+  margin-top: -17px;
+  border-radius: 50%;
+  border: 2px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  pointer-events: none;
+  z-index: 12;
+  animation: rdpRipple 0.4s ease-out forwards;
+}
+.rdp-tap-ripple.right {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.25);
+}
+@keyframes rdpRipple {
+  from { transform: scale(0.45); opacity: 0.95; }
+  to { transform: scale(1.45); opacity: 0; }
+}
+
+.rdp-float-chip {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 15;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+
+.rdp-status-card {
+  position: absolute;
+  z-index: 20;
+  max-width: min(440px, 88vw);
+  padding: 22px 24px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 24, 34, 0.92);
+  backdrop-filter: blur(12px);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+.rdp-spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #38bdf8;
+  animation: rdpSpin 0.8s linear infinite;
+}
+@keyframes rdpSpin { to { transform: rotate(360deg); } }
+.rdp-status-title { font-size: 15px; font-weight: 600; color: #f8fafc; }
+.rdp-status-desc { font-size: 13px; line-height: 1.6; color: #94a3b8; }
+.rdp-status-actions { margin-top: 6px; }
+
+.rdp-text-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  background: #171b24;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  flex-shrink: 0;
+}
+.rdp-text-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #0f1219;
+  color: #f8fafc;
+  font-size: 14px;
+  outline: none;
+}
+.rdp-text-input:focus { border-color: #38bdf8; }
+
+.rdp-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: rgba(18, 21, 29, 0.96);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.rdp-dock::-webkit-scrollbar { display: none; }
+.rdp-dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.rdp-hotkey-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.rdp-key-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.07);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s, transform 0.1s;
+}
+.rdp-key-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.rdp-key-btn:active { transform: scale(0.95); }
+.rdp-key-btn.rdp-key-primary {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+.rdp-key-btn.armed {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.28);
+  color: #fde68a;
+}
+
+@media (max-width: 768px) {
+  .rdp-open-btn { margin-left: 0; }
+  .rdp-topbar { padding: 6px 8px; gap: 6px; }
+  .rdp-btn-label { display: none; }
+  .rdp-select { max-width: 128px; font-size: 11.5px; height: 28px; }
+  .rdp-btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+  .rdp-stats { font-size: 11px; padding: 0 2px; }
+  .rdp-canvas { max-height: calc(100dvh - 140px); border-radius: 0; }
+  .rdp-key-btn { height: 32px; padding: 0 11px; font-size: 12px; }
+}
+
 /* 尊重系统减弱动效设置 */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

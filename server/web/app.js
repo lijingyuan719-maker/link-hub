@@ -2681,7 +2681,10 @@
     menu.innerHTML = state.nodes.map((n) => `
       <div class="menu-item ${n.id === cur ? "active" : ""}" data-pick-node="${esc(n.id)}">
         <span><span class="dot ${n.online ? "online" : "offline"}"></span> ${esc(n.name)}</span>
-        <span class="menu-item-sub">${esc(n.online ? "在线" : "离线")}</span>
+        <span class="node-menu-right">
+          ${n.supportsRdp ? `<button type="button" class="node-rdp-chip ${n.rdpOnline ? "online" : ""}" data-open-rdp="${esc(n.id)}" title="打开 ${esc(n.name)} 远程桌面">远程桌面</button>` : ""}
+          <span class="menu-item-sub">${esc(n.online ? "在线" : "离线")}</span>
+        </span>
       </div>
     `).join("");
     positionMenu($("pill-node"), menu);
@@ -3192,6 +3195,14 @@
   $("pill-dir").addEventListener("click", openDirModal);
 
   $("node-menu").addEventListener("click", async (e) => {
+    const rdpBtn = e.target.closest("[data-open-rdp]");
+    if (rdpBtn) {
+      e.stopPropagation();
+      const targetId = rdpBtn.dataset.openRdp;
+      closeMenus();
+      if (window.MeshPilotRDP) window.MeshPilotRDP.open(targetId);
+      return;
+    }
     const it = e.target.closest("[data-pick-node]");
     if (!it) return;
     const nodeId = it.dataset.pickNode;
@@ -3627,7 +3638,7 @@
 
   document.addEventListener("touchstart", (e) => {
     if (window.innerWidth > 768 || e.touches.length !== 1) return;
-    if (!$("dir-modal").classList.contains("hidden") || !$("quota-modal").classList.contains("hidden") || !$("img-lightbox").classList.contains("hidden")) {
+    if (!$("dir-modal").classList.contains("hidden") || !$("quota-modal").classList.contains("hidden") || !$("img-lightbox").classList.contains("hidden") || ($("rdp-overlay") && !$("rdp-overlay").classList.contains("hidden"))) {
       touchEligible = false;
       return;
     }
@@ -3762,6 +3773,15 @@
       head.insertBefore(newBtn, themeBtn);
     }
   }
+  // 向独立模块（如远程桌面 rdp.js）暴露安全桥接接口
+  window.MeshPilotBridge = {
+    getNodes: () => state.nodes,
+    getActiveNodeId: () => activeNodeId(),
+    attachFiles: (files) => addAttachmentFiles(files),
+    showToast: (msg, type) => showToast(msg, type),
+    focusComposer: () => { if (composer) composer.focus(); },
+  };
+
   initNativeDesktopChrome();
 
   (async () => {

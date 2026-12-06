@@ -129,6 +129,9 @@
           <span id="topbar-live-text">运行中</span>
           <span id="topbar-live-timer" class="topbar-live-timer">0.0s</span>
         </div>
+        <button id="rdp-open-btn" class="icon-btn rdp-open-btn" type="button" aria-label="远程桌面控制" title="远程桌面控制当前电脑">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        </button>
         <button id="mobile-new-chat-btn" class="icon-btn mobile-only" type="button" aria-label="开启新对话" title="开启新对话">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
@@ -297,9 +300,75 @@
     </div>
   </div>
 
+  <!-- 全屏远程桌面控制台（按需开启，关闭后零采集零流量） -->
+  <div id="rdp-overlay" class="rdp-overlay hidden" role="dialog" aria-modal="true" aria-label="MeshPilot 远程桌面">
+    <div class="rdp-topbar">
+      <div class="rdp-topbar-left">
+        <button id="rdp-close-btn" class="rdp-btn rdp-btn-close" type="button" title="断开并返回对话">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          <span class="rdp-btn-label">退出</span>
+        </button>
+        <select id="rdp-node-select" class="rdp-select" aria-label="切换远程电脑"></select>
+        <select id="rdp-display-select" class="rdp-select hidden" aria-label="切换显示器"></select>
+      </div>
+
+      <div class="rdp-topbar-right">
+        <div class="rdp-seg" role="group" aria-label="画质与省流档位">
+          <button type="button" class="rdp-seg-btn" data-rdp-preset="eco" title="960p 省流模式">省流</button>
+          <button type="button" class="rdp-seg-btn active" data-rdp-preset="balanced" title="1280p 均衡模式">均衡</button>
+          <button type="button" class="rdp-seg-btn" data-rdp-preset="hd" title="1600p 高清模式">高清</button>
+        </div>
+        <span id="rdp-stats" class="rdp-stats" title="实时帧率 · 带宽 · 本次流量">连接中...</span>
+        <button id="rdp-pause-btn" class="rdp-btn" type="button" title="暂停画面采集（零流量）">暂停</button>
+        <button id="rdp-snap-ai-btn" class="rdp-btn rdp-btn-accent" type="button" title="截取当前远程画面发给 AI 分析">发给 AI</button>
+        <button id="rdp-fullscreen-btn" class="rdp-btn desktop-only" type="button" title="全屏显示">全屏</button>
+      </div>
+    </div>
+
+    <div id="rdp-stage" class="rdp-stage" tabindex="0">
+      <div id="rdp-viewport" class="rdp-viewport">
+        <canvas id="rdp-canvas" class="rdp-canvas"></canvas>
+        <div id="rdp-virtual-cursor" class="rdp-virtual-cursor hidden" aria-hidden="true"></div>
+      </div>
+
+      <button id="rdp-reset-zoom-btn" class="rdp-float-chip hidden" type="button">还原 100%</button>
+
+      <div id="rdp-status-card" class="rdp-status-card">
+        <div id="rdp-status-spinner" class="rdp-spinner"></div>
+        <div id="rdp-status-title" class="rdp-status-title">正在连接远程桌面...</div>
+        <div id="rdp-status-desc" class="rdp-status-desc">采用脏瓦片差分编码，画面静止时不消耗流量</div>
+        <div id="rdp-status-actions" class="rdp-status-actions hidden">
+          <button id="rdp-retry-btn" class="btn-primary" type="button">重新连接</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 中文/文本直输弹窗栏（点击键盘按钮展开） -->
+    <div id="rdp-text-bar" class="rdp-text-bar hidden">
+      <input id="rdp-text-input" type="text" class="rdp-text-input" placeholder="输入中英文内容并发送到远端电脑..." autocomplete="off" />
+      <button id="rdp-text-send-btn" class="rdp-btn rdp-btn-accent" type="button">发送</button>
+      <button id="rdp-text-enter-btn" class="rdp-btn" type="button">发送+回车</button>
+      <button id="rdp-text-close-btn" class="rdp-btn" type="button" aria-label="收起输入框">收起</button>
+    </div>
+
+    <!-- 底部触控模式 & 快捷键工具条 -->
+    <div class="rdp-dock">
+      <div class="rdp-dock-group rdp-touch-controls">
+        <div class="rdp-seg rdp-mode-seg" role="group" aria-label="触控操作模式">
+          <button type="button" class="rdp-seg-btn active" data-rdp-touch="direct">直点</button>
+          <button type="button" class="rdp-seg-btn" data-rdp-touch="trackpad">触控板</button>
+        </div>
+        <button id="rdp-right-click-btn" class="rdp-key-btn" type="button" title="发送右键点击">右键</button>
+        <button id="rdp-kbd-toggle-btn" class="rdp-key-btn rdp-key-primary" type="button" title="打开中英文文本输入框">⌨ 输入</button>
+      </div>
+      <div id="rdp-hotkey-strip" class="rdp-hotkey-strip"></div>
+    </div>
+  </div>
+
   <!-- 轻量 Toast 提示容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="/app.js"></script>
+  <script src="/rdp.js"></script>
 </body>
 </html>

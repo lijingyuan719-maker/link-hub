@@ -1,0 +1,853 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+import ApplicationServices
+import ScreenCaptureKit
+import Darwin
+
+// MeshPilot macOS 原生远程桌面守护进程
+// 基于 ScreenCaptureKit (GPU 缩放 + 硬件光标) + 8×6 脏瓦片差异编码 + CGEvent 键鼠注入
+// 仅监听 127.0.0.1:18091，强制校验 Bearer Token
+
+let TILE_COLS = 8
+let TILE_ROWS = 6
+let TOTAL_TILES = TILE_COLS * TILE_ROWS
+
+final class RdpSessionState {
+    var initialized = false
+    var displayIdx = 0
+    var width = 0
+    var height = 0
+    var seq: UInt32 = 0
+    var tileHashes = [UInt64](repeating: 0, count: TOTAL_TILES)
+    var lastAccess = Date()
+}
+
+final class InputWakeSignal {
+    private let cond = NSCondition()
+    private var gen: UInt64 = 0
+
+    func signal() {
+        cond.lock()
+        gen &+= 1
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func wait(ms: Int) -> Bool {
+        cond.lock()
+        let startGen = gen
+        let limit = Date(timeIntervalSinceNow: Double(ms) / 1000.0)
+        while gen == startGen {
+            if !cond.wait(until: limit) { break }
+        }
+        let woke = (gen != startGen)
+        cond.unlock()
+        return woke
+    }
+}
+
+final class MeshPilotRdpMac {
+    let authToken: String
+    let port: UInt16
+    private let sessionsLock = NSLock()
+    private var sessions: [String: RdpSessionState] = [:]
+    private let captureLock = NSLock()
+    private let inputWake = InputWakeSignal()
+
+    init(authToken: String, port: UInt16) {
+        self.authToken = authToken
+        self.port = port
+    }
+
+    func start() {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            fputs("创建 socket 失败\n", stderr)
+            exit(1)
+        }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            fputs("绑定 127.0.0.1:\(port) 失败: errno=\(errno)\n", stderr)
+            exit(1)
+        }
+        guard listen(fd, 64) == 0 else {
+            fputs("监听端口失败: errno=\(errno)\n", stderr)
+            exit(1)
+        }
+
+        // 定期清理过期会话缓存
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while true {
+                sleep(60)
+                guard let self = self else { return }
+                let cutoff = Date(timeIntervalSinceNow: -300)
+                self.sessionsLock.lock()
+                self.sessions = self.sessions.filter { $0.value.lastAccess > cutoff }
+                self.sessionsLock.unlock()
+            }
+        }
+
+        // 忽略 SIGPIPE，避免远端主动断开连接时进程退出
+        signal(SIGPIPE, SIG_IGN)
+
+        let queue = DispatchQueue(label: "meshpilot.rdp.http", attributes: .concurrent)
+        while true {
+            var clientAddr = sockaddr_in()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    accept(fd, $0, &addrLen)
+                }
+            }
+            if cfd < 0 { continue }
+            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            queue.async { [weak self] in
+                self?.handleConnection(cfd)
+            }
+        }
+    }
+
+    private func handleConnection(_ fd: Int32) {
+        defer { close(fd) }
+        var leftover = Data()
+        while true {
+            guard let req = readHTTPRequest(fd: fd, leftover: &leftover) else { return }
+            let keepAlive = (req.headers["connection"]?.lowercased() != "close")
+            let resp = routeRequest(req)
+            if !writeHTTPResponse(fd: fd, status: resp.status, contentType: resp.contentType, body: resp.body, keepAlive: keepAlive) {
+                return
+            }
+            if !keepAlive { return }
+        }
+    }
+
+    private struct HTTPRequest {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private struct HTTPResponse {
+        let status: Int
+        let contentType: String
+        let body: Data
+    }
+
+    private func readHTTPRequest(fd: Int32, leftover: inout Data) -> HTTPRequest? {
+        let sep = Data("\r\n\r\n".utf8)
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while leftover.range(of: sep) == nil {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { return nil }
+            leftover.append(buf, count: n)
+            if leftover.count > 1_048_576 { return nil }
+        }
+        guard let hdrEnd = leftover.range(of: sep) else { return nil }
+        let hdrData = leftover.subdata(in: 0..<hdrEnd.lowerBound)
+        leftover.removeSubrange(0..<hdrEnd.upperBound)
+
+        guard let hdrStr = String(data: hdrData, encoding: .utf8) else { return nil }
+        let lines = hdrStr.components(separatedBy: "\r\n")
+        guard let firstLine = lines.first else { return nil }
+        let parts = firstLine.split(separator: " ", maxSplits: 2)
+        guard parts.count >= 2 else { return nil }
+        let method = String(parts[0])
+        let rawTarget = String(parts[1])
+
+        var path = rawTarget
+        var query: [String: String] = [:]
+        if let qIdx = rawTarget.firstIndex(of: "?") {
+            path = String(rawTarget[..<qIdx])
+            let qs = String(rawTarget[rawTarget.index(after: qIdx)...])
+            for pair in qs.split(separator: "&") {
+                let kv = pair.split(separator: "=", maxSplits: 1)
+                if kv.count == 2 {
+                    let k = String(kv[0]).removingPercentEncoding ?? String(kv[0])
+                    let v = String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                    query[k] = v
+                }
+            }
+        }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        let contentLen = Int(headers["content-length"] ?? "0") ?? 0
+        if contentLen > 2_097_152 { return nil }
+        while leftover.count < contentLen {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { return nil }
+            leftover.append(buf, count: n)
+        }
+        let body = contentLen > 0 ? leftover.subdata(in: 0..<contentLen) : Data()
+        if contentLen > 0 { leftover.removeSubrange(0..<contentLen) }
+
+        return HTTPRequest(method: method, path: path, query: query, headers: headers, body: body)
+    }
+
+    private func writeHTTPResponse(fd: Int32, status: Int, contentType: String, body: Data, keepAlive: Bool) -> Bool {
+        let statusText: String = {
+            switch status {
+            case 200: return "OK"
+            case 204: return "No Content"
+            case 400: return "Bad Request"
+            case 401: return "Unauthorized"
+            case 403: return "Forbidden"
+            case 404: return "Not Found"
+            default: return "Internal Server Error"
+            }
+        }()
+        var header = "HTTP/1.1 \(status) \(statusText)\r\n"
+        if status != 204 {
+            header += "Content-Type: \(contentType)\r\n"
+        }
+        header += "Content-Length: \(body.count)\r\n"
+        header += "Connection: \(keepAlive ? "keep-alive" : "close")\r\n\r\n"
+
+        var out = Data(header.utf8)
+        if !body.isEmpty { out.append(body) }
+        return out.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress else { return true }
+            var sent = 0
+            while sent < out.count {
+                let n = send(fd, ptr.advanced(by: sent), out.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func jsonResponse(_ status: Int, _ obj: Any) -> HTTPResponse {
+        let data = (try? JSONSerialization.data(withJSONObject: obj, options: [])) ?? Data("{}".utf8)
+        return HTTPResponse(status: status, contentType: "application/json; charset=utf-8", body: data)
+    }
+
+    private func checkAuth(_ req: HTTPRequest) -> Bool {
+        guard let auth = req.headers["authorization"], auth.lowercased().hasPrefix("bearer ") else {
+            return false
+        }
+        let provided = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+        return constantTimeEqual(provided, authToken)
+    }
+
+    private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ba = Array(a.utf8)
+        let bb = Array(b.utf8)
+        if ba.count != bb.count { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ba.count { diff |= ba[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    private func routeRequest(_ req: HTTPRequest) -> HTTPResponse {
+        if req.path == "/_health" {
+            return jsonResponse(200, ["ok": true, "os": "macos"])
+        }
+        if !checkAuth(req) {
+            return jsonResponse(401, ["error": "unauthorized"])
+        }
+        if req.path == "/rdp/info" && req.method == "GET" {
+            return handleInfo()
+        }
+        if req.path == "/rdp/frame" && req.method == "GET" {
+            return handleFrame(req)
+        }
+        if req.path == "/rdp/input" && req.method == "POST" {
+            return handleInput(req)
+        }
+        return jsonResponse(404, ["error": "not_found"])
+    }
+
+    private func listActiveDisplays() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &count)
+        if count == 0 { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetActiveDisplayList(count, &ids, &count)
+        let mainId = CGMainDisplayID()
+        return ids.sorted { a, b in
+            if a == mainId { return true }
+            if b == mainId { return false }
+            return CGDisplayBounds(a).origin.x < CGDisplayBounds(b).origin.x
+        }
+    }
+
+    private func handleInfo() -> HTTPResponse {
+        let hasScreen = CGPreflightScreenCaptureAccess()
+        let hasAx = AXIsProcessTrusted()
+        var hintParts: [String] = []
+        if !hasScreen {
+            hintParts.append("尚未授予「屏幕录制」权限（无法采集 Mac 画面）")
+        }
+        if !hasAx {
+            hintParts.append("尚未授予「辅助功能」权限（无法远程点击/输入）")
+        }
+        let hint = hintParts.isEmpty ? "" : (hintParts.joined(separator: "；") + "。请在 Mac 上打开「系统设置 → 隐私与安全性」勾选 MeshPilotRDP 并重新连接。")
+
+        let mainId = CGMainDisplayID()
+        let ids = listActiveDisplays()
+        var displays: [[String: Any]] = []
+        for (idx, did) in ids.enumerated() {
+            let b = CGDisplayBounds(did)
+            let w = Int(b.width)
+            let h = Int(b.height)
+            let isPrimary = (did == mainId)
+            displays.append([
+                "id": idx,
+                "name": isPrimary ? "主显示器 (\(w)×\(h))" : "显示器 \(idx + 1) (\(w)×\(h))",
+                "width": w,
+                "height": h,
+                "x": Int(b.origin.x),
+                "y": Int(b.origin.y),
+                "primary": isPrimary
+            ])
+        }
+
+        return jsonResponse(200, [
+            "ok": true,
+            "os": "macos",
+            "hostname": Host.current().localizedName ?? "Mac",
+            "displays": displays,
+            "permissions": [
+                "screenRecording": hasScreen,
+                "accessibility": hasAx,
+                "hint": hint
+            ]
+        ])
+    }
+
+    private func getSession(_ sid: String) -> RdpSessionState {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        if let existing = sessions[sid] {
+            existing.lastAccess = Date()
+            return existing
+        }
+        let s = RdpSessionState()
+        sessions[sid] = s
+        return s
+    }
+
+    private func handleFrame(_ req: HTTPRequest) -> HTTPResponse {
+        if !CGPreflightScreenCaptureAccess() {
+            return jsonResponse(403, [
+                "error": "permission_denied",
+                "message": "MacBook Air 尚未授予「屏幕录制」权限。请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 MeshPilotRDP 后重试。"
+            ])
+        }
+
+        let displayIdx = max(0, min(16, Int(req.query["display"] ?? "0") ?? 0))
+        let maxW = max(320, min(2560, Int(req.query["maxW"] ?? "1280") ?? 1280))
+        let quality = max(20, min(95, Int(req.query["q"] ?? "62") ?? 62))
+        let forceKeyframe = (req.query["keyframe"] == "1" || req.query["keyframe"] == "true")
+        let waitMs = max(0, min(5000, Int(req.query["waitMs"] ?? "1200") ?? 1200))
+        let sid = (req.query["sid"]?.isEmpty == false) ? req.query["sid"]! : "default"
+
+        let session = getSession(sid)
+        let deadline = Date(timeIntervalSinceNow: Double(waitMs) / 1000.0)
+
+        while true {
+            do {
+                if let packet = try captureAndDiff(session: session, displayIdx: displayIdx, maxW: maxW, quality: quality, forceKeyframe: forceKeyframe) {
+                    return HTTPResponse(status: 200, contentType: "application/octet-stream", body: packet)
+                }
+            } catch {
+                return jsonResponse(500, ["error": "capture_failed", "message": error.localizedDescription])
+            }
+
+            let remainMs = Int(deadline.timeIntervalSinceNow * 1000.0)
+            if remainMs <= 0 {
+                return HTTPResponse(status: 204, contentType: "application/octet-stream", body: Data())
+            }
+            if inputWake.wait(ms: min(remainMs, 55)) {
+                usleep(20_000)
+            }
+        }
+    }
+
+    private func captureDisplayImage(displayIdx: Int, maxW: Int) throws -> (CGImage, Int, Int) {
+        let sema = DispatchSemaphore(value: 0)
+        var captured: CGImage?
+        var capError: Error?
+        var outW = 0
+        var outH = 0
+
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let mainId = CGMainDisplayID()
+                let displays = content.displays.sorted { a, b in
+                    if a.displayID == mainId { return true }
+                    if b.displayID == mainId { return false }
+                    return a.frame.origin.x < b.frame.origin.x
+                }
+                guard !displays.isEmpty else {
+                    throw NSError(domain: "MeshPilotRdp", code: 1, userInfo: [NSLocalizedDescriptionKey: "未检测到可用显示器"])
+                }
+                let target = displays[min(displayIdx, displays.count - 1)]
+                let srcW = max(1, target.width)
+                let srcH = max(1, target.height)
+                var dstW = min(srcW, maxW)
+                var dstH = max(2, Int(round(Double(srcH) * (Double(dstW) / Double(srcW)))))
+                dstW = max(320, dstW & ~1)
+                dstH = max(180, dstH & ~1)
+
+                let filter = SCContentFilter(display: target, excludingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = dstW
+                cfg.height = dstH
+                cfg.showsCursor = true
+                cfg.scalesToFit = true
+
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                captured = img
+                outW = img.width
+                outH = img.height
+            } catch {
+                capError = error
+            }
+            sema.signal()
+        }
+
+        _ = sema.wait(timeout: .now() + 5.0)
+        if let err = capError { throw err }
+        guard let img = captured else {
+            throw NSError(domain: "MeshPilotRdp", code: 2, userInfo: [NSLocalizedDescriptionKey: "采集画面超时"])
+        }
+        return (img, outW, outH)
+    }
+
+    private func captureAndDiff(session: RdpSessionState, displayIdx: Int, maxW: Int, quality: Int, forceKeyframe: Bool) throws -> Data? {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+
+        let (img, w, h) = try captureDisplayImage(displayIdx: displayIdx, maxW: maxW)
+        let hashes = computeTileHashes(img: img, width: w, height: h)
+
+        var needKeyframe = forceKeyframe || !session.initialized || session.displayIdx != displayIdx || session.width != w || session.height != h
+        var dirtyGrid = [[Bool]](repeating: [Bool](repeating: false, count: TILE_COLS), count: TILE_ROWS)
+        var dirtyCount = 0
+
+        if !needKeyframe {
+            for r in 0..<TILE_ROWS {
+                for c in 0..<TILE_COLS {
+                    let idx = r * TILE_COLS + c
+                    if hashes[idx] != session.tileHashes[idx] {
+                        dirtyGrid[r][c] = true
+                        dirtyCount += 1
+                    }
+                }
+            }
+            if dirtyCount == 0 { return nil }
+            if dirtyCount > TOTAL_TILES / 2 { needKeyframe = true }
+        }
+
+        session.tileHashes = hashes
+        session.displayIdx = displayIdx
+        session.width = w
+        session.height = h
+        session.initialized = true
+        session.seq &+= 1
+        let seq = session.seq
+
+        var tiles: [(UInt16, UInt16, UInt16, UInt16, Data)] = []
+        let qFloat = Double(quality) / 100.0
+
+        if needKeyframe {
+            guard let jpg = encodeJpeg(img: img, quality: qFloat) else {
+                throw NSError(domain: "MeshPilotRdp", code: 3, userInfo: [NSLocalizedDescriptionKey: "JPEG 编码失败"])
+            }
+            tiles.append((0, 0, UInt16(w), UInt16(h), jpg))
+            return buildBinaryPacket(frameType: 1, seq: seq, width: UInt16(w), height: UInt16(h), tiles: tiles)
+        } else {
+            for r in 0..<TILE_ROWS {
+                let y0 = r * h / TILE_ROWS
+                let y1 = (r + 1) * h / TILE_ROWS
+                let th = y1 - y0
+                var c = 0
+                while c < TILE_COLS {
+                    if !dirtyGrid[r][c] { c += 1; continue }
+                    let startC = c
+                    while c < TILE_COLS && dirtyGrid[r][c] { c += 1 }
+                    let x0 = startC * w / TILE_COLS
+                    let x1 = c * w / TILE_COLS
+                    let tw = x1 - x0
+                    if tw <= 0 || th <= 0 { continue }
+                    if let crop = img.cropping(to: CGRect(x: x0, y: y0, width: tw, height: th)),
+                       let jpg = encodeJpeg(img: crop, quality: qFloat) {
+                        tiles.append((UInt16(x0), UInt16(y0), UInt16(tw), UInt16(th), jpg))
+                    }
+                }
+            }
+            return buildBinaryPacket(frameType: 2, seq: seq, width: UInt16(w), height: UInt16(h), tiles: tiles)
+        }
+    }
+
+    private func computeTileHashes(img: CGImage, width: Int, height: Int) -> [UInt64] {
+        var hashes = [UInt64](repeating: 0, count: TOTAL_TILES)
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return hashes }
+
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        for r in 0..<TILE_ROWS {
+            let y0 = r * height / TILE_ROWS
+            let y1 = (r + 1) * height / TILE_ROWS
+            for c in 0..<TILE_COLS {
+                let x0 = c * width / TILE_COLS
+                let x1 = (c + 1) * width / TILE_COLS
+                var hVal: UInt64 = 14695981039346656037
+                var y = y0
+                while y < y1 {
+                    let rowBase = y * bytesPerRow
+                    var x = x0
+                    while x < x1 {
+                        let p = rowBase + (x << 2)
+                        let rgb = UInt64(pixels[p] & 0xF8) | (UInt64(pixels[p + 1] & 0xF8) << 8) | (UInt64(pixels[p + 2] & 0xF8) << 16)
+                        hVal ^= rgb
+                        hVal = hVal &* 1099511628211
+                        x += 2
+                    }
+                    y += 2
+                }
+                hashes[r * TILE_COLS + c] = hVal
+            }
+        }
+        return hashes
+    }
+
+    private func encodeJpeg(img: CGImage, quality: Double) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, img, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    private func buildBinaryPacket(frameType: UInt8, seq: UInt32, width: UInt16, height: UInt16, tiles: [(UInt16, UInt16, UInt16, UInt16, Data)]) -> Data {
+        var total = 16
+        for t in tiles { total += 12 + t.4.count }
+        var data = Data(capacity: total)
+        data.append(0x4D) // 'M'
+        data.append(0x50) // 'P'
+        data.append(frameType)
+        data.append(1) // JPEG
+        appendBE32(&data, seq)
+        appendBE16(&data, width)
+        appendBE16(&data, height)
+        appendBE16(&data, UInt16(tiles.count))
+        appendBE16(&data, 0)
+        for t in tiles {
+            appendBE16(&data, t.0)
+            appendBE16(&data, t.1)
+            appendBE16(&data, t.2)
+            appendBE16(&data, t.3)
+            appendBE32(&data, UInt32(t.4.count))
+            data.append(t.4)
+        }
+        return data
+    }
+
+    private func appendBE16(_ data: inout Data, _ v: UInt16) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private func appendBE32(_ data: inout Data, _ v: UInt32) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    private func handleInput(_ req: HTTPRequest) -> HTTPResponse {
+        if !AXIsProcessTrusted() {
+            return jsonResponse(403, [
+                "error": "permission_denied",
+                "message": "MacBook Air 尚未授予「辅助功能」权限，无法响应远程键鼠。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 MeshPilotRDP。"
+            ])
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
+              let type = obj["type"] as? String else {
+            return jsonResponse(400, ["error": "invalid_json"])
+        }
+        switch type {
+        case "mouse":
+            injectMouse(obj)
+        case "key":
+            injectKey(obj)
+        case "text":
+            injectUnicodeText((obj["text"] as? String) ?? "")
+        case "combo":
+            injectCombo(obj)
+        default:
+            return jsonResponse(400, ["error": "unknown_input_type"])
+        }
+        inputWake.signal()
+        return jsonResponse(200, ["ok": true])
+    }
+
+    private func mapNormalizedPoint(displayIdx: Int, nx: Double, ny: Double) -> CGPoint {
+        let ids = listActiveDisplays()
+        guard !ids.isEmpty else { return .zero }
+        let did = ids[min(max(0, displayIdx), ids.count - 1)]
+        let b = CGDisplayBounds(did)
+        let cx = max(0.0, min(1.0, nx))
+        let cy = max(0.0, min(1.0, ny))
+        return CGPoint(x: b.origin.x + cx * max(1.0, b.width - 1.0), y: b.origin.y + cy * max(1.0, b.height - 1.0))
+    }
+
+    private func injectMouse(_ obj: [String: Any]) {
+        let displayIdx = (obj["display"] as? Int) ?? 0
+        let action = (obj["action"] as? String) ?? "move"
+        let button = (obj["button"] as? String) ?? "left"
+        let nx = (obj["x"] as? Double) ?? 0.5
+        let ny = (obj["y"] as? Double) ?? 0.5
+        let pt = mapNormalizedPoint(displayIdx: displayIdx, nx: nx, ny: ny)
+
+        let cgBtn: CGMouseButton = (button == "right") ? .right : ((button == "middle") ? .center : .left)
+        let downType: CGEventType = (button == "right") ? .rightMouseDown : ((button == "middle") ? .otherMouseDown : .leftMouseDown)
+        let upType: CGEventType = (button == "right") ? .rightMouseUp : ((button == "middle") ? .otherMouseUp : .leftMouseUp)
+
+        switch action {
+        case "move":
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "down":
+            CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+        case "up":
+            CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+        case "click":
+            CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+            CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn)?.post(tap: .cghidEventTap)
+        case "dblclick":
+            for clickState: Int64 in [1, 2] {
+                if let d = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                    d.setIntegerValueField(.mouseEventClickState, value: clickState)
+                    d.post(tap: .cghidEventTap)
+                }
+                if let u = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                    u.setIntegerValueField(.mouseEventClickState, value: clickState)
+                    u.post(tap: .cghidEventTap)
+                }
+            }
+        case "wheel":
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+            let dy = (obj["deltaY"] as? Double) ?? 0
+            let dx = (obj["deltaX"] as? Double) ?? 0
+            let sy = Int32(max(-120, min(120, Int(round(-dy * 0.45)))))
+            let sx = Int32(max(-120, min(120, Int(round(-dx * 0.45)))))
+            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: sy, wheel2: sx, wheel3: 0) {
+                ev.post(tap: .cghidEventTap)
+            }
+        default:
+            break
+        }
+    }
+
+    private func injectKey(_ obj: [String: Any]) {
+        let action = (obj["action"] as? String) ?? "tap"
+        let key = (obj["key"] as? String) ?? ""
+        let code = (obj["code"] as? String) ?? ""
+        let ctrl = (obj["ctrl"] as? Bool) ?? false
+        let alt = (obj["alt"] as? Bool) ?? false
+        let shift = (obj["shift"] as? Bool) ?? false
+        let meta = (obj["meta"] as? Bool) ?? false
+
+        if action == "tap" && !ctrl && !alt && !meta && key.count == 1, let scalar = key.unicodeScalars.first, scalar.value >= 32 {
+            injectUnicodeText(key)
+            return
+        }
+
+        guard let vk = mapMacKeyCode(code: code, key: key) else { return }
+        var flags = CGEventFlags()
+        if ctrl { flags.insert(.maskControl) }
+        if alt { flags.insert(.maskAlternate) }
+        if shift { flags.insert(.maskShift) }
+        if meta { flags.insert(.maskCommand) }
+
+        if action == "down" || action == "tap" {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: true) {
+                ev.flags = flags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        if action == "up" || action == "tap" {
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+                ev.flags = flags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    private func injectCombo(_ obj: [String: Any]) {
+        guard let keys = obj["keys"] as? [String], !keys.isEmpty else { return }
+        var flags = CGEventFlags()
+        var mainKey: CGKeyCode?
+        for raw in keys {
+            let k = raw.lowercased()
+            switch k {
+            case "cmd", "meta", "win", "super": flags.insert(.maskCommand)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "alt", "option": flags.insert(.maskAlternate)
+            case "shift": flags.insert(.maskShift)
+            default:
+                mainKey = mapComboTokenMac(k)
+            }
+        }
+        if let vk = mainKey {
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: true) {
+                d.flags = flags
+                d.post(tap: .cghidEventTap)
+            }
+            if let u = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+                u.flags = flags
+                u.post(tap: .cghidEventTap)
+            }
+        } else if flags.contains(.maskCommand) {
+            // 单按 Command 打开/切换 Spotlight（或由前端发 cmd+space）
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: true) { d.post(tap: .cghidEventTap) }
+            if let u = CGEvent(keyboardEventSource: nil, virtualKey: 55, keyDown: false) { u.post(tap: .cghidEventTap) }
+        }
+    }
+
+    private func injectUnicodeText(_ text: String) {
+        if text.isEmpty { return }
+        let utf16 = Array(text.utf16)
+        var i = 0
+        while i < utf16.count {
+            if utf16[i] == 10 {
+                if let d = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true) { d.post(tap: .cghidEventTap) }
+                if let u = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) { u.post(tap: .cghidEventTap) }
+                i += 1
+                continue
+            }
+            var end = min(i + 16, utf16.count)
+            for j in i..<end {
+                if utf16[j] == 10 { end = j; break }
+            }
+            var chunk = Array(utf16[i..<end])
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true) {
+                d.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                d.post(tap: .cghidEventTap)
+            }
+            if let u = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+                u.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                u.post(tap: .cghidEventTap)
+            }
+            i = end
+        }
+    }
+
+    private func mapComboTokenMac(_ t: String) -> CGKeyCode? {
+        let table: [String: CGKeyCode] = [
+            "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+            "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+            "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
+            "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
+            "enter": 36, "return": 36, "tab": 48, "space": 49, "backspace": 51, "esc": 53, "escape": 53,
+            "delete": 117, "del": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+            "left": 123, "arrowleft": 123, "right": 124, "arrowright": 124, "down": 125, "arrowdown": 125, "up": 126, "arrowup": 126,
+            "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
+        ]
+        return table[t]
+    }
+
+    private func mapMacKeyCode(code: String, key: String) -> CGKeyCode? {
+        if code.hasPrefix("Key"), code.count == 4 {
+            return mapComboTokenMac(String(code.last!).lowercased())
+        }
+        if code.hasPrefix("Digit"), code.count == 6 {
+            return mapComboTokenMac(String(code.last!))
+        }
+        if let mapped = mapComboTokenMac(code.lowercased()) ?? mapComboTokenMac(key.lowercased()) {
+            return mapped
+        }
+        switch code {
+        case "Minus": return 27
+        case "Equal": return 24
+        case "BracketLeft": return 33
+        case "BracketRight": return 30
+        case "Backslash": return 42
+        case "Semicolon": return 41
+        case "Quote": return 39
+        case "Comma": return 43
+        case "Period": return 47
+        case "Slash": return 44
+        case "Backquote": return 50
+        case "ControlLeft", "ControlRight": return 59
+        case "ShiftLeft", "ShiftRight": return 56
+        case "AltLeft", "AltRight": return 58
+        case "MetaLeft", "MetaRight": return 55
+        default: return nil
+        }
+    }
+}
+
+func loadAuthToken() -> String {
+    if let envTok = ProcessInfo.processInfo.environment["MESHPILOT_RDP_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envTok.isEmpty {
+        return envTok
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let candidates = [
+        ProcessInfo.processInfo.environment["MESHPILOT_MCP_CONFIG"] ?? "",
+        "\(home)/project/misc/remote-agent-hub/config/mcp-proxy.json",
+        "\(home)/.config/meshpilot/mcp-proxy.json"
+    ]
+    for path in candidates where !path.isEmpty {
+        guard let data = FileManager.default.contents(atPath: path),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let proxy = json["mcpProxy"] as? [String: Any],
+              let opts = proxy["options"] as? [String: Any],
+              let tokens = opts["authTokens"] as? [String],
+              let first = tokens.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !first.isEmpty else { continue }
+        return first
+    }
+    return ""
+}
+
+let token = loadAuthToken()
+guard !token.isEmpty else {
+    fputs("未找到访问令牌（MESHPILOT_RDP_TOKEN 或 mcp-proxy.json），拒绝启动。\n", stderr)
+    exit(1)
+}
+let port = UInt16(ProcessInfo.processInfo.environment["MESHPILOT_RDP_PORT"] ?? "18091") ?? 18091
+let server = MeshPilotRdpMac(authToken: token, port: port)
+server.start()

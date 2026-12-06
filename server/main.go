@@ -74,7 +74,7 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if p == "/hub/api/ws" || p == "/hub/api/events" ||
+		if p == "/hub/api/ws" || p == "/hub/api/rdp/ws" || p == "/hub/api/events" ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -192,6 +192,7 @@ func main() {
 
 	auth := NewAuthManager(opencodePass)
 	nodes := NewNodeManager(macToken, winToken, favPath)
+	rdp := NewRDPProxy(nodes)
 	uploads := NewTempUploadStore("/tmp/agenthub-uploads")
 	go uploads.StartCleaner(context.Background())
 
@@ -577,10 +578,12 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
 
-	// 实时 WebSocket 长连接与 SSE 事件流
+	// 实时 WebSocket 长连接、远程桌面通道与 SSE 事件流
 	mux.HandleFunc("GET /hub/api/ws", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		handleWebSocket(w, r, brain, frontendVersion)
 	}))
+	mux.HandleFunc("GET /hub/api/rdp/info", auth.RequireAuth(rdp.HandleInfo))
+	mux.HandleFunc("GET /hub/api/rdp/ws", auth.RequireAuth(rdp.HandleWebSocket))
 	mux.HandleFunc("GET /hub/api/events", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
