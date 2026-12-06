@@ -983,6 +983,11 @@
   function renderTopContext() {
     const node = findNode(activeNodeId());
     const isMobile = window.innerWidth <= 768;
+    const sess = currentSession();
+    const mobileTitle = $("mobile-topbar-title");
+    if (mobileTitle) {
+      mobileTitle.textContent = (sess && sess.title) ? sess.title : "MeshPilot";
+    }
     const dot = $("pill-node-dot");
     dot.className = "dot " + (node.online ? "online" : "offline");
     $("pill-node-text").textContent = isMobile ? compactNodeLabel(node) : (node.name || node.id);
@@ -2643,6 +2648,7 @@
     $("node-menu").classList.add("hidden");
     $("model-menu").classList.add("hidden");
     if ($("effort-menu")) $("effort-menu").classList.add("hidden");
+    if ($("sheet-backdrop")) $("sheet-backdrop").classList.add("hidden");
     ["pill-node", "pill-model", "pill-effort"].forEach((id) => {
       const btn = $(id);
       if (btn) btn.classList.remove("menu-open");
@@ -2650,6 +2656,12 @@
   }
 
   function positionMenu(anchorEl, menuEl) {
+    if (window.innerWidth <= 768) {
+      menuEl.style.left = "";
+      menuEl.style.top = "";
+      if ($("sheet-backdrop")) $("sheet-backdrop").classList.remove("hidden");
+      return;
+    }
     const rect = anchorEl.getBoundingClientRect();
     menuEl.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 310)) + "px";
     menuEl.style.top = (rect.bottom + 6) + "px";
@@ -2732,7 +2744,9 @@
     positionMenu($("pill-model"), menu);
     $("pill-model").classList.add("menu-open");
     menu.classList.remove("hidden");
-    $("model-search").focus();
+    if (window.innerWidth > 768) {
+      $("model-search").focus();
+    }
   }
 
   function openEffortMenu() {
@@ -2908,14 +2922,35 @@
     $("dir-modal").classList.add("hidden");
   }
 
+  let drawerCloseTimer = 0;
   function openMobileDrawer() {
-    $("sidebar").classList.add("open");
-    $("drawer-backdrop").classList.remove("hidden");
+    if (drawerCloseTimer) { clearTimeout(drawerCloseTimer); drawerCloseTimer = 0; }
+    const sb = $("sidebar");
+    const bd = $("drawer-backdrop");
+    sb.classList.remove("dragging");
+    sb.style.transform = "";
+    bd.classList.remove("dragging", "hidden");
+    bd.style.opacity = "";
+    requestAnimationFrame(() => {
+      sb.classList.add("open");
+      bd.classList.add("visible");
+    });
   }
 
   function closeMobileDrawer() {
-    $("sidebar").classList.remove("open");
-    $("drawer-backdrop").classList.add("hidden");
+    if (drawerCloseTimer) { clearTimeout(drawerCloseTimer); drawerCloseTimer = 0; }
+    const sb = $("sidebar");
+    const bd = $("drawer-backdrop");
+    sb.classList.remove("dragging", "open");
+    sb.style.transform = "";
+    bd.classList.remove("dragging", "visible");
+    bd.style.opacity = "";
+    drawerCloseTimer = setTimeout(() => {
+      if (!sb.classList.contains("open")) {
+        bd.classList.add("hidden");
+      }
+      drawerCloseTimer = 0;
+    }, 280);
   }
 
   function toggleDesktopSidebar() {
@@ -3529,31 +3564,145 @@
     }
   });
 
-  // 移动端边缘滑动开关抽屉
+  if ($("sheet-backdrop")) {
+    $("sheet-backdrop").addEventListener("click", closeMenus);
+  }
+  if ($("mobile-new-chat-btn")) {
+    $("mobile-new-chat-btn").addEventListener("click", () => startNewChat());
+  }
+
+  // 响应式把「电脑 / 目录 / 模型 / 思考深度」切到手机端底部拇指操作区，桌面端回到顶栏
+  function syncResponsiveLayout() {
+    const pills = document.querySelector(".context-pills");
+    const mobileSlot = $("mobile-context-slot");
+    const topbar = document.querySelector(".topbar");
+    const anchor = $("sidebar-toggle-btn");
+    if (!pills || !mobileSlot || !topbar) return;
+    if (window.innerWidth <= 768) {
+      if (pills.parentElement !== mobileSlot) {
+        mobileSlot.appendChild(pills);
+      }
+    } else if (pills.parentElement !== topbar) {
+      if (anchor && anchor.nextSibling) {
+        topbar.insertBefore(pills, anchor.nextSibling);
+      } else {
+        topbar.appendChild(pills);
+      }
+    }
+    renderTopContext();
+  }
+  const mobileMq = window.matchMedia("(max-width: 768px)");
+  if (mobileMq.addEventListener) {
+    mobileMq.addEventListener("change", syncResponsiveLayout);
+  }
+  syncResponsiveLayout();
+
+  // 移动端 60fps 跟手右滑拉开 / 左滑关闭抽屉手势（带速度惯性判定，避免在代码块/表格横滑时误触）
   let touchStartX = 0;
   let touchStartY = 0;
-  let touchFromEdge = false;
+  let touchStartTime = 0;
   let touchDrawerOpen = false;
+  let touchTracking = false;
+  let touchEligible = false;
+  let touchDrawerW = 280;
+  let touchLastProgress = 0;
+
+  function isInsideHorizontalScroller(target) {
+    let el = target;
+    while (el && el !== document.body) {
+      if (el.matches && el.matches("pre, table, .md-table-wrap, .context-pills, .attachment-bar, input, textarea")) {
+        return true;
+      }
+      if (el.scrollWidth > el.clientWidth + 4 && getComputedStyle(el).overflowX !== "visible") {
+        return true;
+      }
+      el = el.parentElement;
+    }
+    return false;
+  }
+
   document.addEventListener("touchstart", (e) => {
     if (window.innerWidth > 768 || e.touches.length !== 1) return;
+    if (!$("dir-modal").classList.contains("hidden") || !$("quota-modal").classList.contains("hidden") || !$("img-lightbox").classList.contains("hidden")) {
+      touchEligible = false;
+      return;
+    }
     const t = e.touches[0];
+    const sb = $("sidebar");
     touchStartX = t.clientX;
     touchStartY = t.clientY;
-    touchDrawerOpen = $("sidebar").classList.contains("open");
-    touchFromEdge = touchStartX <= 26;
-  }, { passive: true });
-  document.addEventListener("touchend", (e) => {
-    if (window.innerWidth > 768 || e.changedTouches.length !== 1) return;
-    const t = e.changedTouches[0];
-    const dx = t.clientX - touchStartX;
-    const dy = Math.abs(t.clientY - touchStartY);
-    if (dy > 45 || Math.abs(dx) < 56 || Math.abs(dx) < dy * 1.4) return;
-    if (!touchDrawerOpen && touchFromEdge && dx > 56) {
-      openMobileDrawer();
-    } else if (touchDrawerOpen && dx < -56) {
-      closeMobileDrawer();
+    touchStartTime = Date.now();
+    touchDrawerOpen = sb.classList.contains("open");
+    touchDrawerW = sb.offsetWidth || 280;
+    touchTracking = false;
+    if (touchDrawerOpen) {
+      touchEligible = true;
+      touchLastProgress = 1;
+    } else {
+      const fromLeftEdge = touchStartX <= 72;
+      const inChat = Boolean(e.target && e.target.closest && e.target.closest(".chat-scroll, .welcome-view"));
+      touchEligible = (fromLeftEdge || inChat) && !isInsideHorizontalScroller(e.target);
+      touchLastProgress = 0;
     }
   }, { passive: true });
+
+  document.addEventListener("touchmove", (e) => {
+    if (!touchEligible || window.innerWidth > 768 || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - touchStartX;
+    const dy = t.clientY - touchStartY;
+    if (!touchTracking) {
+      if (Math.abs(dy) > 14 && Math.abs(dy) > Math.abs(dx)) {
+        touchEligible = false;
+        return;
+      }
+      if ((!touchDrawerOpen && dx > 12 && dx > Math.abs(dy) * 1.25) ||
+          (touchDrawerOpen && dx < -12 && Math.abs(dx) > Math.abs(dy) * 1.25)) {
+        touchTracking = true;
+        closeMenus();
+        const sb = $("sidebar");
+        const bd = $("drawer-backdrop");
+        sb.classList.add("dragging");
+        bd.classList.remove("hidden");
+        bd.classList.add("dragging");
+      } else {
+        return;
+      }
+    }
+    const base = touchDrawerOpen ? 0 : -touchDrawerW;
+    const tx = Math.max(-touchDrawerW, Math.min(0, base + dx));
+    touchLastProgress = 1 + tx / touchDrawerW;
+    $("sidebar").style.transform = `translate3d(${tx}px, 0, 0)`;
+    $("drawer-backdrop").style.opacity = String(Math.max(0, Math.min(1, touchLastProgress)));
+  }, { passive: true });
+
+  function finishDrawerSwipe(e) {
+    if (!touchTracking) {
+      touchEligible = false;
+      return;
+    }
+    touchTracking = false;
+    touchEligible = false;
+    const t = (e.changedTouches && e.changedTouches[0]) || null;
+    const dx = t ? (t.clientX - touchStartX) : 0;
+    const dt = Math.max(16, Date.now() - touchStartTime);
+    const vx = dx / dt;
+    if (touchDrawerOpen) {
+      if (touchLastProgress < 0.68 || vx < -0.32) {
+        closeMobileDrawer();
+      } else {
+        openMobileDrawer();
+      }
+    } else {
+      if (touchLastProgress > 0.32 || vx > 0.32) {
+        openMobileDrawer();
+      } else {
+        closeMobileDrawer();
+      }
+    }
+  }
+  document.addEventListener("touchend", finishDrawerSwipe, { passive: true });
+  document.addEventListener("touchcancel", finishDrawerSwipe, { passive: true });
 
   setInterval(() => {
     if (!state.authenticated) return;
@@ -3599,7 +3748,7 @@
   // 检测 Windows/macOS 原生桌面壳，去掉与系统标题栏重复的品牌栏，改为 Codex 风格单行侧边栏头部
   function initNativeDesktopChrome() {
     const ua = navigator.userAgent || "";
-    const isNativeDesktop = /MeshPilotWindows|AgentHubWindows|AgentHubDesktop|MeshPilotMac/i.test(ua);
+    const isNativeDesktop = /MeshPilotWindows|AgentHubWindows|AgentHubDesktop|MeshPilotMac|AgentHubMac/i.test(ua);
     if (!isNativeDesktop) return;
     document.body.classList.add("native-desktop");
     const head = document.querySelector(".sidebar-head");

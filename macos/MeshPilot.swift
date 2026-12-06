@@ -1,7 +1,7 @@
 import AppKit
 import WebKit
 
-// MeshPilot macOS 原生桌面客户端（内置 WKWebView + 系统菜单栏本机节点状态托盘）
+// MeshPilot macOS 原生桌面客户端（窗口尺寸记忆 + WKWebView + 菜单栏节点/隧道守护与唤醒重连）
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var nodeStatusMenuItem: NSMenuItem!
     private var probeTimer: Timer?
     private var webFallbackDone = false
+    private var startupAutoChecked = false
+    private var restartingNode = false
+    private var lastAutoReconnect = Date.distantPast
 
     private let configPath = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/meshpilot/config.json").path
@@ -34,14 +37,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return URL(string: normalized) ?? URL(string: "http://127.0.0.1:4100/")!
     }
 
-    private var loginURL: URL {
-        return hubURL.appendingPathComponent("hub/api/auth/login")
-    }
+    private var loginURL: URL { hubURL.appendingPathComponent("hub/api/auth/login") }
 
     private var restartScript: String {
-        return ProcessInfo.processInfo.environment["MESHPILOT_RESTART_SCRIPT"]
+        ProcessInfo.processInfo.environment["MESHPILOT_RESTART_SCRIPT"]
             ?? loadLocalConfig()["restartScript"]
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/meshpilot/restart.sh").path
+    }
+
+    private var tunnelLabel: String {
+        ProcessInfo.processInfo.environment["MESHPILOT_TUNNEL_LABEL"]
+            ?? loadLocalConfig()["tunnelLabel"]
+            ?? "io.meshpilot.ssh-tunnel"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -53,6 +60,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         probeTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             self?.probeLocalNode()
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -60,9 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         return true
     }
 
+    @objc private func handleSystemWake() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.probeLocalNode(triggerAutoReconnect: true)
+        }
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
-
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(NSMenuItem(title: "关于 MeshPilot", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
@@ -90,7 +108,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         viewMenu.addItem(NSMenuItem(title: "刷新页面", action: #selector(reloadPage), keyEquivalent: "r"))
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
-
         NSApp.mainMenu = mainMenu
     }
 
@@ -98,40 +115,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "MeshPilot")
-            if btn.image == nil {
-                btn.title = "云端"
-            }
+            if btn.image == nil { btn.title = "MP" }
             btn.toolTip = "MeshPilot · Mac 节点状态"
         }
-
         let menu = NSMenu()
         nodeStatusMenuItem = NSMenuItem(title: "本机节点：检测中...", action: nil, keyEquivalent: "")
         nodeStatusMenuItem.isEnabled = false
         menu.addItem(nodeStatusMenuItem)
         menu.addItem(.separator())
-
-        let openItem = NSMenuItem(title: "打开MeshPilot", action: #selector(showMainWindow), keyEquivalent: "")
-        openItem.target = self
-        menu.addItem(openItem)
-
-        let reloadItem = NSMenuItem(title: "刷新对话界面", action: #selector(reloadPage), keyEquivalent: "")
-        reloadItem.target = self
-        menu.addItem(reloadItem)
-
-        let restartNodeItem = NSMenuItem(title: "重启本机节点与隧道", action: #selector(restartLocalNode), keyEquivalent: "")
-        restartNodeItem.target = self
-        menu.addItem(restartNodeItem)
-
-        let permItem = NSMenuItem(title: "打开系统录屏与辅助功能设置", action: #selector(openPrivacySettings), keyEquivalent: "")
-        permItem.target = self
-        menu.addItem(permItem)
-
+        for (title, sel) in [
+            ("打开 MeshPilot", #selector(showMainWindow)),
+            ("开启新对话", #selector(newChatAndShow)),
+            ("刷新对话界面", #selector(reloadPage)),
+            ("重启本机节点与隧道", #selector(restartLocalNode)),
+            ("打开系统录屏与辅助功能设置", #selector(openPrivacySettings)),
+        ] {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "退出", action: #selector(quitApp), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: "退出 MeshPilot", action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
-
         statusItem.menu = menu
+    }
+
+    private func computeDefaultWindowRect() -> NSRect {
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(max(vf.width * 0.78, 1120), 1560)
+        let h = min(max(vf.height * 0.85, 720), 1020)
+        return NSRect(x: vf.origin.x + max(0, (vf.width - w) / 2), y: vf.origin.y + max(0, (vf.height - h) / 2), width: w, height: h)
     }
 
     private func setupWindow() {
@@ -142,35 +156,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
-        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) AgentHubMac/1.0"
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) MeshPilotMac/1.0"
 
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
+        let initialRect = computeDefaultWindowRect()
+        window = NSWindow(contentRect: initialRect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "MeshPilot"
         window.minSize = NSSize(width: 760, height: 540)
-        window.center()
+        if !window.setFrameUsingName("MeshPilotMainWindow") {
+            window.setFrame(initialRect, display: false)
+        }
+        window.setFrameAutosaveName("MeshPilotMainWindow")
+
+        let savedTheme = UserDefaults.standard.string(forKey: "MeshPilotTheme")
+        let isDark = savedTheme == "dark" ? true : (savedTheme == "light" ? false : NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+        window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        window.backgroundColor = isDark ? NSColor(calibratedRed: 0.067, green: 0.071, blue: 0.082, alpha: 1.0) : .white
+
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.contentView = webView
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-
         autoLoginAndLoad()
     }
 
-    // 从环境变量或 ~/.config/meshpilot/config.json 读取可选口令
     private func resolvePassword() -> String {
-        if let envPw = ProcessInfo.processInfo.environment["MESHPILOT_PASSWORD"], !envPw.isEmpty {
-            return envPw
-        }
+        if let envPw = ProcessInfo.processInfo.environment["MESHPILOT_PASSWORD"], !envPw.isEmpty { return envPw }
         return loadLocalConfig()["password"] ?? ""
     }
 
-    // 启动时若配置了口令则自动换取 HttpOnly Cookie，否则直达工作台登录页
     private func autoLoginAndLoad() {
         let pw = resolvePassword()
         if pw.isEmpty {
@@ -182,83 +197,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         req.timeoutInterval = 5
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["password": pw])
-
         URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
             guard let self else { return }
             guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
-                DispatchQueue.main.async {
-                    self.webView.load(URLRequest(url: self.hubURL))
-                }
+                DispatchQueue.main.async { self.webView.load(URLRequest(url: self.hubURL)) }
                 return
             }
             var fields: [String: String] = [:]
-            for (k, v) in httpResp.allHeaderFields {
-                fields["\(k)"] = "\(v)"
-            }
+            for (k, v) in httpResp.allHeaderFields { fields["\(k)"] = "\(v)" }
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: self.loginURL)
             if cookies.isEmpty {
-                DispatchQueue.main.async {
-                    self.webView.load(URLRequest(url: self.hubURL))
-                }
+                DispatchQueue.main.async { self.webView.load(URLRequest(url: self.hubURL)) }
                 return
             }
             DispatchQueue.main.async {
                 let store = self.webView.configuration.websiteDataStore.httpCookieStore
                 let group = DispatchGroup()
-                for c in cookies {
-                    group.enter()
-                    store.setCookie(c) {
-                        group.leave()
-                    }
-                }
-                group.notify(queue: .main) {
-                    self.webView.load(URLRequest(url: self.hubURL))
-                }
+                for c in cookies { group.enter(); store.setCookie(c) { group.leave() } }
+                group.notify(queue: .main) { self.webView.load(URLRequest(url: self.hubURL)) }
             }
         }.resume()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // 点关闭按钮隐藏到系统托盘后台驻留
+        sender.saveFrame(usingName: "MeshPilotMainWindow")
         sender.orderOut(nil)
         return false
     }
 
-    @objc private func showMainWindow() {
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
+    @objc private func showMainWindow() { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    @objc private func hideMainWindow() { window.saveFrame(usingName: "MeshPilotMainWindow"); window.orderOut(nil) }
+    @objc private func reloadPage() { if webView.url == nil { webView.load(URLRequest(url: hubURL)) } else { webView.reload() } }
+    @objc private func newChat() { webView.evaluateJavaScript("window.__agentHubNewChat && window.__agentHubNewChat();", completionHandler: nil) }
+    @objc private func newChatAndShow() { showMainWindow(); newChat() }
+    @objc private func quitApp() { window.saveFrame(usingName: "MeshPilotMainWindow"); NSApp.terminate(nil) }
 
-    @objc private func hideMainWindow() {
-        window.orderOut(nil)
-    }
-
-    @objc private func reloadPage() {
-        if webView.url == nil {
-            webView.load(URLRequest(url: hubURL))
-        } else {
-            webView.reload()
-        }
-    }
-
-    @objc private func newChat() {
-        webView.evaluateJavaScript("window.__agentHubNewChat && window.__agentHubNewChat();", completionHandler: nil)
-    }
-
-    // 接收前端深浅主题消息并联动 macOS 窗口标题栏外观
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "agentHubTheme", let theme = message.body as? String else { return }
+        UserDefaults.standard.set(theme, forKey: "MeshPilotTheme")
+        let dark = (theme == "dark")
         DispatchQueue.main.async { [weak self] in
-            self?.window.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
+            self?.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            self?.window.backgroundColor = dark ? NSColor(calibratedRed: 0.067, green: 0.071, blue: 0.082, alpha: 1.0) : .white
         }
     }
 
-    // 外链在系统默认浏览器打开，避免在客户端内跳转离开工作台
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if let url = navigationAction.request.url,
-           let scheme = url.scheme?.lowercased(),
-           (scheme == "http" || scheme == "https" || scheme == "mailto"),
-           url.host != hubURL.host {
+        if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https" || scheme == "mailto"), url.host != hubURL.host {
             NSWorkspace.shared.open(url)
             decisionHandler(.cancel)
             return
@@ -268,22 +253,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
-            if url.host == hubURL.host {
-                webView.load(navigationAction.request)
-            } else {
-                NSWorkspace.shared.open(url)
-            }
+            if url.host == hubURL.host { webView.load(navigationAction.request) } else { NSWorkspace.shared.open(url) }
         }
         return nil
     }
 
     @objc private func openPrivacySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
     }
 
-    @objc private func restartLocalNode() {
+    @objc private func restartLocalNode() { runRestartScript() }
+
+    private func runRestartScript() {
+        guard !restartingNode, FileManager.default.fileExists(atPath: restartScript) else { return }
+        restartingNode = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let proc = Process()
@@ -291,86 +274,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             proc.arguments = [self.restartScript]
             try? proc.run()
             proc.waitUntilExit()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                self.restartingNode = false
                 self.probeLocalNode()
             }
         }
     }
 
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !webFallbackDone,
-              let urlStr = webView.url?.absoluteString,
-              urlStr.hasPrefix(hubURL.absoluteString) else { return }
-        webFallbackDone = true
-        let pw = resolvePassword()
-        if pw.isEmpty { return }
-        let js = """
-        (function(){
-          fetch('/hub/api/auth/me', {credentials:'same-origin'})
-            .then(function(r){ return r.json(); })
-            .then(function(d){
-              if (d && d.authenticated) return;
-              return fetch('/hub/api/auth/login', {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({password: '\(pw)'})
-              }).then(function(r){ if (r.ok) location.reload(); });
-            });
-        })();
-        """
-        webView.evaluateJavaScript(js, completionHandler: nil)
-    }
-
-    // 支持文件选择弹窗（上传文本附件）
-    func webView(
-        _ webView: WKWebView,
-        runOpenPanelWith parameters: WKOpenPanelParameters,
-        initiatedByFrame frame: WKFrameInfo,
-        completionHandler: @escaping ([URL]?) -> Void
-    ) {
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseFiles = true
-        panel.canChooseDirectories = parameters.allowsDirectories
-        panel.beginSheetModal(for: window) { resp in
-            completionHandler(resp == .OK ? panel.urls : nil)
-        }
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.begin { resp in completionHandler(resp == .OK ? panel.urls : nil) }
     }
 
-    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.runModal()
-        completionHandler()
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
-        completionHandler(alert.runModal() == .alertFirstButtonReturn)
-    }
-
-    // 定期探测本地 mcp-proxy 与 SSH 隧道状态
-    private func probeLocalNode() {
+    private func probeLocalNode(triggerAutoReconnect: Bool = false) {
         let task = URLSession.shared.dataTask(with: localReadyURL) { [weak self] data, resp, err in
             let httpOK = (resp as? HTTPURLResponse)?.statusCode == 200
             var count = 0
-            if let data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let sc = obj["serverCount"] as? Int {
-                count = sc
-            }
-            let tunnelLabel = ProcessInfo.processInfo.environment["MESHPILOT_TUNNEL_LABEL"] ?? "io.meshpilot.ssh-tunnel"
-            let tunnelUp = Self.isLaunchAgentRunning(tunnelLabel)
+            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let sc = obj["serverCount"] as? Int { count = sc }
+            let tunnelUp = Self.isLaunchAgentRunning(self?.tunnelLabel ?? "")
             DispatchQueue.main.async {
                 guard let self else { return }
+                let healthy = (err == nil && httpOK && tunnelUp)
                 if err != nil || !httpOK {
                     self.nodeStatusMenuItem.title = "本机节点：mcp-proxy 离线"
                     self.statusItem.button?.title = "!"
@@ -381,25 +308,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     self.nodeStatusMenuItem.title = "本机节点：在线 (\(count) MCP · 隧道正常)"
                     self.statusItem.button?.title = ""
                 }
+                let shouldTry = triggerAutoReconnect || !self.startupAutoChecked
+                self.startupAutoChecked = true
+                if !healthy && shouldTry && !self.restartingNode && Date().timeIntervalSince(self.lastAutoReconnect) >= 60 {
+                    self.lastAutoReconnect = Date()
+                    self.runRestartScript()
+                }
             }
         }
         task.resume()
     }
 
     private static func isLaunchAgentRunning(_ label: String) -> Bool {
+        guard !label.isEmpty else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = ["list", label]
-        let pipe = Pipe()
-        p.standardOutput = pipe
+        p.standardOutput = Pipe()
         p.standardError = Pipe()
-        do {
-            try p.run()
-            p.waitUntilExit()
-            return p.terminationStatus == 0
-        } catch {
-            return false
-        }
+        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 } catch { return false }
     }
 }
 

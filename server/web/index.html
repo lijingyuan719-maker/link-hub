@@ -26,8 +26,9 @@
 
   <!-- 主工作台 -->
   <div id="app-view" class="app-shell hidden">
-    <!-- 手机端遮罩 -->
+    <!-- 手机端抽屉与底部菜单遮罩 -->
     <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
 
     <!-- 左侧会话栏 -->
     <aside id="sidebar" class="sidebar">
@@ -80,6 +81,8 @@
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
         </button>
 
+        <div id="mobile-topbar-title" class="mobile-topbar-title mobile-only">MeshPilot</div>
+
         <button id="sidebar-toggle-btn" class="icon-btn desktop-only" type="button" title="收起/展开侧边栏 (⌘\ / Ctrl+\)" aria-label="收起或展开侧边栏">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
         </button>
@@ -126,6 +129,9 @@
           <span id="topbar-live-text">运行中</span>
           <span id="topbar-live-timer" class="topbar-live-timer">0.0s</span>
         </div>
+        <button id="mobile-new-chat-btn" class="icon-btn mobile-only" type="button" aria-label="开启新对话" title="开启新对话">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
         <div id="topbar-stream-bar" class="topbar-stream-bar" aria-hidden="true"></div>
       </header>
 
@@ -155,6 +161,7 @@
 
       <!-- 底部双层精致输入卡 -->
       <footer class="composer-area">
+        <div id="mobile-context-slot" class="mobile-context-slot mobile-only"></div>
         <div id="attachment-bar" class="attachment-bar hidden"></div>
         <div class="composer-box">
           <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入任务或问题..."></textarea>
