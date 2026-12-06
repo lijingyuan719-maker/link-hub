@@ -71,6 +71,8 @@ cat > "$APP_DIR/Contents/Info.plist" << EOF
   <string>APPL</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>LinkRDP 需要屏幕录制权限以提供远程桌面画面采集。</string>
   <key>LSUIElement</key>
   <true/>
 </dict>
@@ -126,6 +128,8 @@ cat > "$PLIST_PATH" << EOF
 <dict>
   <key>Label</key>
   <string>$LAUNCH_LABEL</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>$BUNDLE_ID</string>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
   <key>ProgramArguments</key>

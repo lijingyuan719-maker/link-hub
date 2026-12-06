@@ -69,5 +69,9 @@ echo "   1. 系统设置 → 隐私与安全性 → 录屏与系统录音 → �
 echo "   2. 系统设置 → 隐私与安全性 → 辅助功能 → 添加并勾选 LinkRDP"
 echo "   此后重新编译/更新 LinkRDP，macOS 将自动沿用上述授权，不再失效。"
 
+echo "==> 触发 LinkRDP 向系统隐私列表自动注册..."
+open -n -W "/Applications/LinkRDP.app" --args --request-permissions 2>/dev/null || true
+killall "System Settings" 2>/dev/null || true
+sleep 0.6
 open "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" 2>/dev/null || true
 open -R "/Applications/LinkRDP.app" 2>/dev/null || true

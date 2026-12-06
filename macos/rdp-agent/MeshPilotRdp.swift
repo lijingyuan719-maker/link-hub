@@ -355,22 +355,12 @@ final class MeshPilotRdpMac {
     // 触发 macOS 官方隐私权限注册接口，使 LinkRDP 自动出现在「系统设置」列表中，方便用户直接拨动开关
     private func handleRequestPermissions(_ req: HTTPRequest) -> HTTPResponse {
         let target = (req.query["target"] ?? "all").lowercased()
-        var screenGranted = CGPreflightScreenCaptureAccess()
-        var axGranted = AXIsProcessTrusted()
-
-        DispatchQueue.main.sync {
-            if (target == "all" || target == "screen") && !screenGranted {
-                screenGranted = CGRequestScreenCaptureAccess()
-            }
-            if (target == "all" || target == "accessibility") && !axGranted {
-                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                axGranted = AXIsProcessTrustedWithOptions(opts)
-            }
-        }
+        let result = triggerSystemPermissionPrompts(target: target)
         return jsonResponse(200, [
             "ok": true,
-            "screenRecording": screenGranted,
-            "accessibility": axGranted
+            "screenRecording": result.screen,
+            "accessibility": result.accessibility,
+            "scResult": result.scNote
         ])
     }
 
@@ -1182,6 +1172,71 @@ final class P2PSupervisor {
             Thread.sleep(forTimeInterval: 3.0)
         }
     }
+}
+
+// 统一调用 macOS 官方权限请求接口（ScreenCaptureKit + CoreGraphics + ApplicationServices）
+// 使 LinkRDP 自动向系统注册并出现在「录屏与系统录音」与「辅助功能」列表中
+func triggerSystemPermissionPrompts(target: String = "all") -> (screen: Bool, accessibility: Bool, scNote: String) {
+    var screenGranted = CGPreflightScreenCaptureAccess()
+    var axGranted = AXIsProcessTrusted()
+    var scNote = "skipped"
+
+    let runMain = {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        if (target == "all" || target == "screen") && !screenGranted {
+            screenGranted = CGRequestScreenCaptureAccess()
+        }
+        if (target == "all" || target == "accessibility") && !axGranted {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            axGranted = AXIsProcessTrustedWithOptions(opts)
+            _ = CGRequestPostEventAccess()
+            var focused: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &focused)
+        }
+    }
+    if Thread.isMainThread {
+        runMain()
+    } else {
+        DispatchQueue.main.sync(execute: runMain)
+    }
+
+    if (target == "all" || target == "screen") && !screenGranted {
+        let sema = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                scNote = "ok(displays=\(content.displays.count))"
+                screenGranted = true
+            } catch {
+                scNote = "prompted(\(error.localizedDescription))"
+            }
+            sema.signal()
+        }
+        if sema.wait(timeout: .now() + 4.0) == .timedOut {
+            scNote = "prompted(timeout_waiting_user)"
+        }
+    }
+    return (screenGranted, axGranted, scNote)
+}
+
+// 独立权限引导模式：通过 `open -n /Applications/LinkRDP.app --args --request-permissions` 运行，
+// 借助 LaunchServices 完整 App 上下文将 LinkRDP 自动注册进系统隐私列表。
+if CommandLine.arguments.contains("--request-permissions") {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.finishLaunching()
+    let targetArg: String
+    if let idx = CommandLine.arguments.firstIndex(of: "--target"), idx + 1 < CommandLine.arguments.count {
+        targetArg = CommandLine.arguments[idx + 1]
+    } else {
+        targetArg = "all"
+    }
+    let res = triggerSystemPermissionPrompts(target: targetArg)
+    print("LinkRDP permission prompt result: screen=\(res.screen) ax=\(res.accessibility) sc=\(res.scNote)")
+    // 短暂保留 App 生命周期，确保系统弹窗与 TCC 列表完成登记后优雅退出
+    let holdSec = Double(ProcessInfo.processInfo.environment["LINK_PROMPT_HOLD_SEC"] ?? "3") ?? 3
+    RunLoop.main.run(until: Date().addingTimeInterval(holdSec))
+    exit(0)
 }
 
 let token = loadAuthToken()
