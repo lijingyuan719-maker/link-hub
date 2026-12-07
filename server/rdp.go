@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,13 +52,18 @@ type RDPProxy struct {
 	client *http.Client
 }
 
-// NewRDPProxy 创建远程桌面代理（复用长连接并禁用冗余 gzip 压缩）
+// NewRDPProxy 创建远程桌面代理（复用长连接并禁用冗余 gzip 压缩；严格限制建连与响应头超时防止 SSH 隧道半开挂死）
 func NewRDPProxy(nodes *NodeManager) *RDPProxy {
 	tr := &http.Transport{
-		MaxIdleConns:        24,
-		MaxIdleConnsPerHost: 12,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  true,
+		DialContext: (&net.Dialer{
+			Timeout:   4 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		ResponseHeaderTimeout: 8 * time.Second,
+		MaxIdleConns:          24,
+		MaxIdleConnsPerHost:   12,
+		IdleConnTimeout:       60 * time.Second,
+		DisableCompression:    true,
 	}
 	return &RDPProxy{
 		nodes:  nodes,
@@ -658,6 +665,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// 主视频调度循环：根据 curCodec 自动运行 H.264 硬件流或 JPEG 脏瓦片流水线
 	pingTicker := time.NewTicker(25 * time.Second)
 	defer pingTicker.Stop()
+	zeroFrameRetries := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -692,6 +700,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if cfgGen != loopGen {
 				stateMu.Unlock()
 				streamCancel()
+				zeroFrameRetries = 0
 				continue
 			}
 			curStreamCancel = streamCancel
@@ -704,8 +713,21 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			resp, serr := p.client.Do(req)
 
 			if serr != nil || resp.StatusCode != http.StatusOK {
+				errDetail := ""
 				if resp != nil {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 					resp.Body.Close()
+					var errObj map[string]any
+					if json.Unmarshal(body, &errObj) == nil {
+						if m, _ := errObj["message"].(string); strings.TrimSpace(m) != "" {
+							errDetail = strings.TrimSpace(m)
+						}
+					}
+					if errDetail == "" {
+						errDetail = fmt.Sprintf("HTTP %d", resp.StatusCode)
+					}
+				} else if serr != nil {
+					errDetail = serr.Error()
 				}
 				streamCancel()
 				stateMu.Lock()
@@ -716,14 +738,24 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if changed {
+					zeroFrameRetries = 0
 					continue
 				}
-				// H.264 流启动失败时诚实通知前端并自动回退到 JPEG 脏瓦片模式
-				_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": "硬件 H.264 流暂不可用，已切换为 JPEG 脏瓦片模式"})
+				// H.264 流启动失败时诚实告知原因并切换到 JPEG 脏瓦片模式
+				toastMsg := "硬件 H.264 流暂不可用，已切换为 JPEG 脏瓦片模式"
+				if errDetail != "" {
+					if len(errDetail) > 120 {
+						errDetail = errDetail[:120] + "..."
+					}
+					toastMsg = fmt.Sprintf("硬件 H.264 流不可用（%s），已切换为 JPEG 脏瓦片模式", errDetail)
+				}
+				_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": toastMsg})
+				_ = sendJSON(map[string]any{"type": "rdp.codec", "codec": "jpeg"})
 				stateMu.Lock()
 				curCodec = "jpeg"
 				needKeyframe = true
 				stateMu.Unlock()
+				zeroFrameRetries = 0
 				continue
 			}
 
@@ -741,7 +773,24 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 			}()
 
+			// 首帧看门狗：若 HTTP 200 后 6 秒内仍未收到任何有效关键帧，立即中止本次拉流，绝不把前端永久卡在连接中
+			firstFrameCh := make(chan struct{})
+			var firstFrameOnce sync.Once
+			var firstFrameTimedOut atomic.Bool
+			go func() {
+				t := time.NewTimer(6 * time.Second)
+				defer t.Stop()
+				select {
+				case <-firstFrameCh:
+				case <-streamCtx.Done():
+				case <-t.C:
+					firstFrameTimedOut.Store(true)
+					streamCancel()
+				}
+			}()
+
 			waitingKey := true
+			sentFrames := 0
 			for {
 				pkt, rerr := readLengthPrefixedPacket(resp.Body, 4*1024*1024)
 				if rerr != nil {
@@ -757,8 +806,10 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 					waitingKey = false
 				}
+				delivered := false
 				select {
 				case sendCh <- pkt:
+					delivered = true
 				default:
 					// 通道满说明客户端公网暂时拥塞：丢弃旧 P 帧等待下个 IDR 关键帧，绝不堆积高延迟
 					if isKey {
@@ -767,9 +818,14 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 						default:
 						}
 						sendCh <- pkt
+						delivered = true
 					} else {
 						waitingKey = true
 					}
+				}
+				if delivered {
+					sentFrames++
+					firstFrameOnce.Do(func() { close(firstFrameCh) })
 				}
 			}
 
@@ -784,9 +840,31 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			if ctx.Err() != nil {
 				return
 			}
-			if !changed {
-				time.Sleep(250 * time.Millisecond)
+			if changed {
+				zeroFrameRetries = 0
+				continue
 			}
+			if sentFrames == 0 {
+				zeroFrameRetries++
+				if firstFrameTimedOut.Load() || zeroFrameRetries >= 2 {
+					toastMsg := "硬件 H.264 流连续空帧退出（可能处于锁屏/UAC/DXGI 重置），已切换为 JPEG 脏瓦片模式"
+					if firstFrameTimedOut.Load() {
+						toastMsg = "硬件 H.264 流首帧超时（6 秒未出帧），已切换为 JPEG 脏瓦片模式"
+					}
+					_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": toastMsg})
+					_ = sendJSON(map[string]any{"type": "rdp.codec", "codec": "jpeg"})
+					stateMu.Lock()
+					curCodec = "jpeg"
+					needKeyframe = true
+					stateMu.Unlock()
+					zeroFrameRetries = 0
+					continue
+				}
+				time.Sleep(400 * time.Millisecond)
+				continue
+			}
+			zeroFrameRetries = 0
+			time.Sleep(250 * time.Millisecond)
 			continue
 		}
 
@@ -821,6 +899,7 @@ func (p *RDPProxy) runJpegLoop(
 		sid := randomHexID(8)
 		consecutiveMotion := 0
 		needsSharpRefine := false
+		badStatusCount := 0
 
 		for {
 			if subCtx.Err() != nil {
@@ -892,6 +971,7 @@ func (p *RDPProxy) runJpegLoop(
 			if resp.StatusCode == http.StatusNoContent {
 				resp.Body.Close()
 				clearFetch()
+				badStatusCount = 0
 				if consecutiveMotion >= 2 && needsSharpRefine {
 					consecutiveMotion = 0
 					stateMu.Lock()
@@ -930,8 +1010,24 @@ func (p *RDPProxy) runJpegLoop(
 				return
 			}
 			if resp.StatusCode != http.StatusOK || len(body) < 16 {
+				badStatusCount++
+				if badStatusCount >= 5 {
+					_ = sendJSON(map[string]any{
+						"type":    "rdp.error",
+						"code":    "stream_lost",
+						"message": fmt.Sprintf("%s 画面采集持续返回异常 (HTTP %d)", cfg.Name, resp.StatusCode),
+					})
+					subCancel()
+					return
+				}
+				select {
+				case <-subCtx.Done():
+					return
+				case <-time.After(400 * time.Millisecond):
+				}
 				continue
 			}
+			badStatusCount = 0
 
 			if q == preset.MotionQ {
 				needsSharpRefine = true

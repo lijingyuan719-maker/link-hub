@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -152,8 +153,13 @@ func main() {
 
 	httpCli := &http.Client{
 		Transport: &http.Transport{
-			MaxIdleConnsPerHost: 8,
-			DisableCompression:  true,
+			DialContext: (&net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 15 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 8 * time.Second,
+			MaxIdleConnsPerHost:   8,
+			DisableCompression:    true,
 		},
 	}
 
@@ -338,6 +344,7 @@ func main() {
 			dc.OnOpen(func() {
 				go func() {
 					sid := fmt.Sprintf("p2p_%d", time.Now().UnixNano())
+					zeroFrameRetries := 0
 					for {
 						if sessCtx.Err() != nil {
 							return
@@ -369,7 +376,24 @@ func main() {
 							req.Header.Set("Authorization", "Bearer "+token)
 							resp, err := httpCli.Do(req)
 							if err == nil && resp.StatusCode == http.StatusOK {
+								// P2P 侧同样增加 6 秒首帧看门狗与连续空帧退出保护，避免 DXGI 异常时死循环空转
+								firstFrameCh := make(chan struct{})
+								var firstOnce sync.Once
+								var firstTimedOut atomic.Bool
+								go func() {
+									t := time.NewTimer(6 * time.Second)
+									defer t.Stop()
+									select {
+									case <-firstFrameCh:
+									case <-sCtx.Done():
+									case <-t.C:
+										firstTimedOut.Store(true)
+										sCancel()
+									}
+								}()
+
 								waitingKey := true
+								sentFrames := 0
 								for {
 									pkt, rerr := readLengthPrefixed(resp.Body, 4*1024*1024)
 									if rerr != nil {
@@ -389,9 +413,25 @@ func main() {
 									if sendBinaryChunked(dc, pkt) != nil {
 										break
 									}
+									sentFrames++
+									firstOnce.Do(func() { close(firstFrameCh) })
 								}
 								resp.Body.Close()
 								sCancel()
+								if sentFrames == 0 && sessCtx.Err() == nil {
+									zeroFrameRetries++
+									if firstTimedOut.Load() || zeroFrameRetries >= 2 {
+										mu.Lock()
+										curCodec = "jpeg"
+										mu.Unlock()
+										zeroFrameRetries = 0
+										continue
+									}
+									time.Sleep(400 * time.Millisecond)
+									continue
+								}
+								zeroFrameRetries = 0
+								time.Sleep(250 * time.Millisecond)
 								continue
 							}
 							if resp != nil {
@@ -402,6 +442,7 @@ func main() {
 							mu.Lock()
 							curCodec = "jpeg"
 							mu.Unlock()
+							zeroFrameRetries = 0
 							continue
 						}
 

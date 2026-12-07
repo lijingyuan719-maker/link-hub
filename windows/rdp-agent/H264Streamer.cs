@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -152,236 +153,299 @@ internal static class H264Streamer
         string filter = $"ddagrab=output_idx={displayIdx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={dstW}:{dstH}:flags=fast_bilinear,format={pixFmt}";
         string args = $"-hide_banner -loglevel error -fflags nobuffer -flags low_delay -filter_complex \"{filter}\" {encArgs} -f h264 pipe:1";
 
-        // 启动新流前先释放同屏超限的旧流，绝不耗尽 Windows DXGI 4 路桌面复制上限
-        List<ActiveStream>? evicted = null;
-        lock (StreamsLock)
+        bool headersSent = false;
+        string? lastStderr = null;
+
+        // 延迟至首帧真正产出时才提交 HTTP 200；若遇到瞬态 DXGI_ERROR_ACCESS_LOST (0x887a0026) 允许快速重拉一次，
+        // 若仍无首帧则返回 HTTP 503 + 真实错误原因，绝不返回空 200 导致云端和前端无限空转
+        for (int attempt = 0; attempt < 2 && !ct.IsCancellationRequested; attempt++)
         {
-            if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
+            // 启动新流前先释放同屏超限的旧流，绝不耗尽 Windows DXGI 4 路桌面复制上限
+            List<ActiveStream>? evicted = null;
+            lock (StreamsLock)
             {
-                list = new List<ActiveStream>();
-                ActiveByDisplay[displayIdx] = list;
+                if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
+                {
+                    list = new List<ActiveStream>();
+                    ActiveByDisplay[displayIdx] = list;
+                }
+                list.RemoveAll(s => { try { return s.Proc.HasExited; } catch { return true; } });
+                while (list.Count >= MaxConcurrentPerDisplay)
+                {
+                    evicted ??= new List<ActiveStream>();
+                    evicted.Add(list[0]);
+                    list.RemoveAt(0);
+                }
             }
-            list.RemoveAll(s => { try { return s.Proc.HasExited; } catch { return true; } });
-            while (list.Count >= MaxConcurrentPerDisplay)
+            if (evicted != null)
             {
-                evicted ??= new List<ActiveStream>();
-                evicted.Add(list[0]);
-                list.RemoveAt(0);
+                foreach (var old in evicted)
+                {
+                    try { old.Cts.Cancel(); } catch { }
+                    try { if (!old.Proc.HasExited) old.Proc.Kill(true); } catch { }
+                }
+                try { await Task.Delay(80, ct); } catch { return; }
             }
-        }
-        if (evicted != null)
-        {
-            foreach (var old in evicted)
+
+            var psi = new ProcessStartInfo(ff, args)
             {
-                try { old.Cts.Cancel(); } catch { }
-                try { if (!old.Proc.HasExited) old.Proc.Kill(true); } catch { }
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            using var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                lastStderr = "无法启动 ffmpeg 编码进程";
+                break;
             }
-            try { await Task.Delay(80, ct); } catch { return; }
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var streamEntry = new ActiveStream
+            {
+                Cts = linkedCts,
+                Proc = proc,
+                StartedTicks = Environment.TickCount64
+            };
+            lock (StreamsLock)
+            {
+                if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
+                {
+                    list = new List<ActiveStream>();
+                    ActiveByDisplay[displayIdx] = list;
+                }
+                list.Add(streamEntry);
+            }
+            using var killReg = linkedCts.Token.Register(() =>
+            {
+                try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            });
+
+            // 实时记录 stderr 到日志并保留首条有效报错（既防止缓冲区满阻塞，也便于定位 DXGI 错误）
+            string? attemptErr = null;
+            var stderrTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var line = await proc.StandardError.ReadLineAsync();
+                        if (line == null) break;
+                        if (!string.IsNullOrWhiteSpace(line))
+                        {
+                            if (attemptErr == null || line.Contains("887a0026", StringComparison.OrdinalIgnoreCase))
+                            {
+                                attemptErr = line.Trim();
+                            }
+                            Console.Error.WriteLine($"[H264Streamer d={displayIdx}] {line}");
+                        }
+                    }
+                }
+                catch { }
+            });
+
+            var sw = Stopwatch.StartNew();
+            var stdout = proc.StandardOutput.BaseStream;
+            var readBuf = new byte[65536];
+            var pending = new MemoryStream(131072);
+            byte[]? cachedSps = null;
+            byte[]? cachedPps = null;
+            var currentAu = new MemoryStream(131072);
+            bool currentAuHasVcl = false;
+            bool currentAuIsKey = false;
+            uint seq = 0;
+
+            async Task FlushAccessUnitAsync()
+            {
+                if (!currentAuHasVcl || currentAu.Length == 0)
+                {
+                    currentAu.SetLength(0);
+                    currentAuHasVcl = false;
+                    currentAuIsKey = false;
+                    return;
+                }
+
+                byte[] auBytes;
+                if (currentAuIsKey && cachedSps != null && cachedPps != null)
+                {
+                    // 确保每个 IDR 关键帧头部都带完整 SPS + PPS，前端 WebCodecs 随时可秒开或丢帧恢复
+                    using var ms = new MemoryStream(cachedSps.Length + cachedPps.Length + (int)currentAu.Length);
+                    ms.Write(cachedSps, 0, cachedSps.Length);
+                    ms.Write(cachedPps, 0, cachedPps.Length);
+                    currentAu.WriteTo(ms);
+                    auBytes = ms.ToArray();
+                }
+                else
+                {
+                    auBytes = currentAu.ToArray();
+                }
+
+                currentAu.SetLength(0);
+                currentAuHasVcl = false;
+                bool isKey = currentAuIsKey;
+                currentAuIsKey = false;
+
+                // 构建 length(4B) + MV 包头(16B) + Annex-B 载荷
+                int pktLen = 16 + auBytes.Length;
+                var frameBuf = new byte[4 + pktLen];
+                BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(0, 4), (uint)pktLen);
+                frameBuf[4] = 0x4D; // 'M'
+                frameBuf[5] = 0x56; // 'V'
+                frameBuf[6] = isKey ? (byte)1 : (byte)0;
+                frameBuf[7] = 1; // H.264 Annex-B
+                BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(8, 4), ++seq);
+                BinaryPrimitives.WriteUInt16BigEndian(frameBuf.AsSpan(12, 2), (ushort)dstW);
+                BinaryPrimitives.WriteUInt16BigEndian(frameBuf.AsSpan(14, 2), (ushort)dstH);
+                BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(16, 4), (uint)sw.ElapsedMilliseconds);
+                Buffer.BlockCopy(auBytes, 0, frameBuf, 20, auBytes.Length);
+
+                if (!headersSent)
+                {
+                    headersSent = true;
+                    resp.StatusCode = 200;
+                    resp.ContentType = "application/octet-stream";
+                    resp.SendChunked = true;
+                    resp.Headers["X-MeshPilot-Encoder"] = enc;
+                    resp.Headers["X-MeshPilot-Width"] = dstW.ToString();
+                    resp.Headers["X-MeshPilot-Height"] = dstH.ToString();
+                }
+
+                using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+                writeCts.CancelAfter(5000);
+                var outStream = resp.OutputStream;
+                await outStream.WriteAsync(frameBuf, 0, frameBuf.Length, writeCts.Token);
+                await outStream.FlushAsync(writeCts.Token);
+            }
+
+            async Task ProcessNalAsync(byte[] nal)
+            {
+                if (nal.Length < 5) return;
+                int scLen = (nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1) ? 4 : 3;
+                int nalType = nal[scLen] & 0x1F;
+
+                if (nalType == 9) // AUD：新帧分隔符
+                {
+                    if (currentAuHasVcl) await FlushAccessUnitAsync();
+                    return;
+                }
+                if (nalType == 7) // SPS
+                {
+                    if (currentAuHasVcl) await FlushAccessUnitAsync();
+                    cachedSps = nal;
+                    return;
+                }
+                if (nalType == 8) // PPS
+                {
+                    cachedPps = nal;
+                    return;
+                }
+                if (nalType == 6) // SEI
+                {
+                    return;
+                }
+                if (nalType == 5 || nalType == 1) // IDR 或 P-slice
+                {
+                    // 如果编码器未插 AUD，则遇到下一个 VCL 且首字节指示新帧（first_mb_in_slice == 0，即 MSB 为 1）时切分
+                    if (currentAuHasVcl && (nal.Length > scLen + 1 && (nal[scLen + 1] & 0x80) != 0))
+                    {
+                        await FlushAccessUnitAsync();
+                    }
+                    currentAu.Write(nal, 0, nal.Length);
+                    currentAuHasVcl = true;
+                    if (nalType == 5) currentAuIsKey = true;
+                }
+            }
+
+            try
+            {
+                while (!linkedCts.IsCancellationRequested && !proc.HasExited)
+                {
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+                    // 首帧严格限时 4.5s，避免 DXGI 挂死把客户端永久卡在连接中
+                    readCts.CancelAfter(headersSent ? 10000 : 4500);
+                    int n = await stdout.ReadAsync(readBuf, 0, readBuf.Length, readCts.Token);
+                    if (n <= 0) break;
+                    pending.Write(readBuf, 0, n);
+
+                    byte[] buf = pending.GetBuffer();
+                    int len = (int)pending.Length;
+                    var starts = FindStartCodes(buf, len);
+                    if (starts.Count >= 2)
+                    {
+                        for (int i = 0; i < starts.Count - 1; i++)
+                        {
+                            int s = starts[i];
+                            int e = starts[i + 1];
+                            var nal = new byte[e - s];
+                            Buffer.BlockCopy(buf, s, nal, 0, nal.Length);
+                            await ProcessNalAsync(nal);
+                        }
+                        int tailStart = starts[starts.Count - 1];
+                        int tailLen = len - tailStart;
+                        Buffer.BlockCopy(buf, tailStart, buf, 0, tailLen);
+                        pending.SetLength(tailLen);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!linkedCts.IsCancellationRequested && !headersSent)
+            {
+                attemptErr ??= "DXGI H.264 首帧等待超时 (4.5s)";
+            }
+            catch { }
+            finally
+            {
+                lock (StreamsLock)
+                {
+                    if (ActiveByDisplay.TryGetValue(displayIdx, out var list))
+                    {
+                        list.Remove(streamEntry);
+                    }
+                }
+                try { if (!proc.HasExited) proc.Kill(true); } catch { }
+            }
+
+            if (headersSent)
+            {
+                return;
+            }
+
+            // 等待最多 150ms 让 stderr 日志刷完，以便拿到精确的 DXGI 错误码
+            try { await Task.WhenAny(stderrTask, Task.Delay(150)); } catch { }
+            if (!string.IsNullOrWhiteSpace(attemptErr))
+            {
+                lastStderr = attemptErr;
+            }
+
+            bool isTransientAccessLost = lastStderr != null &&
+                lastStderr.Contains("887a0026", StringComparison.OrdinalIgnoreCase);
+            if (attempt == 0 && isTransientAccessLost && !ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(250, ct); } catch { return; }
+                continue;
+            }
+            break;
         }
 
-        var psi = new ProcessStartInfo(ff, args)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-
-        using var proc = Process.Start(psi);
-        if (proc == null)
-        {
-            resp.StatusCode = 500;
-            return;
-        }
-
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var streamEntry = new ActiveStream
-        {
-            Cts = linkedCts,
-            Proc = proc,
-            StartedTicks = Environment.TickCount64
-        };
-        lock (StreamsLock)
-        {
-            if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
-            {
-                list = new List<ActiveStream>();
-                ActiveByDisplay[displayIdx] = list;
-            }
-            list.Add(streamEntry);
-        }
-        using var killReg = linkedCts.Token.Register(() =>
-        {
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
-        });
-
-        // 实时记录 stderr 到日志（既防止缓冲区满阻塞，也便于排障）
-        _ = Task.Run(async () =>
+        if (!headersSent && !ct.IsCancellationRequested)
         {
             try
             {
-                while (true)
+                string reason = string.IsNullOrWhiteSpace(lastStderr)
+                    ? "Windows DXGI H.264 首帧采集失败（可能处于锁屏/UAC/显示模式切换）"
+                    : $"Windows DXGI H.264 采集失败: {lastStderr}";
+                byte[] errBytes = JsonSerializer.SerializeToUtf8Bytes(new
                 {
-                    var line = await proc.StandardError.ReadLineAsync();
-                    if (line == null) break;
-                    if (!string.IsNullOrWhiteSpace(line))
-                    {
-                        Console.Error.WriteLine($"[H264Streamer d={displayIdx}] {line}");
-                    }
-                }
+                    error = "h264_capture_failed",
+                    message = reason
+                });
+                resp.StatusCode = 503;
+                resp.ContentType = "application/json; charset=utf-8";
+                resp.ContentLength64 = errBytes.Length;
+                await resp.OutputStream.WriteAsync(errBytes, 0, errBytes.Length, ct);
             }
             catch { }
-        });
-
-        resp.StatusCode = 200;
-        resp.ContentType = "application/octet-stream";
-        resp.SendChunked = true;
-        resp.Headers["X-MeshPilot-Encoder"] = enc;
-        resp.Headers["X-MeshPilot-Width"] = dstW.ToString();
-        resp.Headers["X-MeshPilot-Height"] = dstH.ToString();
-
-        var sw = Stopwatch.StartNew();
-        var stdout = proc.StandardOutput.BaseStream;
-        var outStream = resp.OutputStream;
-        var readBuf = new byte[65536];
-        var pending = new MemoryStream(131072);
-        byte[]? cachedSps = null;
-        byte[]? cachedPps = null;
-        var currentAu = new MemoryStream(131072);
-        bool currentAuHasVcl = false;
-        bool currentAuIsKey = false;
-        uint seq = 0;
-
-        async Task FlushAccessUnitAsync()
-        {
-            if (!currentAuHasVcl || currentAu.Length == 0)
-            {
-                currentAu.SetLength(0);
-                currentAuHasVcl = false;
-                currentAuIsKey = false;
-                return;
-            }
-
-            byte[] auBytes;
-            if (currentAuIsKey && cachedSps != null && cachedPps != null)
-            {
-                // 确保每个 IDR 关键帧头部都带完整 SPS + PPS，前端 WebCodecs 随时可秒开或丢帧恢复
-                using var ms = new MemoryStream(cachedSps.Length + cachedPps.Length + (int)currentAu.Length);
-                ms.Write(cachedSps, 0, cachedSps.Length);
-                ms.Write(cachedPps, 0, cachedPps.Length);
-                currentAu.WriteTo(ms);
-                auBytes = ms.ToArray();
-            }
-            else
-            {
-                auBytes = currentAu.ToArray();
-            }
-
-            currentAu.SetLength(0);
-            currentAuHasVcl = false;
-            bool isKey = currentAuIsKey;
-            currentAuIsKey = false;
-
-            // 构建 length(4B) + MV 包头(16B) + Annex-B 载荷
-            int pktLen = 16 + auBytes.Length;
-            var frameBuf = new byte[4 + pktLen];
-            BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(0, 4), (uint)pktLen);
-            frameBuf[4] = 0x4D; // 'M'
-            frameBuf[5] = 0x56; // 'V'
-            frameBuf[6] = isKey ? (byte)1 : (byte)0;
-            frameBuf[7] = 1; // H.264 Annex-B
-            BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(8, 4), ++seq);
-            BinaryPrimitives.WriteUInt16BigEndian(frameBuf.AsSpan(12, 2), (ushort)dstW);
-            BinaryPrimitives.WriteUInt16BigEndian(frameBuf.AsSpan(14, 2), (ushort)dstH);
-            BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(16, 4), (uint)sw.ElapsedMilliseconds);
-            Buffer.BlockCopy(auBytes, 0, frameBuf, 20, auBytes.Length);
-
-            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
-            writeCts.CancelAfter(5000);
-            await outStream.WriteAsync(frameBuf, 0, frameBuf.Length, writeCts.Token);
-            await outStream.FlushAsync(writeCts.Token);
-        }
-
-        async Task ProcessNalAsync(byte[] nal)
-        {
-            if (nal.Length < 5) return;
-            int scLen = (nal[0] == 0 && nal[1] == 0 && nal[2] == 0 && nal[3] == 1) ? 4 : 3;
-            int nalType = nal[scLen] & 0x1F;
-
-            if (nalType == 9) // AUD：新帧分隔符
-            {
-                if (currentAuHasVcl) await FlushAccessUnitAsync();
-                return;
-            }
-            if (nalType == 7) // SPS
-            {
-                if (currentAuHasVcl) await FlushAccessUnitAsync();
-                cachedSps = nal;
-                return;
-            }
-            if (nalType == 8) // PPS
-            {
-                cachedPps = nal;
-                return;
-            }
-            if (nalType == 6) // SEI
-            {
-                return;
-            }
-            if (nalType == 5 || nalType == 1) // IDR 或 P-slice
-            {
-                // 如果编码器未插 AUD，则遇到下一个 VCL 且首字节指示新帧（first_mb_in_slice == 0，即 MSB 为 1）时切分
-                if (currentAuHasVcl && (nal.Length > scLen + 1 && (nal[scLen + 1] & 0x80) != 0))
-                {
-                    await FlushAccessUnitAsync();
-                }
-                currentAu.Write(nal, 0, nal.Length);
-                currentAuHasVcl = true;
-                if (nalType == 5) currentAuIsKey = true;
-            }
-        }
-
-        try
-        {
-            while (!linkedCts.IsCancellationRequested && !proc.HasExited)
-            {
-                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
-                readCts.CancelAfter(10000);
-                int n = await stdout.ReadAsync(readBuf, 0, readBuf.Length, readCts.Token);
-                if (n <= 0) break;
-                pending.Write(readBuf, 0, n);
-
-                byte[] buf = pending.GetBuffer();
-                int len = (int)pending.Length;
-                var starts = FindStartCodes(buf, len);
-                if (starts.Count >= 2)
-                {
-                    for (int i = 0; i < starts.Count - 1; i++)
-                    {
-                        int s = starts[i];
-                        int e = starts[i + 1];
-                        var nal = new byte[e - s];
-                        Buffer.BlockCopy(buf, s, nal, 0, nal.Length);
-                        await ProcessNalAsync(nal);
-                    }
-                    int tailStart = starts[starts.Count - 1];
-                    int tailLen = len - tailStart;
-                    Buffer.BlockCopy(buf, tailStart, buf, 0, tailLen);
-                    pending.SetLength(tailLen);
-                }
-            }
-        }
-        catch { }
-        finally
-        {
-            lock (StreamsLock)
-            {
-                if (ActiveByDisplay.TryGetValue(displayIdx, out var list))
-                {
-                    list.Remove(streamEntry);
-                }
-            }
-            try { if (!proc.HasExited) proc.Kill(true); } catch { }
         }
     }
 

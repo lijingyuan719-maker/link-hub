@@ -146,6 +146,15 @@
     p2pActive: false,
     p2pStatus: "idle", // idle | trying | connected | relay
     p2pTimer: null,
+    p2pPendingAuto: false,
+    p2pAutoTimer: null,
+    p2pFrameWatchdog: null,
+    p2pGotFrame: false,
+    connectStage1Timer: null,
+    connectStage2Timer: null,
+    reconnectTimer: null,
+    autoReconnectTries: 0,
+    hasExplicitError: false,
     nodeId: "",
     nodeName: "",
     targetOs: "windows",
@@ -198,6 +207,9 @@
     // WebCodecs 解码器
     decoder: null,
     decoderCodecStr: "",
+    decoderW: 0,
+    decoderH: 0,
+    decoderErrorCount: 0,
     decoderWaitingKey: true,
     // P2P MC 分片重组缓冲
     mcChunks: new Map(),
@@ -487,11 +499,7 @@
                       pane.canvas.height = fh;
                     }
                     pane.ctx.drawImage(frame, 0, 0, fw, fh);
-                    if (!state.hasFrame) {
-                      state.hasFrame = true;
-                      hideStatus();
-                      setSignalState("live");
-                    }
+                    markFirstFrameReady();
                     state.windowFrames += 1;
                   } finally {
                     frame.close();
@@ -553,7 +561,7 @@
               pane.ctx.drawImage(bitmaps[i], tiles[i].x, tiles[i].y, tiles[i].w, tiles[i].h);
               bitmaps[i].close();
             }
-            if (!state.hasFrame) { state.hasFrame = true; hideStatus(); setSignalState("live"); }
+            markFirstFrameReady();
             state.totalBytes += arrayBuf.byteLength;
             state.windowBytes += arrayBuf.byteLength;
             state.windowFrames += 1;
@@ -773,6 +781,9 @@
       state.decoder = null;
     }
     state.decoderCodecStr = "";
+    state.decoderW = 0;
+    state.decoderH = 0;
+    state.decoderErrorCount = 0;
     state.decoderWaitingKey = true;
   }
 
@@ -801,7 +812,7 @@
     const tsMs = view.getUint32(12, false);
     const nalBytes = new Uint8Array(arrayBuf, 16);
 
-    if (!state.decoder || state.decoder.state === "closed" || (isKey && (width !== state.streamW || height !== state.streamH))) {
+    if (!state.decoder || state.decoder.state === "closed" || (isKey && (width !== state.decoderW || height !== state.decoderH))) {
       if (!isKey) return;
       const codecStr = parseAvcCodecFromAnnexB(nalBytes);
       resetH264Decoder();
@@ -819,12 +830,8 @@
             }
             ctx.drawImage(frame, 0, 0, fw, fh);
             frame.close();
-            if (!state.hasFrame) {
-              state.hasFrame = true;
-              hideStatus();
-              setSignalState("live");
-              syncTouchModeUI();
-            }
+            state.decoderErrorCount = 0;
+            markFirstFrameReady();
             state.windowFrames += 1;
           },
           error: () => {
@@ -845,12 +852,16 @@
         });
         state.decoder = dec;
         state.decoderCodecStr = codecStr;
+        state.decoderW = width;
+        state.decoderH = height;
+        state.decoderErrorCount = 0;
         state.decoderWaitingKey = false;
       } catch {
         resetH264Decoder();
         state.activeCodec = "jpeg";
         syncTransportBadge();
         sendControl({ type: "config", codec: "jpeg", requestKeyframe: true });
+        toast("浏览器无法初始化 H.264 解码器，已切换为 JPEG 脏瓦片模式", "warn");
         return;
       }
     }
@@ -868,6 +879,14 @@
       state.windowBytes += arrayBuf.byteLength;
     } catch {
       state.decoderWaitingKey = true;
+      state.decoderErrorCount = (state.decoderErrorCount || 0) + 1;
+      if (state.decoderErrorCount >= 2 && state.open && state.activeCodec === "h264") {
+        resetH264Decoder();
+        state.activeCodec = "jpeg";
+        syncTransportBadge();
+        sendControl({ type: "config", codec: "jpeg", requestKeyframe: true });
+        toast("浏览器 H.264 解码连续失败，已切换为 JPEG 脏瓦片模式", "warn");
+      }
     }
   }
 
@@ -916,12 +935,7 @@
         ctx.drawImage(bitmaps[i], t.x, t.y, t.w, t.h);
         bitmaps[i].close();
       }
-      if (!state.hasFrame) {
-        state.hasFrame = true;
-        hideStatus();
-        setSignalState("live");
-        syncTouchModeUI();
-      }
+      markFirstFrameReady();
       state.totalBytes += arrayBuf.byteLength;
       state.windowBytes += arrayBuf.byteLength;
       state.windowFrames += 1;
@@ -976,7 +990,10 @@
 
   // ==================== WebRTC P2P 打洞引擎（直连成功零云流量，失败无缝云中转） ====================
   function closeP2P() {
+    clearP2PAutoTimer();
     if (state.p2pTimer) { clearTimeout(state.p2pTimer); state.p2pTimer = null; }
+    if (state.p2pFrameWatchdog) { clearTimeout(state.p2pFrameWatchdog); state.p2pFrameWatchdog = null; }
+    state.p2pGotFrame = false;
     if (state.dc) {
       try { state.dc.onopen = null; state.dc.onclose = null; state.dc.onmessage = null; state.dc.close(); } catch {}
       state.dc = null;
@@ -1022,12 +1039,21 @@
         if (state.p2pTimer) { clearTimeout(state.p2pTimer); state.p2pTimer = null; }
         state.p2pActive = true;
         state.p2pStatus = "connected";
+        state.p2pGotFrame = false;
         // P2P 打通！立刻暂停云端中转（云端带宽降为 0 KB/s），由 P2P DataChannel 接管画面/音频/键鼠
         sendWS({ type: "config", paused: true });
         sendWS({ type: "audio", enabled: false });
         if (state.audioEnabled) {
           try { dc.send(JSON.stringify({ type: "audio", enabled: true })); } catch {}
         }
+        // 监控 P2P 首帧：若 4.5 秒内未收到任何画面包，主动切回云端中转防止黑屏假死
+        state.p2pFrameWatchdog = setTimeout(() => {
+          state.p2pFrameWatchdog = null;
+          if (state.open && dc === state.dc && state.p2pActive && !state.p2pGotFrame) {
+            closeP2P();
+            toast("P2P 通道 4.5 秒未收到画面帧，已切回云端中转", "warn");
+          }
+        }, 4500);
         syncTransportBadge();
         toast("⚡ WebRTC P2P 打洞成功！已切换为点对点直连（0 云端流量）", "success");
       };
@@ -1035,6 +1061,10 @@
       dc.onmessage = (ev) => {
         if (dc !== state.dc || !state.open) return;
         if (ev.data instanceof ArrayBuffer) {
+          if (!state.p2pGotFrame) {
+            state.p2pGotFrame = true;
+            if (state.p2pFrameWatchdog) { clearTimeout(state.p2pFrameWatchdog); state.p2pFrameWatchdog = null; }
+          }
           dispatchBinaryPacket(ev.data);
         }
       };
@@ -1290,7 +1320,95 @@
     if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
   }
 
+  function clearConnectWatchdog() {
+    if (state.connectStage1Timer) { clearTimeout(state.connectStage1Timer); state.connectStage1Timer = null; }
+    if (state.connectStage2Timer) { clearTimeout(state.connectStage2Timer); state.connectStage2Timer = null; }
+  }
+
+  function clearReconnectTimer() {
+    if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+  }
+
+  function clearP2PAutoTimer() {
+    if (state.p2pAutoTimer) { clearTimeout(state.p2pAutoTimer); state.p2pAutoTimer = null; }
+  }
+
+  function markFirstFrameReady() {
+    clearConnectWatchdog();
+    clearReconnectTimer();
+    state.autoReconnectTries = 0;
+    if (!state.hasFrame) {
+      state.hasFrame = true;
+      hideStatus();
+      setSignalState("live");
+      syncTouchModeUI();
+      // 首帧成功渲染后再启动后台 P2P 打洞，避免连接期争抢 DXGI 会话或过早暂停云端流
+      if (state.p2pPendingAuto && state.open && !state.multiView && !state.p2pActive) {
+        state.p2pPendingAuto = false;
+        clearP2PAutoTimer();
+        const wsRef = state.ws;
+        state.p2pAutoTimer = setTimeout(() => {
+          state.p2pAutoTimer = null;
+          if (state.open && !state.multiView && wsRef === state.ws && !state.p2pActive) {
+            attemptP2PDirect(false);
+          }
+        }, 1200);
+      }
+    }
+  }
+
+  function startConnectWatchdog(wsRef, reason = "connect") {
+    clearConnectWatchdog();
+    state.connectStage1Timer = setTimeout(() => {
+      state.connectStage1Timer = null;
+      if (!state.open || state.hasFrame || (wsRef && wsRef !== state.ws)) return;
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        if (state.activeCodec === "h264") {
+          state.activeCodec = "jpeg";
+          resetH264Decoder();
+          syncTransportBadge();
+          sendControl({ type: "config", codec: "jpeg", requestKeyframe: true });
+          showStatus(
+            "正在切换兼容画面通道...",
+            "H.264 硬件流 4.5 秒内未收到首帧，已自动切换为 JPEG 脏瓦片模式（也可点击下方重试）",
+            { loading: true, retry: true }
+          );
+          toast("H.264 首帧超时，已自动切换为 JPEG 脏瓦片模式", "warn");
+        } else {
+          showStatus(
+            reason === "display" ? "正在等待新显示器首帧..." : "等待目标电脑首帧画面...",
+            "通道已连通但首帧响应较慢，可稍候或点击下方重新连接",
+            { loading: true, retry: true }
+          );
+        }
+      } else {
+        showStatus(
+          "远程桌面握手较慢...",
+          "正在等待云端 WebSocket 握手响应，可稍候或点击下方重试",
+          { loading: true, retry: true }
+        );
+      }
+    }, 4500);
+
+    state.connectStage2Timer = setTimeout(() => {
+      state.connectStage2Timer = null;
+      if (!state.open || state.hasFrame || (wsRef && wsRef !== state.ws)) return;
+      disconnectWS();
+      showStatus(
+        "远程桌面连接超时",
+        "超过 10 秒未收到目标电脑首帧画面，请确认目标电脑未锁屏且网络畅通后重试",
+        { loading: false, retry: true }
+      );
+      statsEl.textContent = "超时";
+      miniText.textContent = "超时";
+      setSignalState("error");
+    }, 10500);
+  }
+
   function disconnectWS() {
+    clearConnectWatchdog();
+    clearReconnectTimer();
+    clearP2PAutoTimer();
     if (state.ws) {
       const old = state.ws;
       state.ws = null;
@@ -1298,11 +1416,16 @@
     }
   }
 
-  function connect() {
+  function connect(isAutoRetry = false) {
+    if (!isAutoRetry) {
+      state.autoReconnectTries = 0;
+    }
     closeP2P();
     disconnectWS();
     resetH264Decoder();
     state.hasFrame = false;
+    state.hasExplicitError = false;
+    state.p2pPendingAuto = false;
     state.paused = false;
     state.autoPausedByHide = false;
     state.audioEnabled = false;
@@ -1314,7 +1437,11 @@
     syncDeviceUI();
     syncPresetButtons();
     setSignalState("");
-    showStatus("正在建立远程桌面通道...", "优先启用 DXGI + H.264 硬件流并自动尝试 P2P 直连", { loading: true });
+    showStatus(
+      isAutoRetry ? "正在重新建立远程桌面通道..." : "正在建立远程桌面通道...",
+      "优先启用 DXGI + H.264 硬件流并自动尝试 P2P 直连",
+      { loading: true, retry: isAutoRetry }
+    );
     statsEl.textContent = "连接中";
     miniText.textContent = "连接中";
 
@@ -1323,6 +1450,7 @@
     const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     state.ws = ws;
+    startConnectWatchdog(ws, "connect");
 
     ws.onopen = () => {
       startStatsTimer();
@@ -1355,12 +1483,22 @@
           if (msg.permissions && msg.permissions.screenRecording && !msg.permissions.accessibility) {
             toast("提示：目标电脑仅授权了屏幕画面，尚未开启辅助功能（暂仅可观看，无法点击输入）", "info");
           }
-          // 后台静默尝试一次 WebRTC P2P 打洞（完全不影响云端主画面）
+          // 标记首帧渲染完成后再后台尝试 WebRTC P2P 打洞（避免连接期争抢 DXGI 或阻塞首帧）
           if (!state.multiView && (!msg.permissions || msg.permissions.screenRecording !== false)) {
-            setTimeout(() => {
-              if (state.open && !state.multiView && ws === state.ws && !state.p2pActive) attemptP2PDirect(false);
-            }, 1200);
+            if (state.hasFrame) {
+              clearP2PAutoTimer();
+              state.p2pAutoTimer = setTimeout(() => {
+                state.p2pAutoTimer = null;
+                if (state.open && !state.multiView && ws === state.ws && !state.p2pActive) attemptP2PDirect(false);
+              }, 1200);
+            } else {
+              state.p2pPendingAuto = true;
+            }
           }
+        } else if (msg.type === "rdp.codec" && msg.codec) {
+          state.activeCodec = msg.codec;
+          if (state.activeCodec !== "h264") resetH264Decoder();
+          syncTransportBadge();
         } else if (msg.type === "rdp.audio_state") {
           state.audioEnabled = Boolean(msg.enabled);
           syncAudioUI();
@@ -1369,6 +1507,9 @@
           syncPrivacyUI();
           toast(state.privacyActive ? "🛡️ 隐私黑屏已开启（远端物理显示器纯黑，本机画面正常）" : "已关闭隐私黑屏，远端显示器恢复显示", "info");
         } else if (msg.type === "rdp.error") {
+          state.hasExplicitError = true;
+          clearConnectWatchdog();
+          clearReconnectTimer();
           const title = msg.code === "permission_denied" ? "需要系统授权" : "无法连接远程桌面";
           showStatus(title, msg.message || "连接已断开", { loading: false, retry: true });
           statsEl.textContent = "未连接";
@@ -1382,18 +1523,42 @@
 
     ws.onerror = () => {
       if (ws !== state.ws) return;
+      clearConnectWatchdog();
+      state.hasExplicitError = true;
       showStatus("远程桌面连接异常", "请确认目标电脑在线且网络通畅后重试", { loading: false, retry: true });
       statsEl.textContent = "异常";
+      miniText.textContent = "异常";
       setSignalState("error");
     };
 
     ws.onclose = () => {
       if (ws !== state.ws) return;
-      if (state.open && !state.p2pActive && statusCard.classList.contains("hidden")) {
-        showStatus("远程桌面通道已断开", "点击下方按钮可重新建立连接", { loading: false, retry: true });
-        statsEl.textContent = "已断开";
-        setSignalState("error");
+      clearConnectWatchdog();
+      if (!state.open || state.p2pActive || state.hasExplicitError) return;
+      // 建连首帧前若遭遇云端重启/网络闪断，自动快速重连最多 2 次，绝不把加载框永久卡死
+      if (!state.hasFrame && state.autoReconnectTries < 2) {
+        state.autoReconnectTries += 1;
+        showStatus(
+          "远程桌面通道中断，正在自动重连...",
+          `正在进行第 ${state.autoReconnectTries}/2 次重连（或点击下方手动重试）`,
+          { loading: true, retry: true }
+        );
+        statsEl.textContent = "重连中";
+        miniText.textContent = "重连中";
+        setSignalState("paused");
+        clearReconnectTimer();
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
+          if (state.open && !state.hasFrame && !state.p2pActive) {
+            connect(true);
+          }
+        }, 1200);
+        return;
       }
+      showStatus("远程桌面通道已断开", "点击下方按钮可重新建立连接", { loading: false, retry: true });
+      statsEl.textContent = "已断开";
+      miniText.textContent = "已断开";
+      setSignalState("error");
     };
   }
 
@@ -1935,7 +2100,7 @@
   // ==================== 顶栏与功能按钮事件绑定 ====================
   if (openBtn) openBtn.addEventListener("click", () => open());
   closeBtn.addEventListener("click", close);
-  retryBtn.addEventListener("click", connect);
+  retryBtn.addEventListener("click", () => connect(false));
   transportBadge.addEventListener("click", () => attemptP2PDirect(true));
   p2pRetryBtn.addEventListener("click", () => { closePopovers(); attemptP2PDirect(true); });
 
@@ -3022,6 +3187,7 @@
           resetH264Decoder();
           state.hasFrame = false;
           showStatus("正在切换显示器...", "正在请求新显示器关键帧", { loading: true });
+          startConnectWatchdog(state.ws, "display");
         }
         syncDeviceUI();
         sendControl({ type: "config", paused: false, display: state.display, requestKeyframe: true });
