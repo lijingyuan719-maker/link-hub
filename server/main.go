@@ -194,6 +194,7 @@ func main() {
 	auth := NewAuthManager(opencodePass)
 	nodes := NewNodeManager(macToken, winToken, favPath)
 	rdp := NewRDPProxy(nodes)
+	browserPreview := NewBrowserPreviewProxy(nodes)
 	uploads := NewTempUploadStore("/tmp/agenthub-uploads")
 	go uploads.StartCleaner(context.Background())
 
@@ -721,6 +722,13 @@ func main() {
 	mux.HandleFunc("POST /hub/api/rdp/files/transfer", auth.RequireAuth(rdp.HandleFilesTransfer))
 	mux.HandleFunc("POST /hub/api/rdp/p2p/offer", auth.RequireAuth(rdp.HandleP2POffer))
 	mux.HandleFunc("GET /hub/api/rdp/ws", auth.RequireAuth(rdp.HandleWebSocket))
+	// 桌面 Chrome 实时调试悬浮窗通道（复用现有 CDP，共享真实登录态与 Cookie）
+	mux.HandleFunc("GET /hub/api/browser/pages", auth.RequireAuth(browserPreview.HandleListPages))
+	mux.HandleFunc("POST /hub/api/browser/new-page", auth.RequireAuth(browserPreview.HandleNewPage))
+	mux.HandleFunc("POST /hub/api/browser/navigate", auth.RequireAuth(browserPreview.HandleNavigate))
+	mux.HandleFunc("GET /hub/api/browser/screenshot", auth.RequireAuth(browserPreview.HandleScreenshot))
+	mux.HandleFunc("POST /hub/api/browser/interact", auth.RequireAuth(browserPreview.HandleInteract))
+	mux.HandleFunc("GET /hub/api/browser/devtools", auth.RequireAuth(browserPreview.HandleDevTools))
 	mux.HandleFunc("GET /hub/api/events", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {

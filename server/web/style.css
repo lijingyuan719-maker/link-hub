@@ -3844,3 +3844,363 @@ body.rdp-standalone .link-wtab.active {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ==================== Codex 风格可堆叠悬浮浏览器调试窗 ==================== */
+.browser-dock-btn { position: relative; }
+.browser-dock-btn.active { color: var(--accent); background: var(--accent-soft); }
+.browser-dock-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.bdock-root {
+  position: fixed;
+  right: 18px;
+  bottom: 92px;
+  z-index: 75;
+  max-width: calc(100vw - 24px);
+}
+.bdock-stack-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+.bdock-tile-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  max-width: calc(100vw - 36px);
+}
+
+/* 堆叠态露出卡片顶部预览边栏（点击即浮至前台） */
+.bdock-stack-peek {
+  height: 33px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px 0 10px;
+  margin-bottom: -8px;
+  padding-bottom: 6px;
+  border-radius: 12px 12px 0 0;
+  background: var(--bg-soft);
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  box-shadow: 0 -2px 10px rgba(15, 23, 42, 0.08);
+  cursor: pointer;
+  user-select: none;
+  transition: transform 0.14s var(--ease-out), background 0.12s;
+}
+.bdock-stack-peek:hover {
+  background: var(--bg-card);
+  transform: translateY(-2px);
+}
+.bdock-stack-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.8px;
+  font-weight: 550;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bdock-stack-host {
+  font-size: 10.5px;
+  color: var(--text-light);
+  max-width: 110px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bdock-card {
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 16px 44px rgba(15, 23, 42, 0.22);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  animation: popIn 0.18s var(--ease-out);
+}
+.bdock-card.expanded {
+  width: 660px;
+}
+[data-theme="dark"] .bdock-card {
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62);
+}
+
+.bdock-head {
+  height: 36px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+  cursor: grab;
+  user-select: none;
+}
+.bdock-head:active { cursor: grabbing; }
+.bdock-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.bdock-head-ops {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.bdock-node-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.bdock-node-pill.win {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--green);
+}
+.bdock-node-pill.mini {
+  padding: 1px 6px;
+  font-size: 10px;
+}
+.bdock-tab-select {
+  flex: 1;
+  min-width: 0;
+  max-width: 220px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 0 6px;
+  outline: none;
+  cursor: pointer;
+}
+.bdock-ico-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+.bdock-ico-btn:hover { background: var(--bg-hover); color: var(--text); }
+.bdock-ico-btn.danger:hover { background: rgba(220, 38, 38, 0.12); color: var(--red); }
+
+.bdock-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.bdock-nav-btn {
+  height: 25px;
+  min-width: 25px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.bdock-nav-btn:hover { background: var(--bg-soft); color: var(--text); }
+.bdock-nav-btn.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(37, 99, 235, 0.25); }
+.bdock-url-input {
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 0 8px;
+  outline: none;
+}
+.bdock-url-input:focus { border-color: var(--accent); background: var(--bg); }
+
+.bdock-viewport {
+  position: relative;
+  width: 100%;
+  height: 256px;
+  background: #0f1117;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.bdock-card.expanded .bdock-viewport {
+  height: 410px;
+}
+.bdock-viewport-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+}
+.bdock-viewport-msg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.8);
+  background: rgba(15, 17, 23, 0.72);
+}
+.bdock-ripple {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  margin-top: -9px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(59, 130, 246, 0.28);
+  pointer-events: none;
+  animation: bdockRipple 0.42s ease-out forwards;
+}
+@keyframes bdockRipple {
+  0% { transform: scale(0.4); opacity: 1; }
+  100% { transform: scale(1.9); opacity: 0; }
+}
+
+.bdock-typebar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 7px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+.bdock-type-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  padding: 0 8px;
+  outline: none;
+}
+.bdock-type-input:focus { border-color: var(--accent); }
+.bdock-type-send,
+.bdock-type-key {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.bdock-type-send:hover,
+.bdock-type-key:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+.bdock-devtools {
+  border-top: 1px solid var(--border);
+  background: var(--bg-code);
+  display: flex;
+  flex-direction: column;
+}
+.bdock-devtools-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 7px;
+  border-bottom: 1px solid var(--border);
+}
+.bdock-dt-tab,
+.bdock-dt-refresh {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.bdock-dt-tab.active { background: var(--accent-soft); color: var(--accent); }
+.bdock-dt-refresh { margin-left: auto; }
+.bdock-dt-refresh:hover { background: var(--bg-hover); color: var(--text); }
+.bdock-devtools-body {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 130px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.bdock-minipill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+.bdock-minipill:hover { border-color: var(--accent); }
+
+@media (max-width: 768px) {
+  .bdock-root { right: 8px; bottom: 84px; left: 8px; }
+  .bdock-card, .bdock-card.expanded { width: 100%; }
+  .bdock-viewport { height: 220px; }
+}

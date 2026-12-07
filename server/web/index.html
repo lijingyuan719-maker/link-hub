@@ -120,6 +120,10 @@
           <span id="topbar-live-text">运行中</span>
           <span id="topbar-live-timer" class="topbar-live-timer">0.0s</span>
         </div>
+        <button id="browser-dock-btn" class="icon-btn browser-dock-btn" type="button" aria-label="浏览器调试悬浮窗" title="打开可堆叠浏览器调试悬浮窗（共享桌面 Chrome 登录态与 Cookie）">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+          <span id="browser-dock-badge" class="browser-dock-badge hidden">0</span>
+        </button>
         <button id="rdp-open-btn" class="icon-btn rdp-open-btn" type="button" aria-label="远程桌面控制" title="远程桌面控制当前电脑">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
         </button>
@@ -611,5 +615,6 @@
 
   <script src="/app.js"></script>
   <script src="/rdp.js"></script>
+  <script src="/browser-dock.js"></script>
 </body>
 </html>
