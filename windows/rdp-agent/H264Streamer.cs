@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -31,6 +32,10 @@ internal static class H264Streamer
     // Windows DXGI 桌面复制单屏硬上限为 4 路会话：单屏最多保留 2 路并发流（兼容主连接 + P2P 平滑切换），新流进入时自动淘汰最旧僵死进程
     private static readonly Dictionary<int, List<ActiveStream>> ActiveByDisplay = new();
     private const int MaxConcurrentPerDisplay = 2;
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
+
+    [DllImport("user32.dll")]
+    private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
 
     public static string? FindFfmpeg()
     {
@@ -246,6 +251,19 @@ internal static class H264Streamer
                 catch { }
             });
 
+            // Windows 静态桌面无像素变化时，DXGI ddagrab 会在 AcquireNextFrame 无限阻塞等待首帧；
+            // 启动阶段触发极轻量的 0 像素相对鼠标事件即可唤醒 DWM 立刻吐出首帧（不移动光标、不干扰焦点）
+            using var wakeCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+            _ = Task.Run(async () =>
+            {
+                foreach (int delayMs in new[] { 150, 350, 650, 1200 })
+                {
+                    try { await Task.Delay(delayMs, wakeCts.Token); } catch { return; }
+                    if (Volatile.Read(ref headersSent) || wakeCts.IsCancellationRequested || proc.HasExited) return;
+                    try { mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, UIntPtr.Zero); } catch { }
+                }
+            });
+
             var sw = Stopwatch.StartNew();
             var stdout = proc.StandardOutput.BaseStream;
             var readBuf = new byte[65536];
@@ -301,9 +319,10 @@ internal static class H264Streamer
                 BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(16, 4), (uint)sw.ElapsedMilliseconds);
                 Buffer.BlockCopy(auBytes, 0, frameBuf, 20, auBytes.Length);
 
-                if (!headersSent)
+                if (!Volatile.Read(ref headersSent))
                 {
-                    headersSent = true;
+                    Volatile.Write(ref headersSent, true);
+                    try { wakeCts.Cancel(); } catch { }
                     resp.StatusCode = 200;
                     resp.ContentType = "application/octet-stream";
                     resp.SendChunked = true;
