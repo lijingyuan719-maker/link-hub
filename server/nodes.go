@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -307,11 +310,280 @@ func parentRemotePath(osType, p string) string {
 	return clean[:idx]
 }
 
+// ProjectAgentRule 表示从目标工作目录自动探测并读取到的项目级 Agent 规则文件（AGENTS.md / Agent.md）
+type ProjectAgentRule struct {
+	Found     bool   `json:"found"`
+	NodeID    string `json:"nodeId"`
+	Dir       string `json:"dir"`
+	FileName  string `json:"fileName,omitempty"`
+	FilePath  string `json:"filePath,omitempty"`
+	Content   string `json:"content,omitempty"`
+	Hash      string `json:"hash,omitempty"`
+	Source    string `json:"source,omitempty"` // local | rdp | mcp
+	Truncated bool   `json:"truncated,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+const maxAgentMDBytes = 24 * 1024
+
+func agentMDPriority(name string) int {
+	switch name {
+	case "AGENTS.md":
+		return 1
+	case "AGENT.md":
+		return 2
+	case "Agent.md":
+		return 3
+	}
+	if strings.EqualFold(name, "AGENTS.md") {
+		return 4
+	}
+	if strings.EqualFold(name, "AGENT.md") {
+		return 5
+	}
+	return 0
+}
+
+func stripDesktopCommanderHeader(raw string) string {
+	// desktop-commander read_file 会在正文前加一行 "[Reading N lines ...]" 提示头，剥离后还原纯文件内容
+	if strings.HasPrefix(raw, "[Reading ") {
+		if idx := strings.IndexByte(raw, '\n'); idx >= 0 {
+			rest := raw[idx+1:]
+			if strings.HasPrefix(rest, "\r\n") {
+				rest = rest[2:]
+			} else if strings.HasPrefix(rest, "\n") {
+				rest = rest[1:]
+			}
+			return rest
+		}
+	}
+	return raw
+}
+
+func finalizeAgentRule(nodeID, dir, fileName, filePath, source string, rawBytes []byte) ProjectAgentRule {
+	truncated := false
+	if len(rawBytes) > maxAgentMDBytes {
+		rawBytes = rawBytes[:maxAgentMDBytes]
+		truncated = true
+	}
+	content := strings.TrimPrefix(string(rawBytes), "\uFEFF")
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return ProjectAgentRule{Found: false, NodeID: nodeID, Dir: dir, Source: source}
+	}
+	sum := sha256.Sum256([]byte(content))
+	if truncated {
+		content += "\n\n[注：该规则文件超过 24KB，已自动截断尾部内容]"
+	}
+	return ProjectAgentRule{
+		Found:     true,
+		NodeID:    nodeID,
+		Dir:       dir,
+		FileName:  fileName,
+		FilePath:  filePath,
+		Content:   content,
+		Hash:      hex.EncodeToString(sum[:8]),
+		Source:    source,
+		Truncated: truncated,
+	}
+}
+
+// ReadProjectAgentMD 自动探测并读取目标电脑指定工作目录下的 AGENTS.md / Agent.md
+// 优先走本机读取（云端）或极速 RDP 文件通道（~15ms），RDP 离线时自动回退至 desktop-commander MCP
+func (m *NodeManager) ReadProjectAgentMD(ctx context.Context, nodeID, projectDir string) ProjectAgentRule {
+	dir := strings.TrimSpace(projectDir)
+	base := ProjectAgentRule{Found: false, NodeID: nodeID, Dir: dir}
+	cfg, ok := m.FindNode(nodeID)
+	if !ok || dir == "" || isBlockedCloudPath(dir) {
+		return base
+	}
+
+	// 1. 腾讯云本机目录直接读盘
+	if !cfg.HasLocalMCP {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			base.Error = err.Error()
+			return base
+		}
+		bestName := ""
+		bestPrio := 999
+		for _, e := range entries {
+			prio := agentMDPriority(e.Name())
+			if prio == 0 || prio >= bestPrio {
+				continue
+			}
+			full := filepath.Join(dir, e.Name())
+			if st, serr := os.Stat(full); serr == nil && !st.IsDir() {
+				bestPrio = prio
+				bestName = e.Name()
+			}
+		}
+		if bestName == "" {
+			base.Source = "local"
+			return base
+		}
+		full := filepath.Join(dir, bestName)
+		fp, err := os.Open(full)
+		if err != nil {
+			base.Error = err.Error()
+			return base
+		}
+		defer fp.Close()
+		data, err := io.ReadAll(io.LimitReader(fp, maxAgentMDBytes+1))
+		if err != nil {
+			base.Error = err.Error()
+			return base
+		}
+		return finalizeAgentRule(nodeID, dir, bestName, full, "local", data)
+	}
+
+	if cfg.Token == "" {
+		return base
+	}
+
+	// 2. 远端节点优先走 RDP 文件接口（单次 HTTP 往返，极低延迟）
+	if cfg.SupportsRDP && cfg.RDPURL != "" {
+		if rule, handled := m.readAgentMDViaRDP(ctx, cfg, dir); handled {
+			return rule
+		}
+	}
+
+	// 3. RDP 离线或未部署时，走 desktop-commander MCP 兜底读取
+	if cfg.BaseURL != "" {
+		return m.readAgentMDViaMCP(ctx, cfg, dir)
+	}
+	return base
+}
+
+func (m *NodeManager) readAgentMDViaRDP(ctx context.Context, cfg NodeConfig, dir string) (ProjectAgentRule, bool) {
+	listCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+	listURL := fmt.Sprintf("%s/rdp/files/list?path=%s", cfg.RDPURL, url.QueryEscape(dir))
+	req, err := http.NewRequestWithContext(listCtx, http.MethodGet, listURL, nil)
+	if err != nil {
+		return ProjectAgentRule{}, false
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	resp, err := m.httpCli.Do(req)
+	if err != nil {
+		return ProjectAgentRule{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ProjectAgentRule{}, false
+	}
+	var listed struct {
+		OK      bool `json:"ok"`
+		Entries []struct {
+			Name  string `json:"name"`
+			Path  string `json:"path"`
+			IsDir bool   `json:"isDir"`
+		} `json:"entries"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&listed); err != nil {
+		return ProjectAgentRule{}, false
+	}
+	bestName := ""
+	bestPath := ""
+	bestPrio := 999
+	for _, e := range listed.Entries {
+		if e.IsDir {
+			continue
+		}
+		prio := agentMDPriority(e.Name)
+		if prio > 0 && prio < bestPrio {
+			bestPrio = prio
+			bestName = e.Name
+			bestPath = e.Path
+		}
+	}
+	if bestName == "" {
+		return ProjectAgentRule{Found: false, NodeID: cfg.ID, Dir: dir, Source: "rdp"}, true
+	}
+	if bestPath == "" {
+		bestPath = joinRemotePath(cfg.OS, dir, bestName)
+	}
+
+	dlCtx, dlCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer dlCancel()
+	dlURL := fmt.Sprintf("%s/rdp/files/download?path=%s", cfg.RDPURL, url.QueryEscape(bestPath))
+	dreq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return ProjectAgentRule{}, false
+	}
+	dreq.Header.Set("Authorization", "Bearer "+cfg.Token)
+	dresp, err := m.httpCli.Do(dreq)
+	if err != nil {
+		return ProjectAgentRule{}, false
+	}
+	defer dresp.Body.Close()
+	if dresp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(dresp.Body, 4096))
+		return ProjectAgentRule{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(dresp.Body, maxAgentMDBytes+1))
+	if err != nil {
+		return ProjectAgentRule{}, false
+	}
+	return finalizeAgentRule(cfg.ID, dir, bestName, bestPath, "rdp", data), true
+}
+
+func (m *NodeManager) readAgentMDViaMCP(ctx context.Context, cfg NodeConfig, dir string) ProjectAgentRule {
+	base := ProjectAgentRule{Found: false, NodeID: cfg.ID, Dir: dir, Source: "mcp"}
+	mcpCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	rawList, err := m.callDesktopCommanderTool(mcpCtx, cfg, "list_directory", map[string]any{
+		"path":  dir,
+		"depth": 1,
+	})
+	if err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	bestName := ""
+	bestPrio := 999
+	for _, line := range strings.Split(rawList, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "[FILE]") {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(line, "[FILE]"))
+		prio := agentMDPriority(name)
+		if prio > 0 && prio < bestPrio {
+			bestPrio = prio
+			bestName = name
+		}
+	}
+	if bestName == "" {
+		return base
+	}
+	fullPath := joinRemotePath(cfg.OS, dir, bestName)
+	rawFile, err := m.callDesktopCommanderTool(mcpCtx, cfg, "read_file", map[string]any{
+		"path":   fullPath,
+		"offset": 0,
+		"length": 450,
+	})
+	if err != nil {
+		base.Error = err.Error()
+		return base
+	}
+	clean := stripDesktopCommanderHeader(rawFile)
+	return finalizeAgentRule(cfg.ID, dir, bestName, fullPath, "mcp", []byte(clean))
+}
+
 func (m *NodeManager) callDesktopCommanderListDir(ctx context.Context, cfg NodeConfig, dirPath string) (string, error) {
-	url := cfg.BaseURL + "/desktop-commander/mcp"
+	return m.callDesktopCommanderTool(ctx, cfg, "list_directory", map[string]any{
+		"path":  dirPath,
+		"depth": 1,
+	})
+}
+
+func (m *NodeManager) callDesktopCommanderTool(ctx context.Context, cfg NodeConfig, toolName string, arguments map[string]any) (string, error) {
+	endpoint := cfg.BaseURL + "/desktop-commander/mcp"
 	callRPC := func(payload any) ([]byte, error) {
 		b, _ := json.Marshal(payload)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
 		if err != nil {
 			return nil, err
 		}
@@ -363,11 +635,8 @@ func (m *NodeManager) callDesktopCommanderListDir(ctx context.Context, cfg NodeC
 		"id":      2,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name": "list_directory",
-			"arguments": map[string]any{
-				"path":  dirPath,
-				"depth": 1,
-			},
+			"name":      toolName,
+			"arguments": arguments,
 		},
 	})
 	if err != nil {
@@ -386,7 +655,7 @@ func (m *NodeManager) callDesktopCommanderListDir(ctx context.Context, cfg NodeC
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(raw, &rpcResp); err != nil {
-		return "", fmt.Errorf("解析目录返回失败: %w", err)
+		return "", fmt.Errorf("解析 MCP 返回失败: %w", err)
 	}
 	if rpcResp.Error != nil {
 		return "", errors.New(rpcResp.Error.Message)

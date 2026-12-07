@@ -1000,6 +1000,7 @@
     const dir = activeProjectDir();
     $("pill-dir-text").textContent = dir ? shortDir(dir) : "选择项目目录";
     $("pill-dir").title = dir || "点击浏览目标电脑上的项目文件夹";
+    probeProjectAgentRule(false);
 
     const m = activeModel();
     const { family, effort } = findModelFamilyAndEffort(m);
@@ -1789,6 +1790,95 @@
 
   function closeQuotaModal() {
     $("quota-modal").classList.add("hidden");
+  }
+
+  let agentRuleLastKey = "";
+  let agentRuleReqSeq = 0;
+  let agentRuleData = null;
+
+  function renderProjectAgentBadge() {
+    const btn = $("pill-agent-md");
+    const txt = $("pill-agent-md-text");
+    if (!btn || !txt) return;
+    const rule = agentRuleData;
+    if (rule && rule.found && rule.key === agentRuleLastKey) {
+      txt.textContent = rule.fileName || "AGENTS.md";
+      btn.title = `已自动映射目录规则：${rule.filePath}（发送对话时自动注入 · 点击预览）`;
+      btn.classList.remove("hidden");
+    } else {
+      btn.classList.add("hidden");
+    }
+  }
+
+  function renderAgentMdModal() {
+    const rule = agentRuleData;
+    const titleEl = $("agent-md-modal-title");
+    const badgeEl = $("agent-md-source-badge");
+    const metaEl = $("agent-md-meta");
+    const preEl = $("agent-md-pre");
+    if (!titleEl || !metaEl || !preEl) return;
+    if (!rule || !rule.found) {
+      titleEl.textContent = "目录级 Agent 规则";
+      if (badgeEl) badgeEl.textContent = "未检测到";
+      metaEl.textContent = "当前工作目录下未检测到 AGENTS.md 或 Agent.md。";
+      preEl.textContent = "";
+      return;
+    }
+    titleEl.textContent = rule.fileName || "AGENTS.md";
+    const srcMap = { local: "云端本机直读", rdp: "目标机直读", mcp: "MCP 通道读取" };
+    if (badgeEl) badgeEl.textContent = `自动注入 · ${srcMap[rule.source] || "已映射"}`;
+    metaEl.textContent = `映射路径：${rule.filePath}${rule.truncated ? "（已按 24KB 上限截断）" : ""}`;
+    preEl.textContent = rule.content || "";
+  }
+
+  function probeProjectAgentRule(force = false) {
+    if (!state.authenticated) return;
+    const nodeId = activeNodeId();
+    const dir = (activeProjectDir() || "").trim();
+    const key = `${nodeId}|${dir}`;
+    if (!nodeId || !dir) {
+      agentRuleLastKey = key;
+      agentRuleData = null;
+      renderProjectAgentBadge();
+      return;
+    }
+    if (!force && key === agentRuleLastKey) {
+      renderProjectAgentBadge();
+      return;
+    }
+    agentRuleLastKey = key;
+    if (!force && (!agentRuleData || agentRuleData.key !== key)) {
+      agentRuleData = null;
+      renderProjectAgentBadge();
+    }
+    const seq = ++agentRuleReqSeq;
+    api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/agent-md?dir=${encodeURIComponent(dir)}`, { timeoutMs: 6000 })
+      .then((r) => {
+        if (seq !== agentRuleReqSeq || key !== agentRuleLastKey) return;
+        agentRuleData = { ...r, key };
+        renderProjectAgentBadge();
+        if (!$("agent-md-modal")?.classList.contains("hidden")) {
+          renderAgentMdModal();
+        }
+      })
+      .catch(() => {
+        if (seq !== agentRuleReqSeq) return;
+        agentRuleData = null;
+        renderProjectAgentBadge();
+      });
+  }
+
+  function openAgentMdModal() {
+    closeMenus();
+    closeMobileDrawer();
+    const modal = $("agent-md-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    renderAgentMdModal();
+  }
+
+  function closeAgentMdModal() {
+    $("agent-md-modal")?.classList.add("hidden");
   }
 
   function loadNodes() {
@@ -3166,6 +3256,10 @@
       closeQuotaModal();
       return true;
     }
+    if ($("agent-md-modal") && !$("agent-md-modal").classList.contains("hidden")) {
+      closeAgentMdModal();
+      return true;
+    }
     if (!$("dir-modal").classList.contains("hidden")) {
       closeDirModal();
       return true;
@@ -3272,6 +3366,21 @@
     if (e.target === $("quota-modal")) closeQuotaModal();
   });
   $("quota-refresh-btn").addEventListener("click", () => loadQuota(true));
+
+  if ($("pill-agent-md")) {
+    $("pill-agent-md").addEventListener("click", openAgentMdModal);
+  }
+  if ($("agent-md-modal-close")) {
+    $("agent-md-modal-close").addEventListener("click", closeAgentMdModal);
+  }
+  if ($("agent-md-modal")) {
+    $("agent-md-modal").addEventListener("click", (e) => {
+      if (e.target === $("agent-md-modal")) closeAgentMdModal();
+    });
+  }
+  if ($("agent-md-refresh-btn")) {
+    $("agent-md-refresh-btn").addEventListener("click", () => probeProjectAgentRule(true));
+  }
 
   $("session-list").addEventListener("click", async (e) => {
     const newBtn = e.target.closest("[data-new-node]");

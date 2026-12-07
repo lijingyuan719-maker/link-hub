@@ -287,6 +287,17 @@ func main() {
 			"dirs":   dirs,
 		})
 	}))
+	mux.HandleFunc("GET /hub/api/nodes/{id}/agent-md", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+		if reqDir == "" {
+			if cfg, ok := nodes.FindNode(nodeID); ok {
+				reqDir = cfg.DefaultDir
+			}
+		}
+		rule := nodes.ReadProjectAgentMD(r.Context(), nodeID, reqDir)
+		writeJSON(w, http.StatusOK, rule)
+	}))
 
 	// 常用项目收藏
 	mux.HandleFunc("GET /hub/api/favorites", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {

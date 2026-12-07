@@ -97,8 +97,10 @@ func (w *agyWorker) stderrText() string {
 
 type agySessionRecord struct {
 	HubSession
-	AGYConversationID string       `json:"agyConversationId,omitempty"`
-	Messages          []HubMessage `json:"messages"`
+	AGYConversationID  string       `json:"agyConversationId,omitempty"`
+	InjectedAgentKey   string       `json:"injectedAgentKey,omitempty"`
+	InjectedAgentTurns int          `json:"injectedAgentTurns,omitempty"`
+	Messages           []HubMessage `json:"messages"`
 }
 
 // NewAGYAdapter 初始化 AGY 适配器并从 <chatsDir>/<电脑>/<项目>/<sessionID>.json 加载纯文本会话
@@ -438,7 +440,7 @@ func (a *AGYAdapter) GetMessages(ctx context.Context, id string) ([]HubMessage, 
 	return out, nil
 }
 
-func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir string) string {
+func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, prevAgentKey string, prevAgentTurns int) (string, string, int) {
 	var nodeInfo NodeStatus
 	for _, st := range a.nodes.ProbeAll(ctx) {
 		if st.ID == nodeID {
@@ -475,8 +477,35 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir s
 		b.WriteString("云端服务器本机在线\n")
 		b.WriteString("[约束]: 维护腾讯云 Linux 本机时工作目录请使用 /opt/remote-agent-hub/workspace（如为迁移会话，执行命令前请显式使用腾讯云真实路径或 cd /opt/remote-agent-hub/workspace）。\n")
 	}
+
+	// 自动映射注入目标工作目录下的 AGENTS.md / Agent.md（同目录且内容哈希未变时采用轻量引用，目录切换或文件修改后自动全量更新）
+	nextAgentKey := prevAgentKey
+	nextAgentTurns := prevAgentTurns
+	sameAsHubRoot := !nodeInfo.HasLocalMCP && strings.TrimSpace(projectDir) != "" &&
+		filepath.Clean(projectDir) == filepath.Clean(a.workspaceDir)
+	if !sameAsHubRoot && strings.TrimSpace(projectDir) != "" && (!nodeInfo.HasLocalMCP || nodeInfo.Online) {
+		rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		rule := a.nodes.ReadProjectAgentMD(rctx, nodeID, projectDir)
+		rcancel()
+		if rule.Found {
+			curKey := fmt.Sprintf("%s|%s|%s|%s", nodeID, strings.TrimSpace(projectDir), rule.FilePath, rule.Hash)
+			if curKey != prevAgentKey || prevAgentTurns >= 15 {
+				b.WriteString(fmt.Sprintf("\n[目录级 Agent 规则（已自动从目标目录 %s 映射注入，必须严格遵守）]:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>\n", rule.FilePath, rule.FilePath, rule.Content))
+				nextAgentKey = curKey
+				nextAgentTurns = 0
+			} else {
+				b.WriteString(fmt.Sprintf("[目录级 Agent 规则]: 已自动映射 %s（内容未变动，继续沿用上文已注入的项目规则）\n", rule.FilePath))
+				nextAgentKey = prevAgentKey
+				nextAgentTurns = prevAgentTurns + 1
+			}
+		} else {
+			nextAgentKey = ""
+			nextAgentTurns = 0
+		}
+	}
+
 	b.WriteString("\n[用户请求]:\n")
-	return b.String()
+	return b.String(), nextAgentKey, nextAgentTurns
 }
 
 func (a *AGYAdapter) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
@@ -568,6 +597,8 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
 	useModel := rec.Model
+	prevAgentKey := rec.InjectedAgentKey
+	prevAgentTurns := rec.InjectedAgentTurns
 	convID := rec.AGYConversationID
 	if err := a.saveLocked(rec); err != nil {
 		rec.Busy = false
@@ -611,7 +642,17 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
 	}
 
-	fullPrompt := a.buildPromptPrefix(ctx, nodeID, projectDir) + promptBody.String()
+	prefix, nextAgentKey, nextAgentTurns := a.buildPromptPrefix(ctx, nodeID, projectDir, prevAgentKey, prevAgentTurns)
+	if nextAgentKey != prevAgentKey || nextAgentTurns != prevAgentTurns {
+		a.mu.Lock()
+		if cur, ok := a.sessions[id]; ok {
+			cur.InjectedAgentKey = nextAgentKey
+			cur.InjectedAgentTurns = nextAgentTurns
+			_ = a.saveLocked(cur)
+		}
+		a.mu.Unlock()
+	}
+	fullPrompt := prefix + promptBody.String()
 	imgPaths := make([]string, 0, len(images))
 	for _, img := range images {
 		if img.Path != "" {

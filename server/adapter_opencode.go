@@ -445,6 +445,16 @@ func (a *OpenCodeAdapter) SendPrompt(ctx context.Context, id, text string, model
 	}
 	ctxLines = append(ctxLines, "硬性规则: 禁止扫描 OneDrive/iCloud/CloudStorage 云盘占位目录；禁止静默兜底。")
 
+	// 自动探测并注入目标项目目录下的 AGENTS.md / Agent.md
+	if strings.TrimSpace(sess.ProjectDir) != "" && (targetStatus == nil || targetStatus.Online) {
+		rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		rule := a.nodes.ReadProjectAgentMD(rctx, sess.NodeID, sess.ProjectDir)
+		rcancel()
+		if rule.Found {
+			ctxLines = append(ctxLines, fmt.Sprintf("目录级 Agent 规则（已自动从 %s 注入，请严格遵守）:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>", rule.FilePath, rule.FilePath, rule.Content))
+		}
+	}
+
 	payloadText := fmt.Sprintf("%s[工作上下文]\n%s%s\n%s", ctxPrefixStart, strings.Join(ctxLines, "\n"), ctxPrefixEnd, text)
 	return a.doJSON(ctx, http.MethodPost, "/api/session/"+id+"/prompt", map[string]any{
 		"text": payloadText,

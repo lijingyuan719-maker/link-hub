@@ -691,6 +691,43 @@ body.native-desktop .sidebar-head .new-chat-btn {
 .pill-model span { overflow: hidden; text-overflow: ellipsis; }
 .dir-svg { width: 14px; height: 14px; color: var(--text-muted); }
 
+.pill-agent-md {
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.34);
+  background: rgba(16, 185, 129, 0.09);
+  font-size: 12px;
+  font-weight: 550;
+  gap: 5px;
+  padding: 0 9px;
+}
+.pill-agent-md:hover {
+  background: rgba(16, 185, 129, 0.17);
+  border-color: rgba(16, 185, 129, 0.55);
+}
+.agent-md-svg { width: 13px; height: 13px; color: #10b981; flex-shrink: 0; }
+.agent-md-modal-card { max-width: 720px; width: min(92vw, 720px); }
+.agent-md-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 0 18px 10px;
+  word-break: break-all;
+}
+.agent-md-pre {
+  margin: 0 18px 18px;
+  padding: 14px 16px;
+  max-height: min(62vh, 520px);
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.58;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .dot {
   width: 7px;
   height: 7px;
