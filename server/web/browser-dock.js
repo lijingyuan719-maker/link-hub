@@ -540,6 +540,7 @@
     // 直接点击实时页面截图进行真实 Chrome 交互
     const stageEl = e.target.closest("[data-bd-stage]");
     if (stageEl && w && w.pageId) {
+      if (Date.now() - bdTouchLastScrollAt < 350) return;
       const img = stageEl.querySelector(".bdock-viewport-img");
       if (!img || img.classList.contains("hidden")) {
         refreshFrame(w);
@@ -637,6 +638,27 @@
   });
 
   // 鼠标滚轮滚动远程 Chrome 页面（节流合并）
+  let bdTouchScroll = null;
+  let bdTouchLastScrollAt = 0;
+
+  function queueBrowserScroll(w, nx, ny, dy) {
+    dock.wheelAccY += dy;
+    if (dock.wheelTimer) return;
+    dock.wheelTimer = setTimeout(async () => {
+      const totalDy = dock.wheelAccY;
+      dock.wheelAccY = 0;
+      dock.wheelTimer = null;
+      if (!totalDy || !w.pageId) return;
+      try {
+        await apiJson("/hub/api/browser/interact", {
+          method: "POST",
+          body: JSON.stringify({ node: w.nodeId, pageId: w.pageId, action: "scroll", nx, ny, deltaY: totalDy }),
+        });
+        setTimeout(() => refreshFrame(w), 200);
+      } catch {}
+    }, 150);
+  }
+
   root.addEventListener("wheel", (e) => {
     const stageEl = e.target.closest("[data-bd-stage]");
     const cardEl = e.target.closest("[data-wid]");
@@ -648,22 +670,49 @@
     const rect = (img && !img.classList.contains("hidden") ? img : stageEl).getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    dock.wheelAccY += e.deltaY;
-    if (dock.wheelTimer) return;
-    dock.wheelTimer = setTimeout(async () => {
-      const dy = dock.wheelAccY;
-      dock.wheelAccY = 0;
-      dock.wheelTimer = null;
-      if (!dy || !w.pageId) return;
-      try {
-        await apiJson("/hub/api/browser/interact", {
-          method: "POST",
-          body: JSON.stringify({ node: w.nodeId, pageId: w.pageId, action: "scroll", nx, ny, deltaY: dy }),
-        });
-        setTimeout(() => refreshFrame(w), 200);
-      } catch {}
-    }, 160);
+    queueBrowserScroll(w, nx, ny, e.deltaY);
   }, { passive: false });
+
+  // 手机端双指滚动远程 Chrome 悬浮调试窗
+  root.addEventListener("touchstart", (e) => {
+    const stageEl = e.target.closest("[data-bd-stage]");
+    const cardEl = e.target.closest("[data-wid]");
+    if (!stageEl || !cardEl || e.touches.length !== 2) return;
+    const w = getWin(cardEl.dataset.wid);
+    if (!w || !w.pageId) return;
+    e.preventDefault();
+    const [t1, t2] = [e.touches[0], e.touches[1]];
+    const midX = (t1.clientX + t2.clientX) / 2;
+    const midY = (t1.clientY + t2.clientY) / 2;
+    const img = stageEl.querySelector(".bdock-viewport-img");
+    const rect = (img && !img.classList.contains("hidden") ? img : stageEl).getBoundingClientRect();
+    bdTouchScroll = {
+      w,
+      nx: Math.max(0, Math.min(1, (midX - rect.left) / Math.max(1, rect.width))),
+      ny: Math.max(0, Math.min(1, (midY - rect.top) / Math.max(1, rect.height))),
+      lastMidY: midY,
+    };
+  }, { passive: false });
+
+  root.addEventListener("touchmove", (e) => {
+    if (!bdTouchScroll || e.touches.length !== 2) return;
+    e.preventDefault();
+    const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    const moveY = midY - bdTouchScroll.lastMidY;
+    bdTouchScroll.lastMidY = midY;
+    if (Math.abs(moveY) < 1) return;
+    const natural = localStorage.getItem("meshpilot_rdp_natural_scroll") !== "0";
+    const dir = natural ? -1 : 1;
+    bdTouchLastScrollAt = Date.now();
+    queueBrowserScroll(bdTouchScroll.w, bdTouchScroll.nx, bdTouchScroll.ny, moveY * dir * 3.0);
+  }, { passive: false });
+
+  root.addEventListener("touchend", (e) => {
+    if (bdTouchScroll && e.touches.length < 2) {
+      bdTouchScroll = null;
+    }
+  });
+  root.addEventListener("touchcancel", () => { bdTouchScroll = null; });
 
   // 拖拽悬浮窗标题栏自由移动位置
   let dragState = null;

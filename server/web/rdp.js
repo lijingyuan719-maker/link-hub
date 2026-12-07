@@ -19,6 +19,7 @@
   const codecH264Btn = $("rdp-codec-h264");
   const codecJpegBtn = $("rdp-codec-jpeg");
   const p2pRetryBtn = $("rdp-p2p-retry");
+  const scrollDirBtn = $("rdp-scroll-dir-btn");
   const keymapBtn = $("rdp-keymap-btn");
   const popScaleBtn = $("rdp-pop-scale-btn");
   const popPauseBtn = $("rdp-pop-pause-btn");
@@ -99,6 +100,8 @@
   const ctx = canvas.getContext("2d", { alpha: false });
   const virtualCursor = $("rdp-virtual-cursor");
   const resetZoomBtn = $("rdp-reset-zoom-btn");
+  const gestureBadge = $("rdp-gesture-badge");
+  const hudBottom = $("rdp-hud-bottom");
   const statusCard = $("rdp-status-card");
   const statusSpinner = $("rdp-status-spinner");
   const statusTitle = $("rdp-status-title");
@@ -120,6 +123,7 @@
   const vkbdFn = $("rdp-vkbd-fn");
   const vkMetaBtn = $("rdp-vk-meta");
   const quickKeys = $("rdp-quick-keys");
+  const mobileQuickStrip = $("rdp-mobile-quick-strip");
 
   const supportsWebCodecs = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
   const isClientMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
@@ -194,6 +198,7 @@
     panY: 0,
     // 触控
     touchMode: localStorage.getItem("meshpilot_rdp_touch") || "direct",
+    naturalScroll: localStorage.getItem("meshpilot_rdp_natural_scroll") !== "0",
     rightClickArmed: false,
     cursorX: 0.5,
     cursorY: 0.5,
@@ -203,6 +208,13 @@
     wheelTimer: null,
     wheelLastNx: 0.5,
     wheelLastNy: 0.5,
+    touchWheelAccX: 0,
+    touchWheelAccY: 0,
+    touchWheelTimer: null,
+    touchWheelNx: 0.5,
+    touchWheelNy: 0.5,
+    scrollMomentumRaf: 0,
+    gestureBadgeTimer: null,
     decodeChain: Promise.resolve(),
     // WebCodecs 解码器
     decoder: null,
@@ -338,6 +350,7 @@
       displaySection.classList.add("hidden");
     }
     syncKeymapUI();
+    syncScrollDirUI();
     renderDisplayTabs();
     updateStandaloneTitle();
     syncTransportBadge();
@@ -349,6 +362,12 @@
     keymapBtn.classList.toggle("hidden", !show);
     keymapBtn.textContent = state.swapWinCtrlToMacCmd ? "⌘/Ctrl 映射：开" : "⌘/Ctrl 映射：关";
     keymapBtn.classList.toggle("rdp-btn-accent", state.swapWinCtrlToMacCmd);
+  }
+
+  function syncScrollDirUI() {
+    if (!scrollDirBtn) return;
+    scrollDirBtn.textContent = state.naturalScroll ? "双指滚动：自然" : "双指滚动：传统";
+    scrollDirBtn.classList.toggle("rdp-btn-accent", state.naturalScroll);
   }
 
   function updateStandaloneTitle() {
@@ -1591,9 +1610,12 @@
     vkbdPanel.classList.add("hidden");
     vkbdToggleBtn.classList.remove("active");
     textBar.classList.add("hidden");
+    syncMobilePanelState();
+    syncVisualViewportOffset();
     syncHudCollapseUI();
     applyViewportTransform();
     syncTouchModeUI();
+    syncScrollDirUI();
     renderVirtualKeyboard();
     syncDesktopTabsOnOpen();
     broadcastPeer({ type: "hello" });
@@ -1603,6 +1625,11 @@
 
   function close() {
     if (!state.open) return;
+    cancelScrollMomentum();
+    flushTouchWheel();
+    hideGestureBadge();
+    virtualCursor.classList.remove("dragging");
+    overlay.style.setProperty("--rdp-kb-offset", "0px");
     releaseAllInputs();
     broadcastPeer({ type: "bye" });
     if (state.privacyActive) {
@@ -2039,6 +2066,25 @@
       `<button type="button" class="rdp-key-btn" data-qk="${idx}">${esc(c.l)}</button>`
     ).join("");
     quickKeys._items = pinned;
+
+    // 手机端横向可滑常用快捷键条（单指一键直达高频操作）
+    if (mobileQuickStrip) {
+      const mobilePinned = [
+        { l: "Esc", type: "combo", k: ["esc"] },
+        { l: "复制", type: "combo", k: [mod, "c"] },
+        { l: "粘贴", type: "combo", k: [mod, "v"] },
+        { l: "撤销", type: "combo", k: [mod, "z"] },
+        { l: "全选", type: "combo", k: [mod, "a"] },
+        { l: "回车", type: "key", code: "Enter", key: "Enter" },
+        { l: "退格", type: "key", code: "Backspace", key: "Backspace" },
+        { l: "Tab", type: "key", code: "Tab", key: "Tab" },
+        { l: "切窗", type: "combo", k: [isMac ? "cmd" : "alt", "tab"] },
+      ];
+      mobileQuickStrip.innerHTML = mobilePinned.map((c, idx) =>
+        `<button type="button" class="rdp-mq-chip" data-mq="${idx}">${esc(c.l)}</button>`
+      ).join("");
+      mobileQuickStrip._items = mobilePinned;
+    }
   }
 
   vkbdPanel.addEventListener("click", (e) => {
@@ -2096,6 +2142,21 @@
     const it = quickKeys._items?.[Number(b.dataset.qk)];
     if (it) sendControl({ type: "combo", keys: it.k });
   });
+
+  if (mobileQuickStrip) {
+    mobileQuickStrip.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-mq]");
+      if (!b) return;
+      const it = mobileQuickStrip._items?.[Number(b.dataset.mq)];
+      if (!it) return;
+      if (it.type === "key") {
+        sendControl({ type: "key", action: "tap", key: it.key, code: it.code });
+      } else {
+        sendControl({ type: "combo", keys: it.k });
+      }
+      navigator.vibrate?.(8);
+    });
+  }
 
   // ==================== 顶栏与功能按钮事件绑定 ====================
   if (openBtn) openBtn.addEventListener("click", () => open());
@@ -2198,6 +2259,16 @@
       }
     }
   });
+
+  // 双指滚动方向开关（自然滚动 / 传统滚动）
+  if (scrollDirBtn) {
+    scrollDirBtn.addEventListener("click", () => {
+      state.naturalScroll = !state.naturalScroll;
+      try { localStorage.setItem("meshpilot_rdp_natural_scroll", state.naturalScroll ? "1" : "0"); } catch {}
+      syncScrollDirUI();
+      toast(state.naturalScroll ? "双指滚动：自然方向（手指上滑页面下滚，与手机原生一致）" : "双指滚动：传统方向（手指下滑页面下滚）", "info");
+    });
+  }
 
   // ⌘/Ctrl 映射开关
   if (keymapBtn) {
@@ -2448,15 +2519,23 @@
     }
   });
 
+  function syncMobilePanelState() {
+    if (!hudBottom) return;
+    const anyPanelOpen = !vkbdPanel.classList.contains("hidden") || !textBar.classList.contains("hidden");
+    hudBottom.classList.toggle("panel-open", anyPanelOpen);
+  }
+
   vkbdToggleBtn.addEventListener("click", () => {
     const show = vkbdPanel.classList.contains("hidden");
     vkbdPanel.classList.toggle("hidden", !show);
     vkbdToggleBtn.classList.toggle("active", show);
     if (show) textBar.classList.add("hidden");
+    syncMobilePanelState();
   });
   vkbdClose.addEventListener("click", () => {
     vkbdPanel.classList.add("hidden");
     vkbdToggleBtn.classList.remove("active");
+    syncMobilePanelState();
   });
 
   function sendTextBarContent(withEnter) {
@@ -2471,14 +2550,21 @@
       vkbdToggleBtn.classList.remove("active");
       setTimeout(() => textInput.focus(), 40);
     }
+    syncMobilePanelState();
+    syncVisualViewportOffset();
   });
   textSendBtn.addEventListener("click", () => sendTextBarContent(false));
   textEnterBtn.addEventListener("click", () => sendTextBarContent(true));
-  textCloseBtn.addEventListener("click", () => { textBar.classList.add("hidden"); textInput.blur(); });
+  textCloseBtn.addEventListener("click", () => {
+    textBar.classList.add("hidden");
+    textInput.blur();
+    syncMobilePanelState();
+    syncVisualViewportOffset();
+  });
   textInput.addEventListener("keydown", (e) => {
     e.stopPropagation();
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); sendTextBarContent(true); }
-    else if (e.key === "Escape") { textBar.classList.add("hidden"); stage.focus(); }
+    else if (e.key === "Escape") { textBar.classList.add("hidden"); syncMobilePanelState(); stage.focus(); }
   });
 
   stage.addEventListener("pointerdown", () => closePopovers());
@@ -2736,12 +2822,151 @@
     releaseAllInputs();
   });
 
-  // ==================== 手机端触控手势 ====================
+  // ==================== 手机端触控手势（全模式双指滚动 + 惯性滑动 + 焦点缩放 + 双击拖拽 + 加速触控板 + 软键盘避让） ====================
   let touchState = null;
   let lastTapTime = 0, lastTapX = 0, lastTapY = 0;
+
   function dist2(t1, t2) { return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY); }
   function clearLongPress() {
     if (touchState?.longPressTimer) { clearTimeout(touchState.longPressTimer); touchState.longPressTimer = null; }
+  }
+
+  function showGestureBadge(text, autoHideMs = 0) {
+    if (!gestureBadge) return;
+    if (state.gestureBadgeTimer) { clearTimeout(state.gestureBadgeTimer); state.gestureBadgeTimer = null; }
+    gestureBadge.textContent = text;
+    gestureBadge.classList.remove("hidden", "fading");
+    if (autoHideMs > 0) {
+      state.gestureBadgeTimer = setTimeout(() => {
+        gestureBadge.classList.add("fading");
+        state.gestureBadgeTimer = setTimeout(() => {
+          gestureBadge.classList.add("hidden");
+          gestureBadge.classList.remove("fading");
+          state.gestureBadgeTimer = null;
+        }, 200);
+      }, autoHideMs);
+    }
+  }
+
+  function hideGestureBadge() {
+    if (!gestureBadge) return;
+    if (state.gestureBadgeTimer) { clearTimeout(state.gestureBadgeTimer); state.gestureBadgeTimer = null; }
+    gestureBadge.classList.add("hidden");
+    gestureBadge.classList.remove("fading");
+  }
+
+  function cancelScrollMomentum() {
+    if (state.scrollMomentumRaf) {
+      cancelAnimationFrame(state.scrollMomentumRaf);
+      state.scrollMomentumRaf = 0;
+    }
+  }
+
+  function flushTouchWheel() {
+    if (state.touchWheelTimer) {
+      clearTimeout(state.touchWheelTimer);
+      state.touchWheelTimer = null;
+    }
+    const dx = state.touchWheelAccX;
+    const dy = state.touchWheelAccY;
+    state.touchWheelAccX = 0;
+    state.touchWheelAccY = 0;
+    if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) {
+      sendMouse("wheel", state.touchWheelNx, state.touchWheelNy, {
+        deltaX: Number(dx.toFixed(1)),
+        deltaY: Number(dy.toFixed(1)),
+      });
+    }
+  }
+
+  function queueTouchWheel(nx, ny, dx, dy) {
+    state.touchWheelNx = nx;
+    state.touchWheelNy = ny;
+    state.touchWheelAccX += dx;
+    state.touchWheelAccY += dy;
+    if (!state.touchWheelTimer) {
+      state.touchWheelTimer = setTimeout(() => {
+        state.touchWheelTimer = null;
+        flushTouchWheel();
+      }, 28);
+    }
+  }
+
+  function startScrollMomentum(nx, ny, initDxPerFrame, initDyPerFrame) {
+    cancelScrollMomentum();
+    let vx = clamp(initDxPerFrame, -160, 160);
+    let vy = clamp(initDyPerFrame, -160, 160);
+    if (Math.hypot(vx, vy) < 3.5) return;
+    const startedAt = performance.now();
+    let lastTs = startedAt;
+    const step = (now) => {
+      if (!state.open || !state.hasFrame || state.pipMode || now - startedAt > 300) {
+        state.scrollMomentumRaf = 0;
+        flushTouchWheel();
+        return;
+      }
+      const dt = clamp(now - lastTs, 8, 36);
+      lastTs = now;
+      const factor = dt / 16.67;
+      queueTouchWheel(nx, ny, vx * factor, vy * factor);
+      const decay = Math.pow(0.87, factor);
+      vx *= decay;
+      vy *= decay;
+      if (Math.hypot(vx, vy) < 1.8) {
+        state.scrollMomentumRaf = 0;
+        flushTouchWheel();
+        return;
+      }
+      state.scrollMomentumRaf = requestAnimationFrame(step);
+    };
+    state.scrollMomentumRaf = requestAnimationFrame(step);
+  }
+
+  // 触控板在放大视图下自动平移视口，避免虚拟光标移出可见区域
+  function autoPanForVirtualCursor() {
+    if (state.touchMode !== "trackpad" || state.zoom <= 1.05) return;
+    const sr = stage.getBoundingClientRect();
+    const cr = virtualCursor.getBoundingClientRect();
+    if (!sr.width || !sr.height || !cr.width) return;
+    const cx = cr.left + cr.width / 2;
+    const cy = cr.top + cr.height / 2;
+    const margin = 46;
+    let changed = false;
+    if (cx < sr.left + margin) { state.panX += (sr.left + margin - cx); changed = true; }
+    else if (cx > sr.right - margin) { state.panX -= (cx - (sr.right - margin)); changed = true; }
+    if (cy < sr.top + margin) { state.panY += (sr.top + margin - cy); changed = true; }
+    else if (cy > sr.bottom - margin) { state.panY -= (cy - (sr.bottom - margin)); changed = true; }
+    if (changed) applyViewportTransform();
+  }
+
+  function finishRemoteTouchDrag(clientX, clientY) {
+    if (!touchState?.draggingRemote) return;
+    touchState.draggingRemote = false;
+    virtualCursor.classList.remove("dragging");
+    flushPendingMouseMove();
+    if (state.touchMode === "trackpad") {
+      sendMouse("up", state.cursorX, state.cursorY, { button: "left", buttons: 0 });
+    } else {
+      const pt = clientPointToNormalized(clientX, clientY);
+      if (pt) sendMouse("up", pt.nx, pt.ny, { button: "left", buttons: 0 });
+    }
+    hideGestureBadge();
+  }
+
+  function syncVisualViewportOffset() {
+    if (!state.open || isDesktopViewport()) {
+      overlay.style.setProperty("--rdp-kb-offset", "0px");
+      return;
+    }
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const kbHeight = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    overlay.style.setProperty("--rdp-kb-offset", `${kbHeight > 80 ? kbHeight : 0}px`);
+  }
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", syncVisualViewportOffset);
+    window.visualViewport.addEventListener("scroll", syncVisualViewportOffset);
   }
 
   stage.addEventListener("touchstart", (e) => {
@@ -2749,34 +2974,90 @@
     if (state.pipMode) { setPipMode(false); return; }
     if (e.target.closest("button, select, input, textarea")) return;
     closePopovers();
+    cancelScrollMomentum();
     e.preventDefault();
 
-    if (e.touches.length === 1) {
+    const now = Date.now();
+    const perfNow = performance.now();
+
+    if (e.touches.length === 1 && !touchState?.hadMultiTouch) {
       const t = e.touches[0];
+      const isDoubleWindow = (now - lastTapTime < 280) && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) < 32;
       touchState = {
-        mode: "single", startX: t.clientX, startY: t.clientY, lastX: t.clientX, lastY: t.clientY,
-        moved: false, draggingRemote: false, longPressed: false, startTime: Date.now(), longPressTimer: null,
+        mode: "single",
+        hadMultiTouch: false,
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        lastTs: perfNow,
+        moved: false,
+        pendingDoubleHold: isDoubleWindow,
+        draggingRemote: false,
+        longPressed: false,
+        startTime: now,
+        longPressTimer: null,
       };
-      if (state.touchMode === "direct") {
+      if (state.touchMode === "direct" && !isDoubleWindow) {
         touchState.longPressTimer = setTimeout(() => {
-          if (!touchState || touchState.moved) return;
+          if (!touchState || touchState.moved || touchState.hadMultiTouch) return;
           touchState.longPressed = true;
           const pt = clientPointToNormalized(t.clientX, t.clientY);
           if (pt) {
             sendMouse("click", pt.nx, pt.ny, { button: "right" });
             showTapRipple(t.clientX, t.clientY, true);
+            showGestureBadge("右键点击", 750);
             navigator.vibrate?.(20);
           }
         }, 430);
       }
     } else if (e.touches.length === 2) {
       clearLongPress();
+      if (touchState?.draggingRemote) {
+        finishRemoteTouchDrag(touchState.lastX, touchState.lastY);
+      }
       const [t1, t2] = [e.touches[0], e.touches[1]];
+      const midX = (t1.clientX + t2.clientX) / 2;
+      const midY = (t1.clientY + t2.clientY) / 2;
+      const targetPt = state.touchMode === "trackpad"
+        ? { nx: state.cursorX, ny: state.cursorY }
+        : (clientPointToNormalized(midX, midY) || { nx: 0.5, ny: 0.5 });
       touchState = {
-        mode: "pinch", startDist: Math.max(10, dist2(t1, t2)), startZoom: state.zoom,
-        startPanX: state.panX, startPanY: state.panY,
-        startMidX: (t1.clientX + t2.clientX) / 2, startMidY: (t1.clientY + t2.clientY) / 2,
-        lastMidY: (t1.clientY + t2.clientY) / 2, moved: false, startTime: Date.now(),
+        mode: "two",
+        subMode: "undecided", // undecided | scroll | pinch
+        scrollAxis: null,     // null | "y" | "x" | "free"
+        hadMultiTouch: true,
+        startDist: Math.max(10, dist2(t1, t2)),
+        startZoom: state.zoom,
+        startPanX: state.panX,
+        startPanY: state.panY,
+        startMidX: midX,
+        startMidY: midY,
+        lastMidX: midX,
+        lastMidY: midY,
+        lastTs: perfNow,
+        velX: 0,
+        velY: 0,
+        targetNx: targetPt.nx,
+        targetNy: targetPt.ny,
+        moved: false,
+        startTime: now,
+      };
+    } else if (e.touches.length >= 3) {
+      clearLongPress();
+      if (touchState?.draggingRemote) {
+        finishRemoteTouchDrag(touchState.lastX, touchState.lastY);
+      }
+      flushTouchWheel();
+      const cx = (e.touches[0].clientX + e.touches[1].clientX + e.touches[2].clientX) / 3;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+      touchState = {
+        mode: "three",
+        hadMultiTouch: true,
+        startX: cx,
+        startY: cy,
+        moved: false,
+        startTime: now,
       };
     }
   }, { passive: false });
@@ -2784,76 +3065,182 @@
   stage.addEventListener("touchmove", (e) => {
     if (!touchState || !state.open || !state.hasFrame || state.pipMode) return;
     e.preventDefault();
+    const perfNow = performance.now();
 
-    if (touchState.mode === "single" && e.touches.length === 1) {
+    if (touchState.mode === "single" && e.touches.length === 1 && !touchState.hadMultiTouch) {
       const t = e.touches[0];
-      const dxTotal = t.clientX - touchState.startX, dyTotal = t.clientY - touchState.startY;
-      const stepX = t.clientX - touchState.lastX, stepY = t.clientY - touchState.lastY;
-      touchState.lastX = t.clientX; touchState.lastY = t.clientY;
-      if (!touchState.moved && Math.hypot(dxTotal, dyTotal) > 9) { touchState.moved = true; clearLongPress(); }
+      const dxTotal = t.clientX - touchState.startX;
+      const dyTotal = t.clientY - touchState.startY;
+      const stepX = t.clientX - touchState.lastX;
+      const stepY = t.clientY - touchState.lastY;
+      const dt = Math.max(4, perfNow - (touchState.lastTs || perfNow));
+      touchState.lastX = t.clientX;
+      touchState.lastY = t.clientY;
+      touchState.lastTs = perfNow;
+
+      const moveThreshold = touchState.pendingDoubleHold ? 7 : 9;
+      if (!touchState.moved && Math.hypot(dxTotal, dyTotal) > moveThreshold) {
+        touchState.moved = true;
+        clearLongPress();
+        // 双击按住拖动（触控板模式 & 放大视图下的直点模式均可框选文字/拖窗口）
+        if (touchState.pendingDoubleHold) {
+          touchState.pendingDoubleHold = false;
+          lastTapTime = 0;
+          touchState.draggingRemote = true;
+          if (state.touchMode === "trackpad") {
+            sendMouse("down", state.cursorX, state.cursorY, { button: "left", buttons: 1 });
+            virtualCursor.classList.add("dragging");
+          } else {
+            const startPt = clientPointToNormalized(touchState.startX, touchState.startY);
+            if (startPt) sendMouse("down", startPt.nx, startPt.ny, { button: "left", buttons: 1 });
+          }
+          showGestureBadge("✋ 拖拽锁定");
+          navigator.vibrate?.(15);
+        }
+      }
       if (!touchState.moved || touchState.longPressed) return;
 
       if (state.touchMode === "trackpad") {
         const rect = canvas.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          state.cursorX = clamp(state.cursorX + (stepX * 1.35) / rect.width, 0, 1);
-          state.cursorY = clamp(state.cursorY + (stepY * 1.35) / rect.height, 0, 1);
+          // 速度自适应加速曲线：慢滑高精度微调，快滑一划跨越 4K 桌面
+          const speed = Math.hypot(stepX, stepY) / dt; // px/ms
+          const gain = 0.85 + clamp(speed * 0.95, 0, 2.15);
+          state.cursorX = clamp(state.cursorX + (stepX * gain) / rect.width, 0, 1);
+          state.cursorY = clamp(state.cursorY + (stepY * gain) / rect.height, 0, 1);
           updateVirtualCursorPos();
-          sendMouseMoveThrottled(state.cursorX, state.cursorY);
+          autoPanForVirtualCursor();
+          sendMouseMoveThrottled(state.cursorX, state.cursorY, touchState.draggingRemote ? { buttons: 1 } : {});
         }
+      } else if (touchState.draggingRemote) {
+        const pt = clientPointToNormalized(t.clientX, t.clientY);
+        if (pt) sendMouseMoveThrottled(pt.nx, pt.ny, { buttons: 1 });
       } else if (state.zoom > 1.05 || state.scaleNative) {
-        state.panX += stepX; state.panY += stepY; applyViewportTransform();
+        state.panX += stepX;
+        state.panY += stepY;
+        applyViewportTransform();
       } else {
         const pt = clientPointToNormalized(t.clientX, t.clientY);
         if (pt) {
           if (!touchState.draggingRemote) {
             const startPt = clientPointToNormalized(touchState.startX, touchState.startY) || pt;
             touchState.draggingRemote = true;
-            sendMouse("down", startPt.nx, startPt.ny, { button: "left" });
+            sendMouse("down", startPt.nx, startPt.ny, { button: "left", buttons: 1 });
           }
-          sendMouseMoveThrottled(pt.nx, pt.ny);
+          sendMouseMoveThrottled(pt.nx, pt.ny, { buttons: 1 });
         }
       }
-    } else if (touchState.mode === "pinch" && e.touches.length === 2) {
+    } else if (touchState.mode === "two" && e.touches.length === 2) {
       const [t1, t2] = [e.touches[0], e.touches[1]];
       const curDist = Math.max(10, dist2(t1, t2));
-      const midX = (t1.clientX + t2.clientX) / 2, midY = (t1.clientY + t2.clientY) / 2;
+      const midX = (t1.clientX + t2.clientX) / 2;
+      const midY = (t1.clientY + t2.clientY) / 2;
       const distRatio = curDist / touchState.startDist;
-      const midDeltaX = midX - touchState.startMidX, midDeltaY = midY - touchState.startMidY;
-      if (Math.abs(distRatio - 1) > 0.08 || Math.hypot(midDeltaX, midDeltaY) > 10) touchState.moved = true;
+      const distDelta = Math.abs(curDist - touchState.startDist);
+      const midDeltaX = midX - touchState.startMidX;
+      const midDeltaY = midY - touchState.startMidY;
+      const midMove = Math.hypot(midDeltaX, midDeltaY);
 
-      if (state.touchMode === "trackpad" && Math.abs(distRatio - 1) < 0.16) {
-        const scrollStep = touchState.lastMidY - midY;
-        touchState.lastMidY = midY;
-        if (Math.abs(scrollStep) > 3) sendMouse("wheel", state.cursorX, state.cursorY, { deltaX: 0, deltaY: scrollStep * 3.2 });
-      } else {
-        state.zoom = clamp(touchState.startZoom * distRatio, 1, 4);
-        state.panX = touchState.startPanX + midDeltaX;
-        state.panY = touchState.startPanY + midDeltaY;
-        applyViewportTransform();
+      if (Math.abs(distRatio - 1) > 0.08 || midMove > 10) touchState.moved = true;
+
+      // 智能意图锁定：区分「双指滚动」与「双指捏合缩放」，全程互不误触
+      if (touchState.subMode === "undecided") {
+        if (distDelta > 18 && distDelta > midMove * 0.72 && Math.abs(distRatio - 1) > 0.08) {
+          touchState.subMode = "pinch";
+        } else if (midMove > 10) {
+          touchState.subMode = "scroll";
+          // 首次进入滚动时立即消化起始位移，手感零死区
+          const dir = state.naturalScroll ? -1 : 1;
+          const initScale = 2.2;
+          if (Math.abs(midDeltaY) >= Math.abs(midDeltaX) * 1.35) {
+            touchState.scrollAxis = "y";
+            showGestureBadge("⇅ 双指滚动", 900);
+            queueTouchWheel(touchState.targetNx, touchState.targetNy, 0, midDeltaY * dir * initScale);
+          } else if (Math.abs(midDeltaX) >= Math.abs(midDeltaY) * 1.35) {
+            touchState.scrollAxis = "x";
+            showGestureBadge("⇄ 横向滚动", 900);
+            queueTouchWheel(touchState.targetNx, touchState.targetNy, midDeltaX * dir * initScale, 0);
+          } else {
+            touchState.scrollAxis = "free";
+            showGestureBadge("✥ 双指滚动", 900);
+            queueTouchWheel(touchState.targetNx, touchState.targetNy, midDeltaX * dir * initScale, midDeltaY * dir * initScale);
+          }
+          touchState.lastMidX = midX;
+          touchState.lastMidY = midY;
+          touchState.lastTs = perfNow;
+          return;
+        } else {
+          return;
+        }
       }
+
+      if (touchState.subMode === "scroll") {
+        const dt = Math.max(4, perfNow - (touchState.lastTs || perfNow));
+        let moveX = midX - touchState.lastMidX;
+        let moveY = midY - touchState.lastMidY;
+        touchState.lastMidX = midX;
+        touchState.lastMidY = midY;
+        touchState.lastTs = perfNow;
+
+        // 轴向防抖辅助：垂直滚动时过滤轻微左右晃动，横向滚动时过滤轻微上下晃动
+        if (touchState.scrollAxis === "y" && Math.abs(moveX) < Math.abs(moveY) * 0.45) {
+          moveX = 0;
+        } else if (touchState.scrollAxis === "x" && Math.abs(moveY) < Math.abs(moveX) * 0.45) {
+          moveY = 0;
+        }
+
+        const dir = state.naturalScroll ? -1 : 1;
+        const scrollGain = 2.45;
+        const nx = state.touchMode === "trackpad" ? state.cursorX : touchState.targetNx;
+        const ny = state.touchMode === "trackpad" ? state.cursorY : touchState.targetNy;
+        if (Math.abs(moveX) > 0.3 || Math.abs(moveY) > 0.3) {
+          queueTouchWheel(nx, ny, moveX * dir * scrollGain, moveY * dir * scrollGain);
+          const instVx = moveX / dt;
+          const instVy = moveY / dt;
+          touchState.velX = touchState.velX * 0.35 + instVx * 0.65;
+          touchState.velY = touchState.velY * 0.35 + instVy * 0.65;
+        }
+      } else if (touchState.subMode === "pinch") {
+        const rawZoom = clamp(touchState.startZoom * distRatio, 1, 4);
+        const nextZoom = rawZoom <= 1.03 ? 1 : rawZoom;
+        const sr = stage.getBoundingClientRect();
+        const focusX = touchState.startMidX - (sr.left + sr.width / 2);
+        const focusY = touchState.startMidY - (sr.top + sr.height / 2);
+        const zoomFactor = nextZoom / Math.max(0.01, touchState.startZoom);
+        state.zoom = nextZoom;
+        state.panX = focusX - (focusX - touchState.startPanX) * zoomFactor + midDeltaX;
+        state.panY = focusY - (focusY - touchState.startPanY) * zoomFactor + midDeltaY;
+        applyViewportTransform();
+        showGestureBadge(`缩放 ${Math.round(state.zoom * 100)}%`, 900);
+      }
+    } else if (touchState.mode === "three" && e.touches.length >= 3) {
+      const cx = (e.touches[0].clientX + e.touches[1].clientX + e.touches[2].clientX) / 3;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+      if (Math.hypot(cx - touchState.startX, cy - touchState.startY) > 18) touchState.moved = true;
     }
   }, { passive: false });
 
   stage.addEventListener("touchend", (e) => {
     if (!touchState || !state.open || !state.hasFrame || state.pipMode) return;
     clearLongPress();
-    if (touchState.mode === "single") {
+
+    if (touchState.mode === "single" && !touchState.hadMultiTouch && e.touches.length === 0) {
       if (touchState.draggingRemote) {
-        const pt = clientPointToNormalized(touchState.lastX, touchState.lastY);
-        if (pt) sendMouse("up", pt.nx, pt.ny, { button: "left" });
+        finishRemoteTouchDrag(touchState.lastX, touchState.lastY);
       } else if (!touchState.moved && !touchState.longPressed) {
         const now = Date.now();
-        const isDouble = (now - lastTapTime < 280) && Math.hypot(touchState.startX - lastTapX, touchState.startY - lastTapY) < 28;
+        const isDouble = touchState.pendingDoubleHold || ((now - lastTapTime < 280) && Math.hypot(touchState.startX - lastTapX, touchState.startY - lastTapY) < 32);
         lastTapTime = isDouble ? 0 : now;
-        lastTapX = touchState.startX; lastTapY = touchState.startY;
+        lastTapX = touchState.startX;
+        lastTapY = touchState.startY;
         if (state.touchMode === "trackpad") {
           sendMouse(isDouble ? "dblclick" : "click", state.cursorX, state.cursorY, { button: "left" });
         } else {
           const pt = clientPointToNormalized(touchState.startX, touchState.startY);
           if (pt) {
             if (state.rightClickArmed) {
-              state.rightClickArmed = false; syncTouchModeUI();
+              state.rightClickArmed = false;
+              syncTouchModeUI();
               sendMouse("click", pt.nx, pt.ny, { button: "right" });
               showTapRipple(touchState.startX, touchState.startY, true);
             } else {
@@ -2863,18 +3250,60 @@
           }
         }
       }
-    } else if (touchState.mode === "pinch" && !touchState.moved && Date.now() - touchState.startTime < 260) {
-      if (state.touchMode === "trackpad") {
-        sendMouse("click", state.cursorX, state.cursorY, { button: "right" });
-      } else {
-        const pt = clientPointToNormalized(touchState.startMidX, touchState.startMidY);
-        if (pt) { sendMouse("click", pt.nx, pt.ny, { button: "right" }); showTapRipple(touchState.startMidX, touchState.startMidY, true); }
+    } else if (touchState.mode === "two") {
+      if (touchState.subMode === "scroll" && e.touches.length < 2 && !touchState.momentumStarted) {
+        touchState.momentumStarted = true;
+        flushTouchWheel();
+        // 快速甩动松手后延续柔和惯性滚动
+        const recentlyMoved = (performance.now() - (touchState.lastTs || 0)) < 90;
+        const speed = Math.hypot(touchState.velX || 0, touchState.velY || 0);
+        if (recentlyMoved && speed > 0.22) {
+          const dir = state.naturalScroll ? -1 : 1;
+          const nx = state.touchMode === "trackpad" ? state.cursorX : touchState.targetNx;
+          const ny = state.touchMode === "trackpad" ? state.cursorY : touchState.targetNy;
+          startScrollMomentum(nx, ny, touchState.velX * 16.67 * dir * 2.1, touchState.velY * 16.67 * dir * 2.1);
+        }
+      } else if (touchState.subMode === "undecided" && !touchState.moved && Date.now() - touchState.startTime < 280 && e.touches.length === 0) {
+        // 双指轻点 = 右键点击
+        if (state.touchMode === "trackpad") {
+          sendMouse("click", state.cursorX, state.cursorY, { button: "right" });
+        } else {
+          const pt = clientPointToNormalized(touchState.startMidX, touchState.startMidY);
+          if (pt) {
+            sendMouse("click", pt.nx, pt.ny, { button: "right" });
+            showTapRipple(touchState.startMidX, touchState.startMidY, true);
+          }
+        }
+        showGestureBadge("右键点击", 750);
+        navigator.vibrate?.(15);
       }
+    } else if (touchState.mode === "three" && !touchState.moved && Date.now() - touchState.startTime < 320 && e.touches.length === 0) {
+      // 三指轻点 = 展开已收起的工具栏，或快捷切换完整虚拟键盘
+      if (state.hudCollapsed) {
+        state.hudCollapsed = false;
+        syncHudCollapseUI();
+        showGestureBadge("已展开工具栏", 950);
+      } else {
+        vkbdToggleBtn.click();
+        showGestureBadge(vkbdPanel.classList.contains("hidden") ? "⌨ 已收起键盘" : "⌨ 已展开键盘", 950);
+      }
+      navigator.vibrate?.(12);
     }
-    if (e.touches.length === 0) touchState = null;
+
+    if (e.touches.length === 0) {
+      touchState = null;
+    }
   }, { passive: false });
 
-  stage.addEventListener("touchcancel", () => { clearLongPress(); touchState = null; });
+  stage.addEventListener("touchcancel", () => {
+    clearLongPress();
+    cancelScrollMomentum();
+    flushTouchWheel();
+    if (touchState?.draggingRemote) {
+      finishRemoteTouchDrag(touchState.lastX, touchState.lastY);
+    }
+    touchState = null;
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (!state.open) return;

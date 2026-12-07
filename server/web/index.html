@@ -393,6 +393,9 @@
       <!-- 缩放还原悬浮胶囊 -->
       <button id="rdp-reset-zoom-btn" class="rdp-float-chip hidden" type="button">还原 100%</button>
 
+      <!-- 手机端手势实时反馈徽章（双指滚动 / 拖拽锁定 / 缩放比例） -->
+      <div id="rdp-gesture-badge" class="rdp-gesture-badge hidden" aria-live="polite"></div>
+
       <!-- 隐私黑屏运行中轻量标识 -->
       <div id="rdp-privacy-badge" class="rdp-privacy-badge hidden">
         <span>🛡️ 远端物理屏已黑屏防窥</span>
@@ -520,6 +523,7 @@
             <button id="rdp-codec-h264" class="rdp-btn" type="button">H.264 硬件流</button>
             <button id="rdp-codec-jpeg" class="rdp-btn" type="button">JPEG 脏瓦片</button>
             <button id="rdp-p2p-retry" class="rdp-btn" type="button">⚡ 重试 P2P 打洞</button>
+            <button id="rdp-scroll-dir-btn" class="rdp-btn" type="button" title="切换手机端双指滚动方向（自然滚动 / 传统滚动）">双指滚动：自然</button>
             <button id="rdp-keymap-btn" class="rdp-btn desktop-only hidden" type="button" title="用 Windows 键盘控制 Mac 时，将左 Ctrl 自动映射为 Mac Command (⌘)">⌘/Ctrl 映射：开</button>
             <button id="rdp-pop-scale-btn" class="rdp-btn desktop-only" type="button" title="切换自适应铺满 / 1:1 原始像素">画面：自适应</button>
             <button id="rdp-pop-pause-btn" class="rdp-btn desktop-only" type="button" title="暂停/恢复视频流（暂停时 0 流量）">暂停画面</button>
@@ -594,6 +598,9 @@
         <button id="rdp-text-enter-btn" class="rdp-btn" type="button">回车</button>
         <button id="rdp-text-close-btn" class="rdp-mini-x" type="button" aria-label="收起">✕</button>
       </div>
+
+      <!-- 手机端横向可滑快捷指令条（面板展开时自动让位） -->
+      <div id="rdp-mobile-quick-strip" class="rdp-mobile-quick-strip" aria-label="移动端常用快捷键"></div>
 
       <!-- 主胶囊条 -->
       <div class="rdp-glass-pill rdp-bottom-pill">
