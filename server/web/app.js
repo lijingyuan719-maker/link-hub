@@ -1001,6 +1001,7 @@
     $("pill-dir-text").textContent = dir ? shortDir(dir) : "选择项目目录";
     $("pill-dir").title = dir || "点击浏览目标电脑上的项目文件夹";
     probeProjectAgentRule(false);
+    probeProjectSkills(false);
 
     const m = activeModel();
     const { family, effort } = findModelFamilyAndEffort(m);
@@ -1879,6 +1880,124 @@
 
   function closeAgentMdModal() {
     $("agent-md-modal")?.classList.add("hidden");
+  }
+
+  let skillsLastKey = "";
+  let skillsReqSeq = 0;
+  let skillsIndexData = null;
+
+  function renderProjectSkillsBadge() {
+    const btn = $("pill-skills");
+    const txt = $("pill-skills-text");
+    if (!btn || !txt) return;
+    const data = skillsIndexData;
+    const list = (data && Array.isArray(data.skills)) ? data.skills : [];
+    if (data && data.key === skillsLastKey && list.length > 0) {
+      const isMobile = window.innerWidth <= 768;
+      txt.textContent = isMobile ? `${list.length}` : `Skills · ${list.length}`;
+      const projCount = list.filter((s) => s.scope === "project").length;
+      btn.title = `已索引 ${list.length} 个 Skill（项目级 ${projCount} · 全局 ${list.length - projCount}），发消息时渐进式按需注入 · 点击查看或调用`;
+      btn.classList.remove("hidden");
+    } else {
+      btn.classList.add("hidden");
+    }
+  }
+
+  function renderSkillsModal() {
+    const body = $("skills-modal-body");
+    const badge = $("skills-count-badge");
+    const titleEl = $("skills-modal-title");
+    if (!body) return;
+    const data = skillsIndexData;
+    const all = (data && Array.isArray(data.skills)) ? data.skills : [];
+    const q = ($("skills-search")?.value || "").trim().toLowerCase();
+    const filtered = q
+      ? all.filter((s) => (s.name || "").toLowerCase().includes(q) || (s.description || "").toLowerCase().includes(q))
+      : all;
+    const node = findNode(activeNodeId());
+    if (titleEl) titleEl.textContent = `${node.name || node.id} · 可用 Skill 索引`;
+    if (badge) badge.textContent = `共 ${all.length} 个 · 渐进式按需加载`;
+
+    if (!filtered.length) {
+      body.innerHTML = `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">${all.length ? "没有匹配的 Skill" : "当前目标电脑尚未检测到 Skill 目录"}</div>`;
+      return;
+    }
+
+    const renderGroup = (label, items) => {
+      if (!items.length) return "";
+      const cards = items.map((s) => {
+        const isProj = s.scope === "project";
+        return `
+          <button type="button" class="skill-card" data-skill-name="${esc(s.name)}" data-skill-path="${esc(s.skillPath)}">
+            <div class="skill-card-head">
+              <span class="skill-card-name">${esc(s.name)}</span>
+              <span class="skill-card-tag ${isProj ? "project" : ""}">${isProj ? "项目级" : "本机全局"}</span>
+            </div>
+            <div class="skill-card-desc">${esc(s.description || "")}</div>
+            <div class="skill-card-path" title="${esc(s.skillPath || "")}">${esc(s.skillPath || "")}</div>
+          </button>
+        `;
+      }).join("");
+      return `<div><div class="skills-group-title">${esc(label)} (${items.length})</div><div class="skills-grid">${cards}</div></div>`;
+    };
+
+    const projSkills = filtered.filter((s) => s.scope === "project");
+    const globalSkills = filtered.filter((s) => s.scope !== "project");
+    body.innerHTML = renderGroup("项目级 Skill", projSkills) + renderGroup("本机全局 Skill", globalSkills);
+  }
+
+  function probeProjectSkills(force = false) {
+    if (!state.authenticated) return;
+    const nodeId = activeNodeId();
+    const dir = (activeProjectDir() || "").trim();
+    const key = `${nodeId}|${dir}`;
+    if (!nodeId) {
+      skillsLastKey = "";
+      skillsIndexData = null;
+      renderProjectSkillsBadge();
+      return;
+    }
+    if (!force && key === skillsLastKey) {
+      renderProjectSkillsBadge();
+      return;
+    }
+    skillsLastKey = key;
+    if (!force && (!skillsIndexData || skillsIndexData.key !== key)) {
+      skillsIndexData = null;
+      renderProjectSkillsBadge();
+    }
+    const seq = ++skillsReqSeq;
+    const refQ = force ? "&refresh=1" : "";
+    api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/skills?dir=${encodeURIComponent(dir)}${refQ}`, { timeoutMs: 10000 })
+      .then((r) => {
+        if (seq !== skillsReqSeq || key !== skillsLastKey) return;
+        skillsIndexData = { ...r, key };
+        renderProjectSkillsBadge();
+        if (!$("skills-modal")?.classList.contains("hidden")) {
+          renderSkillsModal();
+        }
+      })
+      .catch(() => {
+        if (seq !== skillsReqSeq) return;
+        skillsIndexData = null;
+        renderProjectSkillsBadge();
+      });
+  }
+
+  function openSkillsModal() {
+    closeMenus();
+    closeMobileDrawer();
+    const modal = $("skills-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    const inp = $("skills-search");
+    if (inp) inp.value = "";
+    renderSkillsModal();
+    setTimeout(() => inp?.focus(), 40);
+  }
+
+  function closeSkillsModal() {
+    $("skills-modal")?.classList.add("hidden");
   }
 
   function loadNodes() {
@@ -3260,6 +3379,10 @@
       closeAgentMdModal();
       return true;
     }
+    if ($("skills-modal") && !$("skills-modal").classList.contains("hidden")) {
+      closeSkillsModal();
+      return true;
+    }
     if (!$("dir-modal").classList.contains("hidden")) {
       closeDirModal();
       return true;
@@ -3380,6 +3503,40 @@
   }
   if ($("agent-md-refresh-btn")) {
     $("agent-md-refresh-btn").addEventListener("click", () => probeProjectAgentRule(true));
+  }
+
+  if ($("pill-skills")) {
+    $("pill-skills").addEventListener("click", openSkillsModal);
+  }
+  if ($("skills-modal-close")) {
+    $("skills-modal-close").addEventListener("click", closeSkillsModal);
+  }
+  if ($("skills-modal")) {
+    $("skills-modal").addEventListener("click", (e) => {
+      if (e.target === $("skills-modal")) closeSkillsModal();
+    });
+  }
+  if ($("skills-refresh-btn")) {
+    $("skills-refresh-btn").addEventListener("click", () => probeProjectSkills(true));
+  }
+  if ($("skills-search")) {
+    $("skills-search").addEventListener("input", renderSkillsModal);
+  }
+  if ($("skills-modal-body")) {
+    $("skills-modal-body").addEventListener("click", (e) => {
+      const card = e.target.closest("[data-skill-name]");
+      if (!card) return;
+      const sName = card.dataset.skillName || "";
+      const sPath = card.dataset.skillPath || "";
+      closeSkillsModal();
+      const inp = $("composer-input");
+      if (inp && sName) {
+        const prefix = `请按 ${sName} skill（${sPath}）处理：`;
+        inp.value = inp.value ? `${prefix}\n${inp.value}` : prefix;
+        inp.dispatchEvent(new Event("input"));
+        inp.focus();
+      }
+    });
   }
 
   $("session-list").addEventListener("click", async (e) => {

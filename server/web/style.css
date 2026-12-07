@@ -728,6 +728,114 @@ body.native-desktop .sidebar-head .new-chat-btn {
   word-break: break-word;
 }
 
+.pill-skills {
+  color: #8b5cf6;
+  border-color: rgba(139, 92, 246, 0.34);
+  background: rgba(139, 92, 246, 0.09);
+  font-size: 12px;
+  font-weight: 550;
+  gap: 5px;
+  padding: 0 9px;
+}
+.pill-skills:hover {
+  background: rgba(139, 92, 246, 0.17);
+  border-color: rgba(139, 92, 246, 0.55);
+}
+.skills-svg { width: 13px; height: 13px; color: #8b5cf6; flex-shrink: 0; }
+.skills-modal-card { max-width: 740px; width: min(92vw, 740px); }
+.skills-search-wrap { padding: 0 18px 10px; }
+.skills-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.skills-search-input:focus { border-color: #8b5cf6; }
+.skills-modal-body {
+  padding: 0 18px 18px;
+  max-height: min(60vh, 520px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.skills-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-bottom: 6px;
+}
+.skills-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 8px;
+}
+.skill-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.14s, background 0.14s, transform 0.1s;
+}
+.skill-card:hover {
+  border-color: rgba(139, 92, 246, 0.55);
+  background: rgba(139, 92, 246, 0.08);
+}
+.skill-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.skill-card-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.skill-card-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.16);
+  color: #a78bfa;
+  flex-shrink: 0;
+}
+.skill-card-tag.project {
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+}
+.skill-card-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.skill-card-path {
+  font-size: 11px;
+  color: var(--text-light);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dot {
   width: 7px;
   height: 7px;

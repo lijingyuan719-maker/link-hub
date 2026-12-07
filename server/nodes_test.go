@@ -97,3 +97,29 @@ func TestReadProjectAgentMD_RDPAndMCPFallback(t *testing.T) {
 		t.Fatalf("MCP 回退读取异常: %+v", r2)
 	}
 }
+
+func TestParseSkillFrontmatterAndLocalSkills(t *testing.T) {
+	raw := "---\nname: wiki-worklog\ndescription: >-\n  记录和检索跨项目的\n  长期工作记录。\n---\n# Body\n"
+	name, desc := parseSkillFrontmatter(raw, "fallback")
+	if name != "wiki-worklog" || desc != "记录和检索跨项目的 长期工作记录。" {
+		t.Fatalf("frontmatter 解析异常: name=%q desc=%q", name, desc)
+	}
+
+	tmp := t.TempDir()
+	projSkill := filepath.Join(tmp, ".agents", "skills", "demo-skill")
+	_ = os.MkdirAll(projSkill, 0755)
+	_ = os.WriteFile(filepath.Join(projSkill, "SKILL.md"), []byte("---\nname: demo-skill\ndescription: 本地测试技能\n---\n正文"), 0644)
+
+	nm := NewNodeManager("", "", filepath.Join(tmp, "fav.json"))
+	idx := nm.ReadProjectSkills(context.Background(), "cloud", tmp, true)
+	found := false
+	for _, sk := range idx.Skills {
+		if sk.Name == "demo-skill" && sk.Scope == "project" && sk.Description == "本地测试技能" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("未扫描到项目级本地 Skill: %+v", idx.Skills)
+	}
+}

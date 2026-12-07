@@ -445,13 +445,31 @@ func (a *OpenCodeAdapter) SendPrompt(ctx context.Context, id, text string, model
 	}
 	ctxLines = append(ctxLines, "硬性规则: 禁止扫描 OneDrive/iCloud/CloudStorage 云盘占位目录；禁止静默兜底。")
 
-	// 自动探测并注入目标项目目录下的 AGENTS.md / Agent.md
-	if strings.TrimSpace(sess.ProjectDir) != "" && (targetStatus == nil || targetStatus.Online) {
-		rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		rule := a.nodes.ReadProjectAgentMD(rctx, sess.NodeID, sess.ProjectDir)
-		rcancel()
-		if rule.Found {
-			ctxLines = append(ctxLines, fmt.Sprintf("目录级 Agent 规则（已自动从 %s 注入，请严格遵守）:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>", rule.FilePath, rule.FilePath, rule.Content))
+	// 自动探测并注入目标项目目录下的 AGENTS.md / Agent.md 与可用 Skill 渐进式索引
+	if targetStatus == nil || targetStatus.Online {
+		if strings.TrimSpace(sess.ProjectDir) != "" {
+			rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			rule := a.nodes.ReadProjectAgentMD(rctx, sess.NodeID, sess.ProjectDir)
+			rcancel()
+			if rule.Found {
+				ctxLines = append(ctxLines, fmt.Sprintf("目录级 Agent 规则（已自动从 %s 注入，请严格遵守）:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>", rule.FilePath, rule.FilePath, rule.Content))
+			}
+		}
+		sctx, scancel := context.WithTimeout(ctx, 4000*time.Millisecond)
+		sidx := a.nodes.ReadProjectSkills(sctx, sess.NodeID, sess.ProjectDir, false)
+		scancel()
+		if len(sidx.Skills) > 0 {
+			var sb strings.Builder
+			sb.WriteString(fmt.Sprintf("可用远程 Skill 索引（按需通过目标电脑读取 SKILL.md 并在目标电脑执行）:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", sess.NodeID, len(sidx.Skills)))
+			for _, sk := range sidx.Skills {
+				tag := "全局"
+				if sk.Scope == "project" {
+					tag = "项目"
+				}
+				sb.WriteString(fmt.Sprintf("- [%s] %s: %s (路径: %s)\n", tag, sk.Name, sk.Description, sk.SkillPath))
+			}
+			sb.WriteString("</REMOTE_SKILLS>")
+			ctxLines = append(ctxLines, sb.String())
 		}
 	}
 

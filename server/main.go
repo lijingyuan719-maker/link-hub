@@ -298,6 +298,18 @@ func main() {
 		rule := nodes.ReadProjectAgentMD(r.Context(), nodeID, reqDir)
 		writeJSON(w, http.StatusOK, rule)
 	}))
+	mux.HandleFunc("GET /hub/api/nodes/{id}/skills", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		reqDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+		if reqDir == "" {
+			if cfg, ok := nodes.FindNode(nodeID); ok {
+				reqDir = cfg.DefaultDir
+			}
+		}
+		refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+		idx := nodes.ReadProjectSkills(r.Context(), nodeID, reqDir, refresh)
+		writeJSON(w, http.StatusOK, idx)
+	}))
 
 	// 常用项目收藏
 	mux.HandleFunc("GET /hub/api/favorites", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {

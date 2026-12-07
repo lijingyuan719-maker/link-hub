@@ -97,10 +97,12 @@ func (w *agyWorker) stderrText() string {
 
 type agySessionRecord struct {
 	HubSession
-	AGYConversationID  string       `json:"agyConversationId,omitempty"`
-	InjectedAgentKey   string       `json:"injectedAgentKey,omitempty"`
-	InjectedAgentTurns int          `json:"injectedAgentTurns,omitempty"`
-	Messages           []HubMessage `json:"messages"`
+	AGYConversationID   string       `json:"agyConversationId,omitempty"`
+	InjectedAgentKey    string       `json:"injectedAgentKey,omitempty"`
+	InjectedAgentTurns  int          `json:"injectedAgentTurns,omitempty"`
+	InjectedSkillsKey   string       `json:"injectedSkillsKey,omitempty"`
+	InjectedSkillsTurns int          `json:"injectedSkillsTurns,omitempty"`
+	Messages            []HubMessage `json:"messages"`
 }
 
 // NewAGYAdapter 初始化 AGY 适配器并从 <chatsDir>/<电脑>/<项目>/<sessionID>.json 加载纯文本会话
@@ -440,7 +442,14 @@ func (a *AGYAdapter) GetMessages(ctx context.Context, id string) ([]HubMessage, 
 	return out, nil
 }
 
-func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, prevAgentKey string, prevAgentTurns int) (string, string, int) {
+type promptInjectState struct {
+	agentKey    string
+	agentTurns  int
+	skillsKey   string
+	skillsTurns int
+}
+
+func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir string, prev promptInjectState) (string, promptInjectState) {
 	var nodeInfo NodeStatus
 	for _, st := range a.nodes.ProbeAll(ctx) {
 		if st.ID == nodeID {
@@ -478,34 +487,87 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, 
 		b.WriteString("[约束]: 维护腾讯云 Linux 本机时工作目录请使用 /opt/remote-agent-hub/workspace（如为迁移会话，执行命令前请显式使用腾讯云真实路径或 cd /opt/remote-agent-hub/workspace）。\n")
 	}
 
-	// 自动映射注入目标工作目录下的 AGENTS.md / Agent.md（同目录且内容哈希未变时采用轻量引用，目录切换或文件修改后自动全量更新）
-	nextAgentKey := prevAgentKey
-	nextAgentTurns := prevAgentTurns
+	// 并行探测目标工作目录的 AGENTS.md/Agent.md 与可用 Skill 渐进式索引
+	next := prev
 	sameAsHubRoot := !nodeInfo.HasLocalMCP && strings.TrimSpace(projectDir) != "" &&
 		filepath.Clean(projectDir) == filepath.Clean(a.workspaceDir)
-	if !sameAsHubRoot && strings.TrimSpace(projectDir) != "" && (!nodeInfo.HasLocalMCP || nodeInfo.Online) {
-		rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		rule := a.nodes.ReadProjectAgentMD(rctx, nodeID, projectDir)
-		rcancel()
+	nodeReachable := !nodeInfo.HasLocalMCP || nodeInfo.Online
+
+	var rule ProjectAgentRule
+	var skillIdx ProjectSkillIndex
+	if nodeReachable {
+		var wg sync.WaitGroup
+		if !sameAsHubRoot && strings.TrimSpace(projectDir) != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rctx, rcancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+				defer rcancel()
+				rule = a.nodes.ReadProjectAgentMD(rctx, nodeID, projectDir)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sctx, scancel := context.WithTimeout(ctx, 4000*time.Millisecond)
+			defer scancel()
+			skillIdx = a.nodes.ReadProjectSkills(sctx, nodeID, projectDir, false)
+		}()
+		wg.Wait()
+	}
+
+	if !sameAsHubRoot && strings.TrimSpace(projectDir) != "" && nodeReachable {
 		if rule.Found {
 			curKey := fmt.Sprintf("%s|%s|%s|%s", nodeID, strings.TrimSpace(projectDir), rule.FilePath, rule.Hash)
-			if curKey != prevAgentKey || prevAgentTurns >= 15 {
+			if curKey != prev.agentKey || prev.agentTurns >= 15 {
 				b.WriteString(fmt.Sprintf("\n[目录级 Agent 规则（已自动从目标目录 %s 映射注入，必须严格遵守）]:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>\n", rule.FilePath, rule.FilePath, rule.Content))
-				nextAgentKey = curKey
-				nextAgentTurns = 0
+				next.agentKey = curKey
+				next.agentTurns = 0
 			} else {
 				b.WriteString(fmt.Sprintf("[目录级 Agent 规则]: 已自动映射 %s（内容未变动，继续沿用上文已注入的项目规则）\n", rule.FilePath))
-				nextAgentKey = prevAgentKey
-				nextAgentTurns = prevAgentTurns + 1
+				next.agentKey = prev.agentKey
+				next.agentTurns = prev.agentTurns + 1
 			}
 		} else {
-			nextAgentKey = ""
-			nextAgentTurns = 0
+			next.agentKey = ""
+			next.agentTurns = 0
+		}
+	}
+
+	if nodeReachable {
+		if len(skillIdx.Skills) > 0 {
+			curSkillsKey := fmt.Sprintf("%s|%s|%s", nodeID, strings.TrimSpace(projectDir), skillIdx.Hash)
+			if curSkillsKey != prev.skillsKey || prev.skillsTurns >= 15 {
+				toolHint := "本机工具"
+				if nodeID == "mac" {
+					toolHint = "mac_desktop"
+				} else if nodeID == "win" {
+					toolHint = "win_desktop"
+				}
+				b.WriteString(fmt.Sprintf("\n[目标电脑可用 Skill 索引（渐进式按需加载；仅当任务相关时通过 %s 读取对应 SKILL.md 全文并在目标电脑执行其脚本）]:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", toolHint, nodeID, len(skillIdx.Skills)))
+				for _, sk := range skillIdx.Skills {
+					tag := "全局"
+					if sk.Scope == "project" {
+						tag = "项目"
+					}
+					b.WriteString(fmt.Sprintf("- [%s] %s: %s (路径: %s)\n", tag, sk.Name, sk.Description, sk.SkillPath))
+				}
+				b.WriteString("</REMOTE_SKILLS>\n")
+				next.skillsKey = curSkillsKey
+				next.skillsTurns = 0
+			} else {
+				b.WriteString(fmt.Sprintf("[目标电脑可用 Skill 索引]: 已自动索引 %d 个 Skill（索引未变动，按需从目标机读取对应 SKILL.md）\n", len(skillIdx.Skills)))
+				next.skillsKey = prev.skillsKey
+				next.skillsTurns = prev.skillsTurns + 1
+			}
+		} else {
+			next.skillsKey = ""
+			next.skillsTurns = 0
 		}
 	}
 
 	b.WriteString("\n[用户请求]:\n")
-	return b.String(), nextAgentKey, nextAgentTurns
+	return b.String(), next
 }
 
 func (a *AGYAdapter) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
@@ -597,8 +659,12 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
 	useModel := rec.Model
-	prevAgentKey := rec.InjectedAgentKey
-	prevAgentTurns := rec.InjectedAgentTurns
+	prevInject := promptInjectState{
+		agentKey:    rec.InjectedAgentKey,
+		agentTurns:  rec.InjectedAgentTurns,
+		skillsKey:   rec.InjectedSkillsKey,
+		skillsTurns: rec.InjectedSkillsTurns,
+	}
 	convID := rec.AGYConversationID
 	if err := a.saveLocked(rec); err != nil {
 		rec.Busy = false
@@ -642,12 +708,14 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
 	}
 
-	prefix, nextAgentKey, nextAgentTurns := a.buildPromptPrefix(ctx, nodeID, projectDir, prevAgentKey, prevAgentTurns)
-	if nextAgentKey != prevAgentKey || nextAgentTurns != prevAgentTurns {
+	prefix, nextInject := a.buildPromptPrefix(ctx, nodeID, projectDir, prevInject)
+	if nextInject != prevInject {
 		a.mu.Lock()
 		if cur, ok := a.sessions[id]; ok {
-			cur.InjectedAgentKey = nextAgentKey
-			cur.InjectedAgentTurns = nextAgentTurns
+			cur.InjectedAgentKey = nextInject.agentKey
+			cur.InjectedAgentTurns = nextInject.agentTurns
+			cur.InjectedSkillsKey = nextInject.skillsKey
+			cur.InjectedSkillsTurns = nextInject.skillsTurns
 			_ = a.saveLocked(cur)
 		}
 		a.mu.Unlock()

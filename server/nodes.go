@@ -57,12 +57,14 @@ type FavoriteProject struct {
 	Label      string `json:"label"`
 }
 
-// NodeManager 管理所有受控机器、目录浏览和常用项目收藏
+// NodeManager 管理所有受控机器、目录浏览、项目规则/Skill 索引和常用项目收藏
 type NodeManager struct {
-	nodes    []NodeConfig
-	favPath  string
-	favMu    sync.Mutex
-	httpCli  *http.Client
+	nodes        []NodeConfig
+	favPath      string
+	favMu        sync.Mutex
+	httpCli      *http.Client
+	skillCacheMu sync.Mutex
+	skillCache   map[string]ProjectSkillIndex
 }
 
 func envDefault(key, def string) string {
@@ -107,8 +109,9 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				SupportsRDP: false,
 			},
 		},
-		favPath: favPath,
-		httpCli: &http.Client{Timeout: 8 * time.Second},
+		favPath:    favPath,
+		httpCli:    &http.Client{Timeout: 8 * time.Second},
+		skillCache: make(map[string]ProjectSkillIndex),
 	}
 }
 
@@ -570,6 +573,527 @@ func (m *NodeManager) readAgentMDViaMCP(ctx context.Context, cfg NodeConfig, dir
 	}
 	clean := stripDesktopCommanderHeader(rawFile)
 	return finalizeAgentRule(cfg.ID, dir, bestName, fullPath, "mcp", []byte(clean))
+}
+
+// ProjectSkillItem 表示目标电脑上可按需调用的一个 Skill 索引条目（渐进式披露：只含元信息与目标机真实路径）
+type ProjectSkillItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	SkillPath   string `json:"skillPath"`
+	Scope       string `json:"scope"`  // project | global
+	Source      string `json:"source"` // local | rdp | mcp
+}
+
+// ProjectSkillIndex 表示目标电脑 + 指定工作目录下的全部可用 Skill 索引
+type ProjectSkillIndex struct {
+	NodeID   string             `json:"nodeId"`
+	Dir      string             `json:"dir"`
+	Hash     string             `json:"hash,omitempty"`
+	Source   string             `json:"source,omitempty"`
+	Skills   []ProjectSkillItem `json:"skills"`
+	Error    string             `json:"error,omitempty"`
+	CachedAt int64              `json:"cachedAt,omitempty"`
+}
+
+const (
+	skillCacheTTL    = 90 * time.Second
+	maxSkillHeadRead = 4096
+	maxSkillDescRune = 200
+)
+
+func trimSkillScalar(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = s[1 : len(s)-1]
+	}
+	return strings.TrimSpace(s)
+}
+
+func truncateRunes(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	rs := []rune(s)
+	if len(rs) <= maxLen {
+		return s
+	}
+	return strings.TrimSpace(string(rs[:maxLen])) + "…"
+}
+
+// parseSkillFrontmatter 解析 SKILL.md 顶部的 YAML frontmatter（支持单行与 >-/| 多行折行描述）
+func parseSkillFrontmatter(raw, fallbackName string) (string, string) {
+	raw = strings.TrimPrefix(raw, "\uFEFF")
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(raw, "\n")
+
+	name := strings.TrimSpace(fallbackName)
+	desc := ""
+	bodyStart := 0
+
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		endIdx := -1
+		for i := 1; i < len(lines); i++ {
+			t := strings.TrimSpace(lines[i])
+			if t == "---" || t == "..." {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx > 0 {
+			bodyStart = endIdx + 1
+			for i := 1; i < endIdx; i++ {
+				ln := lines[i]
+				trim := strings.TrimSpace(ln)
+				if trim == "" || strings.HasPrefix(trim, "#") {
+					continue
+				}
+				colon := strings.IndexByte(ln, ':')
+				if colon <= 0 || ln[0] == ' ' || ln[0] == '\t' {
+					continue
+				}
+				k := strings.ToLower(strings.TrimSpace(ln[:colon]))
+				v := strings.TrimSpace(ln[colon+1:])
+				if k == "name" && v != "" {
+					if parsed := trimSkillScalar(v); parsed != "" {
+						name = parsed
+					}
+				} else if k == "description" {
+					if v == ">" || v == ">-" || v == "|" || v == "|-" || v == "" {
+						var block []string
+						for j := i + 1; j < endIdx; j++ {
+							sub := lines[j]
+							if strings.TrimSpace(sub) == "" {
+								continue
+							}
+							if sub[0] == ' ' || sub[0] == '\t' {
+								block = append(block, strings.TrimSpace(sub))
+								i = j
+							} else {
+								break
+							}
+						}
+						desc = strings.Join(block, " ")
+					} else {
+						desc = trimSkillScalar(v)
+					}
+				}
+			}
+		}
+	}
+
+	// 若 frontmatter 未提供 description，从正文提取首个非标题段落
+	if desc == "" {
+		for i := bodyStart; i < len(lines); i++ {
+			t := strings.TrimSpace(lines[i])
+			if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "---") || strings.HasPrefix(t, "```") {
+				continue
+			}
+			desc = t
+			break
+		}
+	}
+	if desc == "" {
+		desc = "按需读取 SKILL.md 获取使用说明"
+	}
+	return name, truncateRunes(desc, maxSkillDescRune)
+}
+
+func deriveNodeHomeDir(cfg NodeConfig, projectDir string) string {
+	if !cfg.HasLocalMCP {
+		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+			return h
+		}
+		return "/root"
+	}
+	candidates := []string{cfg.DefaultDir, projectDir}
+	if cfg.OS == "windows" {
+		for _, raw := range candidates {
+			norm := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(raw), "/", "\\"), "\\")
+			parts := strings.Split(norm, "\\")
+			if len(parts) >= 3 && strings.EqualFold(parts[1], "Users") && parts[2] != "" {
+				return parts[0] + "\\" + parts[1] + "\\" + parts[2]
+			}
+		}
+		return strings.TrimSpace(cfg.DefaultDir)
+	}
+	for _, raw := range candidates {
+		norm := strings.TrimRight(strings.TrimSpace(raw), "/")
+		parts := strings.Split(norm, "/")
+		if len(parts) >= 3 && parts[1] == "Users" && parts[2] != "" {
+			return "/Users/" + parts[2]
+		}
+		if len(parts) >= 3 && parts[1] == "home" && parts[2] != "" {
+			return "/home/" + parts[2]
+		}
+	}
+	return strings.TrimSpace(cfg.DefaultDir)
+}
+
+type skillRootSpec struct {
+	dir   string
+	scope string // project | global
+}
+
+func buildSkillRootSpecs(cfg NodeConfig, projectDir string) []skillRootSpec {
+	var roots []skillRootSpec
+	seen := make(map[string]struct{})
+	add := func(dir, scope string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || isBlockedCloudPath(dir) {
+			return
+		}
+		norm := strings.ToLower(strings.TrimRight(strings.ReplaceAll(dir, "\\", "/"), "/"))
+		if _, dup := seen[norm]; dup {
+			return
+		}
+		seen[norm] = struct{}{}
+		roots = append(roots, skillRootSpec{dir: dir, scope: scope})
+	}
+
+	if pdir := strings.TrimSpace(projectDir); pdir != "" {
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, pdir, ".agents"), "skills"), "project")
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, pdir, ".agent"), "skills"), "project")
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, pdir, ".claude"), "skills"), "project")
+	}
+
+	if home := deriveNodeHomeDir(cfg, projectDir); home != "" {
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, home, ".agents"), "skills"), "global")
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, home, ".codex"), "skills"), "global")
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, home, ".gemini"), "antigravity"), "skills"), "global")
+		add(joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, home, ".gemini"), "config"), "skills"), "global")
+	}
+	return roots
+}
+
+type skillCandidate struct {
+	folderName string
+	skillPath  string
+	scope      string
+}
+
+func (m *NodeManager) listSkillSubdirsRemote(ctx context.Context, cfg NodeConfig, rootDir string) ([]string, string) {
+	// 优先走 RDP 文件列表（~15ms）；若返回 404 则目录不存在直接跳过；
+	// 若返回 200 但目录项为 0（例如目录内全是软链，macOS attributesOfItem 不跟踪符号链接）或 RDP 不可达，再回退 MCP list_directory
+	if cfg.SupportsRDP && cfg.RDPURL != "" {
+		listCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		listURL := fmt.Sprintf("%s/rdp/files/list?path=%s", cfg.RDPURL, url.QueryEscape(rootDir))
+		req, err := http.NewRequestWithContext(listCtx, http.MethodGet, listURL, nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			resp, rerr := m.httpCli.Do(req)
+			cancel()
+			if rerr == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					return nil, "rdp"
+				}
+				if resp.StatusCode == http.StatusOK {
+					var listed struct {
+						Entries []struct {
+							Name  string `json:"name"`
+							IsDir bool   `json:"isDir"`
+						} `json:"entries"`
+					}
+					if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&listed) == nil {
+						var dirs []string
+						for _, e := range listed.Entries {
+							if e.IsDir && e.Name != "" && !strings.HasPrefix(e.Name, ".") {
+								dirs = append(dirs, e.Name)
+							}
+						}
+						if len(dirs) > 0 {
+							return dirs, "rdp"
+						}
+					}
+				}
+			}
+		} else {
+			cancel()
+		}
+	}
+
+	if cfg.BaseURL == "" {
+		return nil, ""
+	}
+	mcpCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+	raw, err := m.callDesktopCommanderTool(mcpCtx, cfg, "list_directory", map[string]any{
+		"path":  rootDir,
+		"depth": 1,
+	})
+	if err != nil {
+		return nil, ""
+	}
+	var dirs []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "[DIR]") {
+			continue
+		}
+		name := strings.TrimSpace(strings.TrimPrefix(line, "[DIR]"))
+		if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+			continue
+		}
+		dirs = append(dirs, name)
+	}
+	return dirs, "mcp"
+}
+
+func (m *NodeManager) readSkillHeadRemote(ctx context.Context, cfg NodeConfig, skillPath string) (string, string, bool) {
+	if cfg.SupportsRDP && cfg.RDPURL != "" {
+		dlCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		dlURL := fmt.Sprintf("%s/rdp/files/download?path=%s", cfg.RDPURL, url.QueryEscape(skillPath))
+		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
+		if err == nil {
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			resp, rerr := m.httpCli.Do(req)
+			cancel()
+			if rerr == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					data, derr := io.ReadAll(io.LimitReader(resp.Body, maxSkillHeadRead))
+					if derr == nil && len(data) > 0 {
+						return string(data), "rdp", true
+					}
+				}
+				if resp.StatusCode == http.StatusNotFound {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					return "", "rdp", false
+				}
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			}
+		} else {
+			cancel()
+		}
+	}
+
+	if cfg.BaseURL == "" {
+		return "", "", false
+	}
+	mcpCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancel()
+	raw, err := m.callDesktopCommanderTool(mcpCtx, cfg, "read_file", map[string]any{
+		"path":   skillPath,
+		"offset": 0,
+		"length": 60,
+	})
+	if err != nil {
+		return "", "", false
+	}
+	return stripDesktopCommanderHeader(raw), "mcp", true
+}
+
+func finalizeSkillIndex(nodeID, dir, source string, items []ProjectSkillItem) ProjectSkillIndex {
+	if items == nil {
+		items = []ProjectSkillItem{}
+	}
+	// 项目级 Skill 排在最前，同级别按名称字母序排列
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Scope != items[j].Scope {
+			return items[i].Scope == "project"
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+	var hb strings.Builder
+	for _, it := range items {
+		hb.WriteString(it.Scope)
+		hb.WriteByte('|')
+		hb.WriteString(it.Name)
+		hb.WriteByte('|')
+		hb.WriteString(it.SkillPath)
+		hb.WriteByte('|')
+		hb.WriteString(it.Description)
+		hb.WriteByte('\n')
+	}
+	sum := sha256.Sum256([]byte(hb.String()))
+	return ProjectSkillIndex{
+		NodeID:   nodeID,
+		Dir:      dir,
+		Hash:     hex.EncodeToString(sum[:8]),
+		Source:   source,
+		Skills:   items,
+		CachedAt: time.Now().UnixMilli(),
+	}
+}
+
+// ReadProjectSkills 自动扫描目标电脑（项目级 + 全局级）可用 Skill 并生成轻量渐进式索引
+func (m *NodeManager) ReadProjectSkills(ctx context.Context, nodeID, projectDir string, forceRefresh bool) ProjectSkillIndex {
+	dir := strings.TrimSpace(projectDir)
+	empty := ProjectSkillIndex{NodeID: nodeID, Dir: dir, Skills: []ProjectSkillItem{}}
+	cfg, ok := m.FindNode(nodeID)
+	if !ok || (dir != "" && isBlockedCloudPath(dir)) {
+		return empty
+	}
+
+	cacheKey := nodeID + "|" + dir
+	if !forceRefresh {
+		m.skillCacheMu.Lock()
+		if cached, hit := m.skillCache[cacheKey]; hit && time.Since(time.UnixMilli(cached.CachedAt)) < skillCacheTTL {
+			m.skillCacheMu.Unlock()
+			return cached
+		}
+		m.skillCacheMu.Unlock()
+	}
+
+	roots := buildSkillRootSpecs(cfg, dir)
+	if len(roots) == 0 {
+		return empty
+	}
+
+	// 1. 腾讯云本机直接读盘
+	if !cfg.HasLocalMCP {
+		seen := make(map[string]struct{})
+		var items []ProjectSkillItem
+		for _, root := range roots {
+			entries, err := os.ReadDir(root.dir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, ".") {
+					continue
+				}
+				key := strings.ToLower(name)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				skillPath := filepath.Join(root.dir, name, "SKILL.md")
+				st, serr := os.Stat(skillPath)
+				if serr != nil || st.IsDir() {
+					continue
+				}
+				fp, ferr := os.Open(skillPath)
+				if ferr != nil {
+					continue
+				}
+				raw, _ := io.ReadAll(io.LimitReader(fp, maxSkillHeadRead))
+				fp.Close()
+				sName, sDesc := parseSkillFrontmatter(string(raw), name)
+				seen[key] = struct{}{}
+				seen[strings.ToLower(sName)] = struct{}{}
+				items = append(items, ProjectSkillItem{
+					Name:        sName,
+					Description: sDesc,
+					SkillPath:   skillPath,
+					Scope:       root.scope,
+					Source:      "local",
+				})
+			}
+		}
+		res := finalizeSkillIndex(nodeID, dir, "local", items)
+		m.skillCacheMu.Lock()
+		m.skillCache[cacheKey] = res
+		m.skillCacheMu.Unlock()
+		return res
+	}
+
+	if cfg.Token == "" {
+		return empty
+	}
+
+	// 2. 远端节点并发扫描各候选 Skill 根目录
+	type rootRes struct {
+		dirs   []string
+		source string
+	}
+	rootResults := make([]rootRes, len(roots))
+	var rwg sync.WaitGroup
+	for i, rt := range roots {
+		rwg.Add(1)
+		go func(idx int, spec skillRootSpec) {
+			defer rwg.Done()
+			ds, src := m.listSkillSubdirsRemote(ctx, cfg, spec.dir)
+			rootResults[idx] = rootRes{dirs: ds, source: src}
+		}(i, rt)
+	}
+	rwg.Wait()
+
+	// 按项目级 > 全局级顺序去重汇总候选 Skill
+	seenFolder := make(map[string]struct{})
+	var candidates []skillCandidate
+	primarySource := ""
+	for i, rt := range roots {
+		if primarySource == "" && rootResults[i].source != "" {
+			primarySource = rootResults[i].source
+		}
+		for _, folder := range rootResults[i].dirs {
+			fk := strings.ToLower(folder)
+			if _, dup := seenFolder[fk]; dup {
+				continue
+			}
+			seenFolder[fk] = struct{}{}
+			skillFile := joinRemotePath(cfg.OS, joinRemotePath(cfg.OS, rt.dir, folder), "SKILL.md")
+			candidates = append(candidates, skillCandidate{
+				folderName: folder,
+				skillPath:  skillFile,
+				scope:      rt.scope,
+			})
+		}
+	}
+
+	if len(candidates) == 0 {
+		res := finalizeSkillIndex(nodeID, dir, primarySource, nil)
+		m.skillCacheMu.Lock()
+		m.skillCache[cacheKey] = res
+		m.skillCacheMu.Unlock()
+		return res
+	}
+
+	// 3. 限制 8 并发批量读取每个 SKILL.md 前 4KB 解析元信息
+	sem := make(chan struct{}, 8)
+	var mu sync.Mutex
+	var items []ProjectSkillItem
+	var fwg sync.WaitGroup
+	for _, cand := range candidates {
+		fwg.Add(1)
+		go func(c skillCandidate) {
+			defer fwg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			raw, src, ok := m.readSkillHeadRemote(ctx, cfg, c.skillPath)
+			if !ok {
+				return
+			}
+			sName, sDesc := parseSkillFrontmatter(raw, c.folderName)
+			mu.Lock()
+			if primarySource == "" && src != "" {
+				primarySource = src
+			}
+			items = append(items, ProjectSkillItem{
+				Name:        sName,
+				Description: sDesc,
+				SkillPath:   c.skillPath,
+				Scope:       c.scope,
+				Source:      src,
+			})
+			mu.Unlock()
+		}(cand)
+	}
+	fwg.Wait()
+
+	// 按 Skill 声明名再次去重（优先保留项目级）
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Scope != items[j].Scope {
+			return items[i].Scope == "project"
+		}
+		return strings.ToLower(items[i].Name) < strings.ToLower(items[j].Name)
+	})
+	deduped := make([]ProjectSkillItem, 0, len(items))
+	seenName := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		nk := strings.ToLower(it.Name)
+		if _, dup := seenName[nk]; dup {
+			continue
+		}
+		seenName[nk] = struct{}{}
+		deduped = append(deduped, it)
+	}
+
+	res := finalizeSkillIndex(nodeID, dir, primarySource, deduped)
+	m.skillCacheMu.Lock()
+	m.skillCache[cacheKey] = res
+	m.skillCacheMu.Unlock()
+	return res
 }
 
 func (m *NodeManager) callDesktopCommanderListDir(ctx context.Context, cfg NodeConfig, dirPath string) (string, error) {
