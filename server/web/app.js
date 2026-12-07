@@ -1542,19 +1542,19 @@
     });
   }
 
-  function isWorkCollapsed(msgId, active, hasTextYet) {
-    if (state.workToggleOverrides.has(msgId)) {
-      return state.workToggleOverrides.get(msgId);
+  function isWorkCollapsed(workKey, active, shouldCollapseByDefault) {
+    if (state.workToggleOverrides.has(workKey)) {
+      return state.workToggleOverrides.get(workKey);
     }
-    return !active && hasTextYet;
+    return !active && shouldCollapseByDefault;
   }
 
-  function renderWorkSection(msgId, workParts, isLiveTurn, hasTextYet) {
+  function renderWorkSection(workKey, msgId, workParts, isLiveTurn, hasLaterBlock, isTrailingWork) {
     if (!workParts.length) return "";
     const runningPart = [...workParts].reverse().find((p) => p.type === "tool" && p.status === "running");
     const toolCount = workParts.filter((p) => p.type === "tool").length;
-    const active = isLiveTurn && (Boolean(runningPart) || !hasTextYet);
-    const collapsed = isWorkCollapsed(msgId, active, hasTextYet);
+    const active = isLiveTurn && (Boolean(runningPart) || isTrailingWork);
+    const collapsed = isWorkCollapsed(workKey, active, hasLaterBlock || !isLiveTurn);
 
     let titleText = active ? (runningPart ? "Working" : "Thinking") : (toolCount > 0 ? `Worked · ${toolCount} 步` : "Thought");
     let subHint = "";
@@ -1571,7 +1571,7 @@
         return `<div class="work-thought">${esc(p.text)}</div>`;
       }
       const info = formatToolStep(p);
-      const stepKey = `${msgId}:${p.toolId || idx}`;
+      const stepKey = `${msgId}:${p.toolId || `${workKey}-${idx}`}`;
       const open = state.expandedSteps.has(stepKey);
       const stCls = p.status === "completed" ? "done" : p.status === "error" ? "err" : "run";
       const stIcon = p.status === "completed" ? "✓" : p.status === "error" ? "✕" : "◌";
@@ -1614,7 +1614,7 @@
 
     return `
       <div class="agent-work ${collapsed ? "collapsed" : ""}">
-        <div class="work-head" data-toggle-work="${esc(msgId)}">
+        <div class="work-head" data-toggle-work="${esc(workKey)}">
           <div class="work-head-left">
             ${activeIndicatorHtml}
             <span class="work-title ${active ? "shimmer" : ""}">${esc(titleText)}</span>
@@ -1630,26 +1630,63 @@
 
   function buildPendingPlaceholderHtml(phaseText) {
     const timer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
-    return `<div class="agent-work"><div class="work-head"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Connecting</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+    return `<div class="agent-work"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Connecting</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+  }
+
+  function buildTailLiveIndicatorHtml(phaseText) {
+    const timer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
+    return `<div class="agent-work tail-live"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Thinking</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
   }
 
   function buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx = -1, lastAssistantIdx = -1) {
     const parts = m.parts || [];
-    const workParts = parts.filter((p) => p.type === "reasoning" || p.type === "tool");
-    const textParts = parts.filter((p) => p.type === "text" && p.text);
+    const msgId = m.id || `msg-${mIdx}`;
     const activeTurnMatch = lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1);
     const isLiveTurn = (state.streaming || Boolean(m.pending)) && activeTurnMatch;
-    const workHtml = renderWorkSection(m.id || `msg-${mIdx}`, workParts, isLiveTurn, textParts.length > 0);
-    const textHtml = textParts.map((p, tIdx) => {
-      const showCursor = isLiveTurn && tIdx === textParts.length - 1;
-      return `<div class="md-body${showCursor ? " streaming" : ""}">${renderMarkdown(p.text)}</div>`;
+
+    // 模仿 ChatGPT / Codex：严格按真实发生的时间线顺序穿插渲染「思考/工具」与「正文段落」
+    const blocks = [];
+    for (const p of parts) {
+      if (p.type === "reasoning" || p.type === "tool") {
+        const prev = blocks[blocks.length - 1];
+        if (prev && prev.kind === "work") {
+          prev.parts.push(p);
+        } else {
+          blocks.push({ kind: "work", parts: [p] });
+        }
+      } else if (p.type === "text" && p.text) {
+        const prev = blocks[blocks.length - 1];
+        if (prev && prev.kind === "text") {
+          prev.text += (prev.text && p.text ? "\n\n" : "") + p.text;
+        } else {
+          blocks.push({ kind: "text", text: p.text });
+        }
+      }
+    }
+
+    const textBlocks = blocks.filter((b) => b.kind === "text");
+    let workGroupSeq = 0;
+    const timelineHtml = blocks.map((b, bIdx) => {
+      const isLastBlock = bIdx === blocks.length - 1;
+      if (b.kind === "work") {
+        const wKey = `${msgId}:w${workGroupSeq++}`;
+        return renderWorkSection(wKey, msgId, b.parts, isLiveTurn, !isLastBlock, isLastBlock);
+      }
+      const showCursor = isLiveTurn && isLastBlock;
+      return `<div class="md-body${showCursor ? " streaming" : ""}">${renderMarkdown(b.text)}</div>`;
     }).join("");
+
+    // 本轮仍在运行中且最后一段是文字时，在文字正下方紧跟一个 Thinking 状态条，一眼可知仍在继续工作而非已结束
+    const tailLiveHtml = (isLiveTurn && blocks.length > 0 && blocks[blocks.length - 1].kind === "text")
+      ? buildTailLiveIndicatorHtml(state.livePhase || "正在继续思考与执行…")
+      : "";
+
     const pendingPhase = state.livePhase || "云端正在运行中，等待回复…";
-    const body = (workHtml + textHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
+    const body = (timelineHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
 
     let actionsHtml = "";
-    if (!isLiveTurn && textParts.length > 0) {
-      const fullRaw = textParts.map((p) => p.text).join("\n\n");
+    if (!isLiveTurn && textBlocks.length > 0) {
+      const fullRaw = textBlocks.map((b) => b.text).join("\n\n");
       const copyKey = registerCopyText(fullRaw);
       const isLastMsg = (mIdx === totalMsgs - 1);
       const regenBtn = isLastMsg
@@ -2741,30 +2778,37 @@
     state.livePhase = "";
 
     if (ev.type === "session.reasoning.started") {
-      m.parts.push({ type: "reasoning", text: "" });
+      const tail = m.parts[m.parts.length - 1];
+      if (!tail || tail.type !== "reasoning" || tail.text) {
+        m.parts.push({ type: "reasoning", text: "" });
+      }
     } else if (ev.type === "session.reasoning.delta") {
-      let last = [...m.parts].reverse().find((p) => p.type === "reasoning");
-      if (!last) {
-        last = { type: "reasoning", text: "" };
-        m.parts.push(last);
+      // 仅追加到末尾同类型段落；若中间穿插了正文或工具则自然新开一段，保持真实时间线
+      let tail = m.parts[m.parts.length - 1];
+      if (!tail || tail.type !== "reasoning") {
+        tail = { type: "reasoning", text: "" };
+        m.parts.push(tail);
       }
-      last.text += (d.delta || "");
+      tail.text += (d.delta || "");
     } else if (ev.type === "session.text.started") {
-      m.parts.push({ type: "text", text: "" });
-    } else if (ev.type === "session.text.delta") {
-      let last = [...m.parts].reverse().find((p) => p.type === "text");
-      if (!last) {
-        last = { type: "text", text: "" };
-        m.parts.push(last);
+      const tail = m.parts[m.parts.length - 1];
+      if (!tail || tail.type !== "text" || tail.text) {
+        m.parts.push({ type: "text", text: "" });
       }
-      last.text += (d.delta || "");
+    } else if (ev.type === "session.text.delta") {
+      let tail = m.parts[m.parts.length - 1];
+      if (!tail || tail.type !== "text") {
+        tail = { type: "text", text: "" };
+        m.parts.push(tail);
+      }
+      tail.text += (d.delta || "");
     } else if (ev.type === "session.text.ended" && d.text) {
-      let last = [...m.parts].reverse().find((p) => p.type === "text");
-      if (!last) {
-        last = { type: "text", text: d.text };
-        m.parts.push(last);
+      let tail = m.parts[m.parts.length - 1];
+      if (!tail || tail.type !== "text") {
+        tail = { type: "text", text: d.text };
+        m.parts.push(tail);
       } else {
-        last.text = d.text;
+        tail.text = d.text;
       }
     } else if (ev.type === "session.tool.input.started" || ev.type === "session.tool.called") {
       let tp = m.parts.find((p) => p.type === "tool" && p.toolId === d.id);

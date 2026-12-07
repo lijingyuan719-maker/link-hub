@@ -1276,10 +1276,9 @@ func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID, assistantMs
 
 	parts := make([]HubPart, 0, 8)
 	toolIdxByStep := make(map[int]int)
-	reasoningIdx := -1
-	textStarted := false
-	textPartIdx := -1
-	var finalText strings.Builder
+	activeReasoningIdx := -1
+	activeTextIdx := -1
+	hasAnyText := false
 	newConvID := convID
 	var resultErr string
 	var resultStatus string
@@ -1307,15 +1306,17 @@ func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID, assistantMs
 		if delta == "" {
 			return
 		}
-		if reasoningIdx < 0 {
+		// 严格按真实时间线分段：若中间穿插了正文或工具调用，则新开一段 reasoning，绝不回填到旧段落
+		if activeReasoningIdx < 0 || activeReasoningIdx != len(parts)-1 {
 			parts = append(parts, HubPart{Type: "reasoning", Text: delta})
-			reasoningIdx = len(parts) - 1
+			activeReasoningIdx = len(parts) - 1
+			activeTextIdx = -1
 			a.publishSSE("session.reasoning.started", map[string]any{
 				"sessionID":          sessionID,
 				"assistantMessageID": assistantMsgID,
 			})
 		} else {
-			parts[reasoningIdx].Text += delta
+			parts[activeReasoningIdx].Text += delta
 		}
 		a.publishSSE("session.reasoning.delta", map[string]any{
 			"sessionID":          sessionID,
@@ -1328,17 +1329,19 @@ func (a *AGYAdapter) runTurn(ctx context.Context, sessionID, convID, assistantMs
 		if delta == "" {
 			return
 		}
-		if !textStarted {
-			textStarted = true
-			parts = append(parts, HubPart{Type: "text", Text: ""})
-			textPartIdx = len(parts) - 1
+		hasAnyText = true
+		// 严格按真实时间线分段：工具执行后的新正文独立成段，排在对应工具下方
+		if activeTextIdx < 0 || activeTextIdx != len(parts)-1 {
+			parts = append(parts, HubPart{Type: "text", Text: delta})
+			activeTextIdx = len(parts) - 1
+			activeReasoningIdx = -1
 			a.publishSSE("session.text.started", map[string]any{
 				"sessionID":          sessionID,
 				"assistantMessageID": assistantMsgID,
 			})
+		} else {
+			parts[activeTextIdx].Text += delta
 		}
-		finalText.WriteString(delta)
-		parts[textPartIdx].Text = finalText.String()
 		a.publishSSE("session.text.delta", map[string]any{
 			"sessionID":          sessionID,
 			"assistantMessageID": assistantMsgID,
@@ -1401,7 +1404,7 @@ readLoop:
 				case "thinking", "reasoning", "planner_thought":
 					if td, _ := su["text_delta"].(string); td != "" {
 						appendReasoning(td)
-					} else if td, _ := su["text"].(string); td != "" && reasoningIdx < 0 {
+					} else if td, _ := su["text"].(string); td != "" && (activeReasoningIdx < 0 || activeReasoningIdx != len(parts)-1) {
 						appendReasoning(td)
 					}
 				case "agent_response":
@@ -1419,6 +1422,8 @@ readLoop:
 					toolID := fmt.Sprintf("%s-step-%d", assistantMsgID, stepIndex)
 					idx, exists := toolIdxByStep[stepIndex]
 					if !exists {
+						activeTextIdx = -1
+						activeReasoningIdx = -1
 						tp := HubPart{
 							Type:     "tool",
 							ToolID:   toolID,
@@ -1496,7 +1501,7 @@ readLoop:
 					}
 					resultStatus, _ = res["status"].(string)
 					resultErr, _ = res["error"].(string)
-					if respTxt, _ := res["response"].(string); respTxt != "" && finalText.Len() == 0 {
+					if respTxt, _ := res["response"].(string); respTxt != "" && !hasAnyText {
 						appendText(respTxt)
 					}
 				}
@@ -1526,16 +1531,16 @@ readLoop:
 					"content":            []map[string]any{{"type": "text", "text": parts[i].Output}},
 				})
 			}
+		} else if parts[i].Type == "text" {
+			parts[i].Text = strings.TrimSpace(parts[i].Text)
 		}
 	}
 
-	txt := strings.TrimSpace(finalText.String())
-	if txt != "" && textPartIdx >= 0 {
-		parts[textPartIdx].Text = txt
+	if activeTextIdx >= 0 && activeTextIdx < len(parts) && parts[activeTextIdx].Type == "text" && parts[activeTextIdx].Text != "" {
 		a.publishSSE("session.text.ended", map[string]any{
 			"sessionID":          sessionID,
 			"assistantMessageID": assistantMsgID,
-			"text":               txt,
+			"text":               parts[activeTextIdx].Text,
 		})
 	}
 

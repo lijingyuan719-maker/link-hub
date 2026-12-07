@@ -1190,6 +1190,10 @@ body.native-desktop .sidebar-head .new-chat-btn {
 
 /* Thinking / Working 时间轴：Shimmer 流光 + 手风琴平滑展开 */
 .agent-work { margin: 2px 0 12px; }
+.md-body + .agent-work { margin-top: 12px; }
+.agent-work.tail-live { margin: 10px 0 2px; }
+.work-head.tail-only { cursor: default; }
+.work-head.tail-only:hover { background: transparent; }
 .work-head {
   display: inline-flex;
   align-items: center;
