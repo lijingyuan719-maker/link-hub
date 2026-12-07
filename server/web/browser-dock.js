@@ -688,6 +688,7 @@
     const rect = (img && !img.classList.contains("hidden") ? img : stageEl).getBoundingClientRect();
     bdTouchScroll = {
       w,
+      ids: [t1.identifier, t2.identifier],
       nx: Math.max(0, Math.min(1, (midX - rect.left) / Math.max(1, rect.width))),
       ny: Math.max(0, Math.min(1, (midY - rect.top) / Math.max(1, rect.height))),
       lastMidY: midY,
@@ -697,8 +698,14 @@
   root.addEventListener("touchmove", (e) => {
     if (!bdTouchScroll || e.touches.length !== 2) return;
     e.preventDefault();
-    const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
-    const moveY = midY - bdTouchScroll.lastMidY;
+    let t1 = null, t2 = null;
+    for (let i = 0; i < e.touches.length; i++) {
+      if (e.touches[i].identifier === bdTouchScroll.ids[0]) t1 = e.touches[i];
+      else if (e.touches[i].identifier === bdTouchScroll.ids[1]) t2 = e.touches[i];
+    }
+    if (!t1 || !t2) return;
+    const midY = (t1.clientY + t2.clientY) / 2;
+    const moveY = Math.max(-90, Math.min(90, midY - bdTouchScroll.lastMidY));
     bdTouchScroll.lastMidY = midY;
     if (Math.abs(moveY) < 1) return;
     const natural = localStorage.getItem("meshpilot_rdp_natural_scroll") !== "0";
