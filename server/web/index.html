@@ -72,10 +72,13 @@
         <span>开启新对话</span>
       </button>
 
-      <div class="search-wrap">
-        <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-        <input id="session-search" type="search" class="search-input" placeholder="搜索历史对话" />
-        <kbd id="search-kbd" class="search-kbd">⌘K</kbd>
+      <div class="search-row">
+        <div class="search-wrap">
+          <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input id="session-search" type="search" class="search-input" placeholder="搜索历史对话" />
+          <kbd id="search-kbd" class="search-kbd">⌘K</kbd>
+        </div>
+        <button id="batch-organize-btn" class="sidebar-tool-btn" type="button" title="批量 AI 重命名与一键归档整理">整理</button>
       </div>
 
       <div id="session-list" class="session-list"></div>
@@ -96,58 +99,22 @@
         <button id="logout-btn" class="logout-link" type="button" title="退出登录">退出</button>
       </div>
     </aside>
+    <div id="sidebar-resizer" class="sidebar-resizer desktop-only" title="拖动调节侧边栏宽度"></div>
 
     <!-- 右侧主聊天区 -->
     <main class="chat-main">
-      <!-- 顶部上下文栏 -->
+      <!-- 顶部精简标题栏 -->
       <header class="topbar">
         <button id="menu-btn" class="icon-btn mobile-only" type="button" aria-label="打开对话列表">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
         </button>
 
-        <div id="mobile-topbar-title" class="mobile-topbar-title mobile-only">Link</div>
-
         <button id="sidebar-toggle-btn" class="icon-btn desktop-only" type="button" title="收起/展开侧边栏 (⌘\ / Ctrl+\)" aria-label="收起或展开侧边栏">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
         </button>
 
-        <div class="context-pills">
-          <div class="pill-wrap">
-            <button id="pill-node" class="pill-btn" type="button">
-              <span id="pill-node-dot" class="dot"></span>
-              <span id="pill-node-text">MacBook Air</span>
-              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            <div id="node-menu" class="popover-menu hidden"></div>
-          </div>
+        <div id="mobile-topbar-title" class="topbar-title">Link</div>
 
-          <button id="pill-dir" class="pill-btn pill-dir" type="button" title="选择目标电脑上的项目文件夹">
-            <svg class="icon-svg dir-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span id="pill-dir-text">选择项目目录</span>
-            <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-
-          <div class="pill-wrap">
-            <button id="pill-model" class="pill-btn pill-model" type="button">
-              <span id="pill-model-text">加载模型...</span>
-              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            <div id="model-menu" class="popover-menu popover-model hidden">
-              <div id="model-quota-bar" class="model-quota-bar hidden" title="点击查看详细额度与重置时间"></div>
-              <div id="model-effort-section" class="model-effort-section hidden"></div>
-              <input id="model-search" type="search" class="menu-search" placeholder="筛选模型..." />
-              <div id="model-list" class="menu-list"></div>
-            </div>
-          </div>
-
-          <div id="effort-pill-wrap" class="pill-wrap effort-pill-wrap hidden">
-            <button id="pill-effort" class="pill-btn pill-effort" type="button" title="调节当前模型思考深度">
-              <span id="pill-effort-text">思考：高</span>
-              <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-            </button>
-            <div id="effort-menu" class="popover-menu popover-effort hidden"></div>
-          </div>
-        </div>
         <div id="topbar-live-pill" class="topbar-live-pill hidden" title="当前对话正在云端运行">
           <span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>
           <span id="topbar-live-text">运行中</span>
@@ -193,12 +160,48 @@
         <div class="composer-box">
           <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入任务或问题..."></textarea>
           <div class="composer-bar">
-            <div class="composer-bar-left">
-              <label class="icon-btn attach-btn" title="选择图片或代码文本附件" aria-label="添加附件">
+            <div id="composer-bar-left" class="composer-bar-left">
+              <label class="icon-btn attach-btn" title="选择图片或代码文本附件（支持粘贴或拖拽）" aria-label="添加附件">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 <input id="file-input" type="file" hidden multiple accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif,.txt,.md,.json,.yaml,.yml,.log,.py,.go,.js,.ts,.tsx,.sh,.ps1,.csv,.xml,.html,.css,.sql,.toml,.ini" />
               </label>
-              <span class="composer-hint">支持粘贴或拖拽图片 · Enter 发送 / Shift+Enter 换行</span>
+              <div class="context-pills">
+                <div class="pill-wrap">
+                  <button id="pill-node" class="pill-btn" type="button">
+                    <span id="pill-node-dot" class="dot"></span>
+                    <span id="pill-node-text">MacBook Air</span>
+                    <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div id="node-menu" class="popover-menu hidden"></div>
+                </div>
+
+                <button id="pill-dir" class="pill-btn pill-dir" type="button" title="选择目标电脑上的项目文件夹">
+                  <svg class="icon-svg dir-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+                  <span id="pill-dir-text">选择项目目录</span>
+                  <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+
+                <div class="pill-wrap">
+                  <button id="pill-model" class="pill-btn pill-model" type="button">
+                    <span id="pill-model-text">加载模型...</span>
+                    <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div id="model-menu" class="popover-menu popover-model hidden">
+                    <div id="model-quota-bar" class="model-quota-bar hidden" title="点击查看详细额度与重置时间"></div>
+                    <div id="model-effort-section" class="model-effort-section hidden"></div>
+                    <input id="model-search" type="search" class="menu-search" placeholder="筛选模型..." />
+                    <div id="model-list" class="menu-list"></div>
+                  </div>
+                </div>
+
+                <div id="effort-pill-wrap" class="pill-wrap effort-pill-wrap hidden">
+                  <button id="pill-effort" class="pill-btn pill-effort" type="button" title="调节当前模型思考深度">
+                    <span id="pill-effort-text">思考：高</span>
+                    <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                  </button>
+                  <div id="effort-menu" class="popover-menu popover-effort hidden"></div>
+                </div>
+              </div>
             </div>
             <div class="composer-actions">
               <button id="stop-btn" class="stop-btn hidden" type="button" title="停止当前生成" aria-label="停止当前生成">
@@ -302,6 +305,37 @@
         <div class="modal-foot-right">
           <button id="dialog-cancel-btn" class="btn-ghost" type="button">取消</button>
           <button id="dialog-confirm-btn" class="btn-primary" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量整理（一键智能命名与批量归档）弹窗 -->
+  <div id="organize-modal" class="modal-backdrop hidden">
+    <div class="modal-card organize-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-title">对话整理</span>
+          <span id="organize-count-badge" class="modal-badge">0 条活跃</span>
+        </div>
+        <button id="organize-close-btn" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="organize-quick-bar">
+        <span class="organize-quick-label">快捷勾选：</span>
+        <button type="button" class="btn-ghost organize-quick-btn" data-org-select="7">超过 7 天</button>
+        <button type="button" class="btn-ghost organize-quick-btn" data-org-select="14">超过 14 天</button>
+        <button type="button" class="btn-ghost organize-quick-btn" data-org-select="30">超过 30 天</button>
+        <button type="button" class="btn-ghost organize-quick-btn" data-org-select="all">全选</button>
+        <button type="button" class="btn-ghost organize-quick-btn" data-org-select="none">清空</button>
+      </div>
+      <div id="organize-list" class="organize-list"></div>
+      <div class="modal-foot">
+        <span id="organize-status" class="organize-status">已选 0 条对话</span>
+        <div class="modal-foot-right">
+          <button id="organize-rename-btn" class="btn-ghost" type="button">✨ 批量智能命名</button>
+          <button id="organize-archive-btn" class="btn-primary" type="button">批量归档</button>
         </div>
       </div>
     </div>

@@ -102,6 +102,7 @@ type agySessionRecord struct {
 	InjectedAgentTurns  int          `json:"injectedAgentTurns,omitempty"`
 	InjectedSkillsKey   string       `json:"injectedSkillsKey,omitempty"`
 	InjectedSkillsTurns int          `json:"injectedSkillsTurns,omitempty"`
+	PendingForkContext  string       `json:"pendingForkContext,omitempty"`
 	Messages            []HubMessage `json:"messages"`
 }
 
@@ -485,6 +486,251 @@ func (a *AGYAdapter) GetMessages(ctx context.Context, id string) ([]HubMessage, 
 	return out, nil
 }
 
+func extractMessagePlainText(m HubMessage) string {
+	if m.Role == "user" {
+		return strings.TrimSpace(m.Text)
+	}
+	var parts []string
+	for _, p := range m.Parts {
+		if p.Type == "text" && strings.TrimSpace(p.Text) != "" {
+			parts = append(parts, strings.TrimSpace(p.Text))
+		}
+	}
+	if len(parts) == 0 && strings.TrimSpace(m.Text) != "" {
+		return strings.TrimSpace(m.Text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// pickFastTitleModel 优先选取轻量低思考档位模型用于快速生成会话标题
+func (a *AGYAdapter) pickFastTitleModel(fallback *ModelRef) string {
+	a.modelsMu.Lock()
+	models := make([]HubModel, len(a.cachedModels))
+	copy(models, a.cachedModels)
+	a.modelsMu.Unlock()
+
+	for _, prefer := range []string{"hydrogen-low", "flash", "-low"} {
+		for _, m := range models {
+			idLower := strings.ToLower(m.ID)
+			if strings.Contains(idLower, prefer) && !strings.Contains(idLower, "claude") {
+				return m.ID
+			}
+		}
+	}
+	if len(models) > 0 {
+		return models[0].ID
+	}
+	if fallback != nil && strings.TrimSpace(fallback.ID) != "" {
+		return fallback.ID
+	}
+	return "gemini-4-hydrogen-low"
+}
+
+func cleanGeneratedTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	// 取最后一行非空有效文本，兼容 CLI 可能附带的日志前缀
+	lines := strings.Split(s, "\n")
+	picked := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if l == "" || strings.HasPrefix(strings.ToLower(l), "fetching") {
+			continue
+		}
+		picked = l
+		break
+	}
+	picked = strings.TrimLeft(picked, "#*-•0123456789.、) ")
+	picked = strings.Trim(picked, "\"'“”‘’《》【】「」『』`")
+	picked = strings.TrimRight(picked, "。！？.!?：:；;")
+	picked = strings.TrimSpace(picked)
+	r := []rune(picked)
+	if len(r) > 26 {
+		picked = string(r[:26])
+	}
+	return strings.TrimSpace(picked)
+}
+
+// AutoTitleSession 基于整段对话实际讨论与完成内容，调用轻量模型生成精准中文标题
+func (a *AGYAdapter) AutoTitleSession(ctx context.Context, id string) (string, error) {
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return "", fmt.Errorf("会话不存在: %s", id)
+	}
+	msgs := make([]HubMessage, len(rec.Messages))
+	copy(msgs, rec.Messages)
+	fallbackModel := rec.Model
+	oldTitle := rec.Title
+	a.mu.Unlock()
+
+	if len(msgs) == 0 {
+		return "", errors.New("该对话暂无内容，无法自动命名")
+	}
+
+	// 优先覆盖开头意图与最近 8 条实际进展，避免被首句跑偏误导
+	var selected []HubMessage
+	if len(msgs) <= 10 {
+		selected = msgs
+	} else {
+		selected = append(selected, msgs[:2]...)
+		selected = append(selected, msgs[len(msgs)-8:]...)
+	}
+
+	var transcript strings.Builder
+	for _, m := range selected {
+		body := extractMessagePlainText(m)
+		if body == "" {
+			continue
+		}
+		roleLabel := "用户"
+		if m.Role == "assistant" {
+			roleLabel = "助手"
+		}
+		transcript.WriteString(roleLabel)
+		transcript.WriteString("：")
+		transcript.WriteString(truncateRunes(body, 280))
+		transcript.WriteString("\n")
+	}
+	if strings.TrimSpace(transcript.String()) == "" {
+		return "", errors.New("该对话缺少可摘要文本内容")
+	}
+
+	prompt := fmt.Sprintf(
+		"请根据以下对话的真实主题与后续实际完成的任务（若后期主题发生偏移，以后期核心任务为准），生成一个精准简洁的中文标题。\n"+
+			"当前旧标题：%s\n"+
+			"严格要求：只输出标题本身，不要引号、不要前缀、不要解释、不要末尾标点，长度控制在 8 到 18 个汉字以内。\n\n对话摘录：\n%s",
+		oldTitle, transcript.String(),
+	)
+
+	modelID := a.pickFastTitleModel(fallbackModel)
+	tctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, a.agyBin,
+		"--print",
+		"--disable-slash-commands",
+		"--output-format", "text",
+		"--model", modelID,
+		prompt,
+	)
+	cmd.Dir = a.workspaceDir
+	cmd.Env = a.cmdEnv()
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("生成智能标题失败: %v (%s)", err, truncateRunes(string(raw), 160))
+	}
+
+	title := cleanGeneratedTitle(string(raw))
+	if title == "" {
+		return "", errors.New("模型未返回有效标题")
+	}
+
+	if err := a.UpdateSession(ctx, id, &title, nil, nil, nil); err != nil {
+		return "", err
+	}
+	return title, nil
+}
+
+// ForkSession 从指定历史消息楼层分叉出独立新会话：保留前置可视化消息记录，并在首轮自动注入分叉上下文供新分支无缝接续
+func (a *AGYAdapter) ForkSession(ctx context.Context, srcID, upToMessageID string) (*HubSession, error) {
+	a.mu.Lock()
+	src, ok := a.sessions[srcID]
+	if !ok {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("源会话不存在: %s", srcID)
+	}
+
+	cutIdx := len(src.Messages) - 1
+	if strings.TrimSpace(upToMessageID) != "" {
+		found := -1
+		for i, m := range src.Messages {
+			if m.ID == upToMessageID {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("未找到指定的分叉消息: %s", upToMessageID)
+		}
+		cutIdx = found
+	}
+
+	copied := make([]HubMessage, 0, cutIdx+1)
+	for i := 0; i <= cutIdx && i < len(src.Messages); i++ {
+		cm := cloneHubMessage(&src.Messages[i])
+		cm.ID = newSessionID()
+		copied = append(copied, cm)
+	}
+
+	// 构造分叉上下文（优先保留靠近分叉点的近期对话，总长控制在 10000 字符内）
+	var lines []string
+	totalChars := 0
+	const maxCtxChars = 10000
+	for i := len(copied) - 1; i >= 0; i-- {
+		txt := extractMessagePlainText(copied[i])
+		if txt == "" {
+			continue
+		}
+		role := "用户"
+		if copied[i].Role == "assistant" {
+			role = "助手"
+		}
+		entry := fmt.Sprintf("[%s]: %s", role, truncateRunes(txt, 1200))
+		entryLen := len([]rune(entry))
+		if totalChars+entryLen > maxCtxChars && len(lines) > 0 {
+			break
+		}
+		lines = append(lines, entry)
+		totalChars += entryLen
+	}
+	for l, r := 0, len(lines)-1; l < r; l, r = l+1, r-1 {
+		lines[l], lines[r] = lines[r], lines[l]
+	}
+
+	var forkCtx strings.Builder
+	if len(lines) > 0 {
+		forkCtx.WriteString(fmt.Sprintf("[对话分叉上下文：本对话从历史会话「%s」的第 %d/%d 条消息处分叉而来。以下是分叉点前的历史对话摘录，请直接在此语境下继续响应用户的新请求]:\n",
+			src.Title, len(copied), len(src.Messages)))
+		forkCtx.WriteString(strings.Join(lines, "\n\n"))
+	}
+
+	var modelCopy *ModelRef
+	if src.Model != nil {
+		mc := *src.Model
+		modelCopy = &mc
+	}
+	baseTitle := strings.TrimSpace(strings.TrimPrefix(src.Title, "⑂ "))
+	if baseTitle == "" {
+		baseTitle = "分叉对话"
+	}
+	now := time.Now().UnixMilli()
+	newRec := &agySessionRecord{
+		HubSession: HubSession{
+			ID:         newSessionID(),
+			Title:      "⑂ " + baseTitle,
+			CreatedAt:  now,
+			UpdatedAt:  now,
+			NodeID:     src.NodeID,
+			ProjectDir: src.ProjectDir,
+			Model:      modelCopy,
+			ForkedFrom: src.ID,
+		},
+		PendingForkContext: forkCtx.String(),
+		Messages:           copied,
+	}
+	if err := a.saveLocked(newRec); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.sessions[newRec.ID] = newRec
+	cp := newRec.HubSession
+	a.mu.Unlock()
+
+	a.publishSSE("session.list.changed", map[string]any{"sessionID": cp.ID, "action": "forked"})
+	return &cp, nil
+}
+
 type promptInjectState struct {
 	agentKey    string
 	agentTurns  int
@@ -713,9 +959,16 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		skillsTurns: rec.InjectedSkillsTurns,
 	}
 	convID := rec.AGYConversationID
+	pendingFork := strings.TrimSpace(rec.PendingForkContext)
+	if pendingFork != "" {
+		rec.PendingForkContext = ""
+	}
 	if err := a.saveLocked(rec); err != nil {
 		rec.Busy = false
 		rec.BusyStartedAt = 0
+		if pendingFork != "" {
+			rec.PendingForkContext = pendingFork
+		}
 		a.mu.Unlock()
 		return err
 	}
@@ -743,6 +996,10 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 	})
 
 	var promptBody strings.Builder
+	if pendingFork != "" {
+		promptBody.WriteString(pendingFork)
+		promptBody.WriteString("\n\n")
+	}
 	if len(images) > 0 {
 		promptBody.WriteString("[用户随本条消息附带了以下临时图片（位于腾讯云本地临时目录，请直接调用 read_file 查看其图像内容，不要尝试从 Mac/Win 节点读取此路径）]:\n")
 		for _, img := range images {

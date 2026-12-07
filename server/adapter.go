@@ -15,6 +15,7 @@ type HubSession struct {
 	BusyStartedAt int64          `json:"busyStartedAt,omitempty"`
 	Archived      bool           `json:"archived,omitempty"`
 	ArchivedAt    int64          `json:"archivedAt,omitempty"`
+	ForkedFrom    string         `json:"forkedFrom,omitempty"`
 	Outcome       string         `json:"outcome,omitempty"`
 	NodeID     string         `json:"nodeId"`
 	ProjectDir string         `json:"projectDir"`
@@ -73,6 +74,12 @@ type AgentAdapter interface {
 	Interrupt(ctx context.Context, id string) error
 	ListModels(ctx context.Context) ([]HubModel, error)
 	StreamEvents(ctx context.Context, w io.Writer, flusher func()) error
+}
+
+// SessionOrganizer 为大脑适配器提供可选的智能命名与会话分叉能力
+type SessionOrganizer interface {
+	AutoTitleSession(ctx context.Context, id string) (string, error)
+	ForkSession(ctx context.Context, srcID, upToMessageID string) (*HubSession, error)
 }
 
 // HubQuotaBucket 表示单个额度窗口（5 小时或每周）

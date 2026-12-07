@@ -444,6 +444,103 @@ func main() {
 		archive.RemoveSession(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/auto-title", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		org, ok := brain.(SessionOrganizer)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "当前大脑适配器不支持智能命名"})
+			return
+		}
+		id := r.PathValue("id")
+		title, err := org.AutoTitleSession(r.Context(), id)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		go func(sid string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = archive.SyncSession(ctx, brain, sid)
+		}(id)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "title": title})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/fork", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		org, ok := brain.(SessionOrganizer)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "当前大脑适配器不支持会话分叉"})
+			return
+		}
+		id := r.PathValue("id")
+		var req struct {
+			UpToMessageID string `json:"upToMessageId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		forked, err := org.ForkSession(r.Context(), id, req.UpToMessageID)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		go func(sid string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = archive.SyncSession(ctx, brain, sid)
+		}(forked.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": forked})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/batch-archive", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			IDs           []string `json:"ids"`
+			OlderThanDays int      `json:"olderThanDays"`
+			NodeID        string   `json:"nodeId"`
+			ProjectDir    *string  `json:"projectDir"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		targetIDs := make([]string, 0, len(req.IDs))
+		seen := make(map[string]struct{})
+		for _, id := range req.IDs {
+			id = strings.TrimSpace(id)
+			if id != "" {
+				if _, dup := seen[id]; !dup {
+					seen[id] = struct{}{}
+					targetIDs = append(targetIDs, id)
+				}
+			}
+		}
+		if req.OlderThanDays > 0 || req.ProjectDir != nil {
+			list, err := brain.ListSessions(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+			cutoff := time.Now().Add(-time.Duration(req.OlderThanDays) * 24 * time.Hour).UnixMilli()
+			for _, s := range list {
+				if s.Archived || s.Busy {
+					continue
+				}
+				match := false
+				if req.ProjectDir != nil {
+					match = (req.NodeID == "" || s.NodeID == req.NodeID) && s.ProjectDir == *req.ProjectDir
+				} else if req.OlderThanDays > 0 {
+					match = s.UpdatedAt > 0 && s.UpdatedAt < cutoff
+				}
+				if match {
+					if _, dup := seen[s.ID]; !dup {
+						seen[s.ID] = struct{}{}
+						targetIDs = append(targetIDs, s.ID)
+					}
+				}
+			}
+		}
+		archivedIDs := make([]string, 0, len(targetIDs))
+		for _, sid := range targetIDs {
+			if err := brain.SetSessionArchived(r.Context(), sid, true); err == nil {
+				archivedIDs = append(archivedIDs, sid)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "archivedIds": archivedIDs, "count": len(archivedIDs)})
+	}))
 	mux.HandleFunc("GET /hub/api/sessions/{id}/messages", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		msgs, err := brain.GetMessages(r.Context(), id)
