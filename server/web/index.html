@@ -127,16 +127,6 @@
             <svg class="chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </button>
 
-          <button id="pill-agent-md" class="pill-btn pill-agent-md hidden" type="button" title="已自动映射当前目录的 Agent.md 规则（点击预览）">
-            <svg class="icon-svg agent-md-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
-            <span id="pill-agent-md-text">AGENTS.md</span>
-          </button>
-
-          <button id="pill-skills" class="pill-btn pill-skills hidden" type="button" title="已自动索引目标电脑可用 Skill（点击查看或一键调用）">
-            <svg class="icon-svg skills-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            <span id="pill-skills-text">Skills</span>
-          </button>
-
           <div class="pill-wrap">
             <button id="pill-model" class="pill-btn pill-model" type="button">
               <span id="pill-model-text">加载模型...</span>
@@ -289,54 +279,6 @@
         </div>
       </div>
       <div id="quota-modal-body" class="quota-modal-body"></div>
-    </div>
-  </div>
-
-  <!-- 目录级 Agent.md 规则预览弹窗 -->
-  <div id="agent-md-modal" class="modal-backdrop hidden">
-    <div class="modal-card agent-md-modal-card">
-      <div class="modal-head">
-        <div class="modal-title-wrap">
-          <span id="agent-md-modal-title" class="modal-title">目录级 Agent 规则</span>
-          <span id="agent-md-source-badge" class="modal-badge">自动注入</span>
-        </div>
-        <div class="modal-foot-right">
-          <button id="agent-md-refresh-btn" class="btn-ghost" type="button">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-            <span>重新读取</span>
-          </button>
-          <button id="agent-md-modal-close" class="icon-btn" type="button" aria-label="关闭">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-      </div>
-      <div id="agent-md-meta" class="agent-md-meta"></div>
-      <pre id="agent-md-pre" class="agent-md-pre"></pre>
-    </div>
-  </div>
-
-  <!-- 远程 Skill 渐进式索引弹窗 -->
-  <div id="skills-modal" class="modal-backdrop hidden">
-    <div class="modal-card skills-modal-card">
-      <div class="modal-head">
-        <div class="modal-title-wrap">
-          <span id="skills-modal-title" class="modal-title">可用 Skill 索引</span>
-          <span id="skills-count-badge" class="modal-badge">按需加载</span>
-        </div>
-        <div class="modal-foot-right">
-          <button id="skills-refresh-btn" class="btn-ghost" type="button">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-            <span>重新扫描</span>
-          </button>
-          <button id="skills-modal-close" class="icon-btn" type="button" aria-label="关闭">
-            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-      </div>
-      <div class="skills-search-wrap">
-        <input id="skills-search" class="skills-search-input" type="search" placeholder="筛选 Skill 名称或用途（点击卡片可直接填入输入框调用）..." />
-      </div>
-      <div id="skills-modal-body" class="skills-modal-body"></div>
     </div>
   </div>
 

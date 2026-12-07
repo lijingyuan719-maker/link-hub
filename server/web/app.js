@@ -896,6 +896,22 @@
     return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  // 紧凑相对时间（3m / 1h / 2d / 2mo），用于高密度单行侧边栏对话列表
+  function formatRelativeTime(ts) {
+    if (!ts) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "1m";
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h`;
+    const days = Math.floor(hrs / 24);
+    if (days < 60) return `${days}d`;
+    const months = Math.floor(days / 30);
+    if (months < 12) return `${months}mo`;
+    return `${Math.floor(days / 365)}y`;
+  }
+
   const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
   const EFFORT_LABELS = { low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
 
@@ -1000,8 +1016,6 @@
     const dir = activeProjectDir();
     $("pill-dir-text").textContent = dir ? shortDir(dir) : "选择项目目录";
     $("pill-dir").title = dir || "点击浏览目标电脑上的项目文件夹";
-    probeProjectAgentRule(false);
-    probeProjectSkills(false);
 
     const m = activeModel();
     const { family, effort } = findModelFamilyAndEffort(m);
@@ -1060,18 +1074,22 @@
   function renderSessionItem(s) {
     const active = s.id === state.currentSessionId ? "active" : "";
     const busyCls = s.busy ? "is-busy" : "";
-    const tm = formatTime(s.updatedAt);
+    const relTm = formatRelativeTime(s.updatedAt);
+    const fullTm = formatTime(s.updatedAt);
     const hasDraft = state.drafts.has(s.id) && s.id !== state.currentSessionId;
-    const draftHint = hasDraft ? ` · 草稿` : "";
-    const statusBadge = s.busy
-      ? `<span class="session-live-badge" title="云端执行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>运行中</span>`
-      : (state.unreadDoneSessions.has(s.id) ? `<span class="session-done-badge" title="有新回复">新回复</span>` : "");
+    const draftTag = hasDraft ? `<span class="session-draft-tag">草稿</span>` : "";
+    const statusDot = s.busy
+      ? `<span class="session-busy-dot" title="云端运行中"></span>`
+      : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : "");
+    const tip = fullTm ? `${s.title} · ${fullTm}` : s.title;
     return `
-      <div class="session-item tree-session ${active} ${busyCls}" data-id="${esc(s.id)}">
-        <div class="session-meta">
-          <div class="session-title">${esc(s.title)}</div>
-          <div class="session-sub">${statusBadge}<span>${esc((tm || "刚刚") + draftHint)}</span></div>
+      <div class="session-item tree-session ${active} ${busyCls}" data-id="${esc(s.id)}" title="${esc(tip)}">
+        <div class="session-main">
+          ${statusDot}
+          <span class="session-title">${esc(s.title)}</span>
+          ${draftTag}
         </div>
+        <span class="session-time">${esc(relTm)}</span>
         <div class="session-ops">
           <button class="session-op-btn" type="button" data-op="rename" title="重命名">${EDIT_SVG}</button>
           <button class="session-op-btn" type="button" data-op="delete" title="删除">${CLOSE_MINI_SVG}</button>
@@ -1175,7 +1193,7 @@
         const projExpanded = Boolean(kw) || hasCurrent || state.expandedProjs.keys.has(projKey);
         const iconSvg = p.dir ? FOLDER_SVG : CHAT_SVG;
 
-        let sessLimit = kw ? p.sessions.length : (state.sessionLimits[projKey] || 5);
+        let sessLimit = kw ? p.sessions.length : (state.sessionLimits[projKey] || 10);
         if (hasCurrent) {
           const sIdx = p.sessions.findIndex((s) => s.id === state.currentSessionId);
           if (sIdx >= sessLimit) {
@@ -1188,11 +1206,11 @@
         let sessionsHtml = p.sessions.length
           ? visibleSessions.map(renderSessionItem).join("")
           : `<div class="tree-empty-hint">暂无对话，点右侧新建</div>`;
-        if (!kw && (remSessions > 0 || sessLimit > 5)) {
+        if (!kw && (remSessions > 0 || sessLimit > 10)) {
           sessionsHtml += `
             <div class="tree-more-row">
               ${remSessions > 0 ? `<button class="tree-more-btn" type="button" data-more-sessions="${esc(projKey)}">展开更多（还有 ${remSessions} 条）</button>` : ""}
-              ${sessLimit > 5 ? `<button class="tree-less-btn" type="button" data-less-sessions="${esc(projKey)}">收起</button>` : ""}
+              ${sessLimit > 10 ? `<button class="tree-less-btn" type="button" data-less-sessions="${esc(projKey)}">收起</button>` : ""}
             </div>
           `;
         }
@@ -1791,213 +1809,6 @@
 
   function closeQuotaModal() {
     $("quota-modal").classList.add("hidden");
-  }
-
-  let agentRuleLastKey = "";
-  let agentRuleReqSeq = 0;
-  let agentRuleData = null;
-
-  function renderProjectAgentBadge() {
-    const btn = $("pill-agent-md");
-    const txt = $("pill-agent-md-text");
-    if (!btn || !txt) return;
-    const rule = agentRuleData;
-    if (rule && rule.found && rule.key === agentRuleLastKey) {
-      txt.textContent = rule.fileName || "AGENTS.md";
-      btn.title = `已自动映射目录规则：${rule.filePath}（发送对话时自动注入 · 点击预览）`;
-      btn.classList.remove("hidden");
-    } else {
-      btn.classList.add("hidden");
-    }
-  }
-
-  function renderAgentMdModal() {
-    const rule = agentRuleData;
-    const titleEl = $("agent-md-modal-title");
-    const badgeEl = $("agent-md-source-badge");
-    const metaEl = $("agent-md-meta");
-    const preEl = $("agent-md-pre");
-    if (!titleEl || !metaEl || !preEl) return;
-    if (!rule || !rule.found) {
-      titleEl.textContent = "目录级 Agent 规则";
-      if (badgeEl) badgeEl.textContent = "未检测到";
-      metaEl.textContent = "当前工作目录下未检测到 AGENTS.md 或 Agent.md。";
-      preEl.textContent = "";
-      return;
-    }
-    titleEl.textContent = rule.fileName || "AGENTS.md";
-    const srcMap = { local: "云端本机直读", rdp: "目标机直读", mcp: "MCP 通道读取" };
-    if (badgeEl) badgeEl.textContent = `自动注入 · ${srcMap[rule.source] || "已映射"}`;
-    metaEl.textContent = `映射路径：${rule.filePath}${rule.truncated ? "（已按 24KB 上限截断）" : ""}`;
-    preEl.textContent = rule.content || "";
-  }
-
-  function probeProjectAgentRule(force = false) {
-    if (!state.authenticated) return;
-    const nodeId = activeNodeId();
-    const dir = (activeProjectDir() || "").trim();
-    const key = `${nodeId}|${dir}`;
-    if (!nodeId || !dir) {
-      agentRuleLastKey = key;
-      agentRuleData = null;
-      renderProjectAgentBadge();
-      return;
-    }
-    if (!force && key === agentRuleLastKey) {
-      renderProjectAgentBadge();
-      return;
-    }
-    agentRuleLastKey = key;
-    if (!force && (!agentRuleData || agentRuleData.key !== key)) {
-      agentRuleData = null;
-      renderProjectAgentBadge();
-    }
-    const seq = ++agentRuleReqSeq;
-    api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/agent-md?dir=${encodeURIComponent(dir)}`, { timeoutMs: 6000 })
-      .then((r) => {
-        if (seq !== agentRuleReqSeq || key !== agentRuleLastKey) return;
-        agentRuleData = { ...r, key };
-        renderProjectAgentBadge();
-        if (!$("agent-md-modal")?.classList.contains("hidden")) {
-          renderAgentMdModal();
-        }
-      })
-      .catch(() => {
-        if (seq !== agentRuleReqSeq) return;
-        agentRuleData = null;
-        renderProjectAgentBadge();
-      });
-  }
-
-  function openAgentMdModal() {
-    closeMenus();
-    closeMobileDrawer();
-    const modal = $("agent-md-modal");
-    if (!modal) return;
-    modal.classList.remove("hidden");
-    renderAgentMdModal();
-  }
-
-  function closeAgentMdModal() {
-    $("agent-md-modal")?.classList.add("hidden");
-  }
-
-  let skillsLastKey = "";
-  let skillsReqSeq = 0;
-  let skillsIndexData = null;
-
-  function renderProjectSkillsBadge() {
-    const btn = $("pill-skills");
-    const txt = $("pill-skills-text");
-    if (!btn || !txt) return;
-    const data = skillsIndexData;
-    const list = (data && Array.isArray(data.skills)) ? data.skills : [];
-    if (data && data.key === skillsLastKey && list.length > 0) {
-      const isMobile = window.innerWidth <= 768;
-      txt.textContent = isMobile ? `${list.length}` : `Skills · ${list.length}`;
-      const projCount = list.filter((s) => s.scope === "project").length;
-      btn.title = `已索引 ${list.length} 个 Skill（项目级 ${projCount} · 全局 ${list.length - projCount}），发消息时渐进式按需注入 · 点击查看或调用`;
-      btn.classList.remove("hidden");
-    } else {
-      btn.classList.add("hidden");
-    }
-  }
-
-  function renderSkillsModal() {
-    const body = $("skills-modal-body");
-    const badge = $("skills-count-badge");
-    const titleEl = $("skills-modal-title");
-    if (!body) return;
-    const data = skillsIndexData;
-    const all = (data && Array.isArray(data.skills)) ? data.skills : [];
-    const q = ($("skills-search")?.value || "").trim().toLowerCase();
-    const filtered = q
-      ? all.filter((s) => (s.name || "").toLowerCase().includes(q) || (s.description || "").toLowerCase().includes(q))
-      : all;
-    const node = findNode(activeNodeId());
-    if (titleEl) titleEl.textContent = `${node.name || node.id} · 可用 Skill 索引`;
-    if (badge) badge.textContent = `共 ${all.length} 个 · 渐进式按需加载`;
-
-    if (!filtered.length) {
-      body.innerHTML = `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">${all.length ? "没有匹配的 Skill" : "当前目标电脑尚未检测到 Skill 目录"}</div>`;
-      return;
-    }
-
-    const renderGroup = (label, items) => {
-      if (!items.length) return "";
-      const cards = items.map((s) => {
-        const isProj = s.scope === "project";
-        return `
-          <button type="button" class="skill-card" data-skill-name="${esc(s.name)}" data-skill-path="${esc(s.skillPath)}">
-            <div class="skill-card-head">
-              <span class="skill-card-name">${esc(s.name)}</span>
-              <span class="skill-card-tag ${isProj ? "project" : ""}">${isProj ? "项目级" : "本机全局"}</span>
-            </div>
-            <div class="skill-card-desc">${esc(s.description || "")}</div>
-            <div class="skill-card-path" title="${esc(s.skillPath || "")}">${esc(s.skillPath || "")}</div>
-          </button>
-        `;
-      }).join("");
-      return `<div><div class="skills-group-title">${esc(label)} (${items.length})</div><div class="skills-grid">${cards}</div></div>`;
-    };
-
-    const projSkills = filtered.filter((s) => s.scope === "project");
-    const globalSkills = filtered.filter((s) => s.scope !== "project");
-    body.innerHTML = renderGroup("项目级 Skill", projSkills) + renderGroup("本机全局 Skill", globalSkills);
-  }
-
-  function probeProjectSkills(force = false) {
-    if (!state.authenticated) return;
-    const nodeId = activeNodeId();
-    const dir = (activeProjectDir() || "").trim();
-    const key = `${nodeId}|${dir}`;
-    if (!nodeId) {
-      skillsLastKey = "";
-      skillsIndexData = null;
-      renderProjectSkillsBadge();
-      return;
-    }
-    if (!force && key === skillsLastKey) {
-      renderProjectSkillsBadge();
-      return;
-    }
-    skillsLastKey = key;
-    if (!force && (!skillsIndexData || skillsIndexData.key !== key)) {
-      skillsIndexData = null;
-      renderProjectSkillsBadge();
-    }
-    const seq = ++skillsReqSeq;
-    const refQ = force ? "&refresh=1" : "";
-    api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/skills?dir=${encodeURIComponent(dir)}${refQ}`, { timeoutMs: 10000 })
-      .then((r) => {
-        if (seq !== skillsReqSeq || key !== skillsLastKey) return;
-        skillsIndexData = { ...r, key };
-        renderProjectSkillsBadge();
-        if (!$("skills-modal")?.classList.contains("hidden")) {
-          renderSkillsModal();
-        }
-      })
-      .catch(() => {
-        if (seq !== skillsReqSeq) return;
-        skillsIndexData = null;
-        renderProjectSkillsBadge();
-      });
-  }
-
-  function openSkillsModal() {
-    closeMenus();
-    closeMobileDrawer();
-    const modal = $("skills-modal");
-    if (!modal) return;
-    modal.classList.remove("hidden");
-    const inp = $("skills-search");
-    if (inp) inp.value = "";
-    renderSkillsModal();
-    setTimeout(() => inp?.focus(), 40);
-  }
-
-  function closeSkillsModal() {
-    $("skills-modal")?.classList.add("hidden");
   }
 
   function loadNodes() {
@@ -3375,14 +3186,6 @@
       closeQuotaModal();
       return true;
     }
-    if ($("agent-md-modal") && !$("agent-md-modal").classList.contains("hidden")) {
-      closeAgentMdModal();
-      return true;
-    }
-    if ($("skills-modal") && !$("skills-modal").classList.contains("hidden")) {
-      closeSkillsModal();
-      return true;
-    }
     if (!$("dir-modal").classList.contains("hidden")) {
       closeDirModal();
       return true;
@@ -3490,55 +3293,6 @@
   });
   $("quota-refresh-btn").addEventListener("click", () => loadQuota(true));
 
-  if ($("pill-agent-md")) {
-    $("pill-agent-md").addEventListener("click", openAgentMdModal);
-  }
-  if ($("agent-md-modal-close")) {
-    $("agent-md-modal-close").addEventListener("click", closeAgentMdModal);
-  }
-  if ($("agent-md-modal")) {
-    $("agent-md-modal").addEventListener("click", (e) => {
-      if (e.target === $("agent-md-modal")) closeAgentMdModal();
-    });
-  }
-  if ($("agent-md-refresh-btn")) {
-    $("agent-md-refresh-btn").addEventListener("click", () => probeProjectAgentRule(true));
-  }
-
-  if ($("pill-skills")) {
-    $("pill-skills").addEventListener("click", openSkillsModal);
-  }
-  if ($("skills-modal-close")) {
-    $("skills-modal-close").addEventListener("click", closeSkillsModal);
-  }
-  if ($("skills-modal")) {
-    $("skills-modal").addEventListener("click", (e) => {
-      if (e.target === $("skills-modal")) closeSkillsModal();
-    });
-  }
-  if ($("skills-refresh-btn")) {
-    $("skills-refresh-btn").addEventListener("click", () => probeProjectSkills(true));
-  }
-  if ($("skills-search")) {
-    $("skills-search").addEventListener("input", renderSkillsModal);
-  }
-  if ($("skills-modal-body")) {
-    $("skills-modal-body").addEventListener("click", (e) => {
-      const card = e.target.closest("[data-skill-name]");
-      if (!card) return;
-      const sName = card.dataset.skillName || "";
-      const sPath = card.dataset.skillPath || "";
-      closeSkillsModal();
-      const inp = $("composer-input");
-      if (inp && sName) {
-        const prefix = `请按 ${sName} skill（${sPath}）处理：`;
-        inp.value = inp.value ? `${prefix}\n${inp.value}` : prefix;
-        inp.dispatchEvent(new Event("input"));
-        inp.focus();
-      }
-    });
-  }
-
   $("session-list").addEventListener("click", async (e) => {
     const newBtn = e.target.closest("[data-new-node]");
     if (newBtn) {
@@ -3558,7 +3312,7 @@
     if (moreSessBtn) {
       e.stopPropagation();
       const pkey = moreSessBtn.dataset.moreSessions;
-      state.sessionLimits[pkey] = (state.sessionLimits[pkey] || 5) + 5;
+      state.sessionLimits[pkey] = (state.sessionLimits[pkey] || 10) + 10;
       renderSessions();
       return;
     }
