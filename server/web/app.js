@@ -6,6 +6,8 @@
     nodes: [],
     favorites: [],
     models: [],
+    modelsLoading: false,
+    modelsError: "",
     sessions: [],
     quota: null,
     quotaLoading: false,
@@ -2047,16 +2049,30 @@
   }
 
   function loadModels() {
-    return api("/hub/api/models", { timeoutMs: 20000 }).then((r) => {
+    state.modelsLoading = true;
+    state.modelsError = "";
+    if (!$("model-menu").classList.contains("hidden")) {
+      renderModelList($("model-search").value || "");
+    }
+    return api("/hub/api/models", { timeoutMs: 25000 }).then((r) => {
       state.models = r.models || [];
+      state.modelsLoading = false;
+      state.modelsError = state.models.length ? "" : "服务端未返回可用模型";
       if (state.models.length && !state.models.some((m) => m.providerID === state.draftModel.providerID && m.id === state.draftModel.id)) {
         state.draftModel = { providerID: state.models[0].providerID, id: state.models[0].id };
       }
       renderTopContext();
       if (!$("model-menu").classList.contains("hidden")) {
+        renderModelEffortBar();
         renderModelList($("model-search").value || "");
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      state.modelsLoading = false;
+      state.modelsError = (err && err.message) ? err.message : "加载模型列表失败";
+      if (!$("model-menu").classList.contains("hidden")) {
+        renderModelList($("model-search").value || "");
+      }
+    });
   }
 
   function loadSessions() {
@@ -3113,6 +3129,10 @@
   }
 
   function positionMenu(anchorEl, menuEl) {
+    // 脱离 .topbar（backdrop-filter 会形成 fixed 定位包含块导致坐标叠加偏移），统一挂载到 body 下按视口精确定位
+    if (menuEl && menuEl.parentElement !== document.body) {
+      document.body.appendChild(menuEl);
+    }
     if (window.innerWidth <= 768) {
       menuEl.style.left = "";
       menuEl.style.top = "";
@@ -3120,8 +3140,10 @@
       return;
     }
     const rect = anchorEl.getBoundingClientRect();
-    menuEl.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 310)) + "px";
-    menuEl.style.top = (rect.bottom + 6) + "px";
+    const menuW = menuEl.offsetWidth || (menuEl.classList.contains("popover-model") ? 300 : 220);
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
+    menuEl.style.left = Math.round(left) + "px";
+    menuEl.style.top = Math.round(rect.bottom + 6) + "px";
   }
 
   function openNodeMenu() {
@@ -3140,9 +3162,9 @@
         </span>
       </div>
     `).join("");
-    positionMenu($("pill-node"), menu);
     $("pill-node").classList.add("menu-open");
     menu.classList.remove("hidden");
+    positionMenu($("pill-node"), menu);
   }
 
   function renderModelEffortBar() {
@@ -3174,6 +3196,21 @@
   }
 
   function renderModelList(filter = "") {
+    if (!state.models.length) {
+      if (state.modelsLoading) {
+        $("model-list").innerHTML = `<div style="padding:12px 10px;color:var(--text-light);font-size:12px;">正在加载可用模型...</div>`;
+        return;
+      }
+      if (state.modelsError) {
+        $("model-list").innerHTML = `
+          <div style="padding:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-muted);">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;" title="${esc(state.modelsError)}">模型加载失败：${esc(state.modelsError)}</span>
+            <button type="button" class="menu-retry-btn" data-retry-models="1">重试</button>
+          </div>
+        `;
+        return;
+      }
+    }
     const kw = filter.trim().toLowerCase();
     const { family: activeFam } = findModelFamilyAndEffort(activeModel());
     const families = getModelFamilies().filter((f) => {
@@ -3199,11 +3236,14 @@
     closeMenus();
     if (wasOpen) return;
     $("model-search").value = "";
+    if (!state.models.length && !state.modelsLoading) {
+      loadModels();
+    }
     renderModelEffortBar();
     renderModelList("");
-    positionMenu($("pill-model"), menu);
     $("pill-model").classList.add("menu-open");
     menu.classList.remove("hidden");
+    positionMenu($("pill-model"), menu);
     if (window.innerWidth > 768) {
       $("model-search").focus();
     }
@@ -3231,9 +3271,9 @@
         `;
       }).join("");
     }
-    positionMenu($("pill-effort"), menu);
     $("pill-effort").classList.add("menu-open");
     menu.classList.remove("hidden");
+    positionMenu($("pill-effort"), menu);
   }
 
   async function updateContextBinding(patch) {
@@ -3732,6 +3772,12 @@
   $("model-search").addEventListener("input", (e) => renderModelList(e.target.value));
   $("model-menu").addEventListener("click", async (e) => {
     if (e.target.id === "model-search") { e.stopPropagation(); return; }
+    const retryBtn = e.target.closest("[data-retry-models]");
+    if (retryBtn) {
+      e.stopPropagation();
+      loadModels();
+      return;
+    }
     const effBtn = e.target.closest("[data-pick-effort-id]");
     if (effBtn) {
       e.stopPropagation();
@@ -3759,7 +3805,12 @@
       await updateContextBinding({ model });
     });
   }
-  window.addEventListener("resize", renderTopContext);
+  window.addEventListener("resize", () => {
+    renderTopContext();
+    if (!$("node-menu").classList.contains("hidden")) positionMenu($("pill-node"), $("node-menu"));
+    if (!$("model-menu").classList.contains("hidden")) positionMenu($("pill-model"), $("model-menu"));
+    if ($("effort-menu") && !$("effort-menu").classList.contains("hidden")) positionMenu($("pill-effort"), $("effort-menu"));
+  });
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".popover-menu") && !e.target.closest(".pill-btn")) {
