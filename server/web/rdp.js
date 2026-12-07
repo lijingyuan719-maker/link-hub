@@ -187,6 +187,12 @@
     rightCtrlHeld: false,
     peerWindows: new Map(),
     remoteHandoff: null,
+    screenOffsetX: null,
+    screenOffsetY: null,
+    lastWinScreenX: null,
+    lastWinScreenY: null,
+    lastPeerDrop: null,
+    activeHoverPeerId: "",
     // 统计
     totalBytes: 0,
     windowBytes: 0,
@@ -382,9 +388,13 @@
     }
   }
 
-  function launchNativeOrBrowserPopup(url, name, dropPos = null) {
-    const w = Math.min(1440, Math.max(960, Math.round(window.screen.availWidth * 0.7)));
-    const h = Math.min(900, Math.max(620, Math.round(window.screen.availHeight * 0.76)));
+  function launchNativeOrBrowserPopup(url, name, dropPos = null, customSize = null) {
+    const w = (customSize && Number.isFinite(customSize.w))
+      ? Math.max(640, Math.round(customSize.w))
+      : Math.min(1440, Math.max(960, Math.round(window.screen.availWidth * 0.7)));
+    const h = (customSize && Number.isFinite(customSize.h))
+      ? Math.max(480, Math.round(customSize.h))
+      : Math.min(900, Math.max(620, Math.round(window.screen.availHeight * 0.76)));
     const left = dropPos && Number.isFinite(dropPos.x)
       ? Math.max(0, Math.round(dropPos.x))
       : Math.max(20, Math.min(window.screen.availWidth - w - 20, (window.screenX || 60) + 48));
@@ -410,12 +420,55 @@
     return true;
   }
 
-  function openDetachedWindow(nodeId, displayIdx = 0, multiView = false, dropPos = null) {
+  function openDetachedWindow(nodeId, displayIdx = 0, multiView = false, dropPos = null, customSize = null) {
     const targetNode = nodeId || state.nodeId;
-    const viewQ = multiView ? "&view=all" : "";
-    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}${viewQ}`;
-    const name = `link_rdp_${targetNode}_${multiView ? "all" : displayIdx}_${Date.now().toString(36)}`;
-    return launchNativeOrBrowserPopup(url, name, dropPos);
+    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}`;
+    const name = `link_rdp_${targetNode}_${displayIdx}_${Date.now().toString(36)}`;
+    return launchNativeOrBrowserPopup(url, name, dropPos, customSize);
+  }
+
+  // 一键将多显示器分别拆成多个独立 OS 窗口（非同窗竖杠拼屏），摆放在桌面上可直接跨窗拖动远端窗口
+  function openAllDisplaysAsSeparateWindows() {
+    const displays = state.displays || [];
+    if (displays.length < 2) {
+      toast("当前设备只有 1 块显示器", "info");
+      return;
+    }
+    const availW = window.screen.availWidth || 1440;
+    const availH = window.screen.availHeight || 900;
+    const winW = Math.min(1180, Math.max(680, Math.floor((availW - 36) / 2)));
+    const winH = Math.min(860, Math.max(540, Math.round(availH * 0.8)));
+    const baseTop = Math.max(24, Math.round((availH - winH) / 2));
+
+    let opened = 0;
+    let slot = 1;
+    for (const d of displays) {
+      if (d.id === state.display) continue;
+      // 若该显示器已在另一个独立窗口打开，直接聚焦而不重复开窗
+      const existingPeer = findPeerByDisplay(state.nodeId, d.id);
+      if (existingPeer) {
+        broadcastPeer({ type: "focus_peer", targetWinId: existingPeer.id });
+        continue;
+      }
+      const left = Math.min(Math.max(12, availW - winW - 12), Math.max(12, 12 + slot * (winW + 12)));
+      const ok = openDetachedWindow(state.nodeId, d.id, false, { x: left, y: baseTop }, { w: winW, h: winH });
+      if (ok) {
+        opened += 1;
+        slot += 1;
+        // 主窗口标签栏同步移除已拆出的显示器标签（关闭独立窗时自动收回）
+        const tid = makeRdpTabId(state.nodeId, d.id, false);
+        const idx = state.desktopTabs.findIndex((t) => t.id === tid);
+        if (idx >= 0 && state.desktopTabs.length > 1 && state.activeTabId !== tid) {
+          state.desktopTabs.splice(idx, 1);
+        }
+      }
+    }
+    renderWorkspaceTabs();
+    if (opened > 0) {
+      toast(`已拉出 ${opened} 个独立显示器窗口，可自由摆放并在窗口间直接拖动远端窗口`, "success");
+    } else {
+      toast("另一块显示器已在独立窗口中打开，可直接把远端窗口跨窗拖过去", "info");
+    }
   }
 
   function openDetachedChatWindow(dropPos = null) {
@@ -432,7 +485,7 @@
     }
     displayTabs.classList.remove("hidden");
     const dispHtml = state.displays.map((d) => {
-      const active = !state.multiView && d.id === state.display;
+      const active = d.id === state.display;
       const shortName = d.primary ? "主显示器" : `显示器 ${d.id + 1}`;
       const sizeStr = (d.width && d.height) ? `${d.width}×${d.height}` : "";
       return `
@@ -444,18 +497,13 @@
       `;
     }).join("");
 
-    let multiBtns = "";
+    let popAllBtn = "";
     if (state.displays.length > 1) {
-      multiBtns = `
-        <button type="button" class="rdp-dtab rdp-dtab-action ${state.multiView ? "active" : ""}" data-dtab-multi="toggle" title="将全部显示器并排同屏显示，支持把窗口跨屏拖动">⊞ 双屏并排</button>
+      popAllBtn = `
+        <button type="button" class="rdp-dtab rdp-dtab-action" data-dtab-pop-all="1" title="把其他显示器也拉成独立窗口，自由摆放并支持窗口间直接拖动远端窗口">⧉ 独立双窗</button>
       `;
-      if (state.multiView) {
-        multiBtns += `
-          <button type="button" class="rdp-dtab rdp-dtab-action" data-dtab-multi="orient" title="切换左右并排 / 上下排列">${state.multiVertical ? "↕ 上下" : "↔ 左右"}</button>
-        `;
-      }
     }
-    displayTabs.innerHTML = dispHtml + multiBtns;
+    displayTabs.innerHTML = dispHtml + popAllBtn;
   }
 
   function teardownMultiPanes() {
@@ -1248,19 +1296,97 @@
     }
   }
 
-  // 多独立窗口同设备状态广播与跨窗拖动手柄交接
+  // 多独立窗口同设备状态广播、全局屏幕坐标校准与无缝跨窗拖窗路由
+  function calibrateScreenOffset(e) {
+    if (!e || typeof e.screenX !== "number" || typeof e.clientX !== "number") return;
+    if (!Number.isFinite(e.screenX) || !Number.isFinite(e.clientX)) return;
+    state.screenOffsetX = e.screenX - e.clientX;
+    state.screenOffsetY = e.screenY - e.clientY;
+    state.lastWinScreenX = window.screenX;
+    state.lastWinScreenY = window.screenY;
+  }
+
+  function getCanvasScreenRect() {
+    if (!state.open || state.pipMode || overlay.classList.contains("hidden")) return null;
+    const r = canvas.getBoundingClientRect();
+    if (!r || r.width < 20 || r.height < 20) return null;
+    // 若用户移动了浏览器/客户端窗口位置，则清除旧偏移重新估算，直到下一次鼠标经过精确校准
+    if (state.lastWinScreenX !== null && (window.screenX !== state.lastWinScreenX || window.screenY !== state.lastWinScreenY)) {
+      state.screenOffsetX = null;
+      state.screenOffsetY = null;
+    }
+    const ox = (state.screenOffsetX !== null)
+      ? state.screenOffsetX
+      : (window.screenX || 0) + Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2));
+    const oy = (state.screenOffsetY !== null)
+      ? state.screenOffsetY
+      : (window.screenY || 0) + Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));
+    return {
+      left: Math.round(ox + r.left),
+      top: Math.round(oy + r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    };
+  }
+
   function broadcastPeer(msg) {
     if (!dragChannel) return;
-    try { dragChannel.postMessage({ from: winId, nodeId: state.nodeId, display: state.display, ts: Date.now(), ...msg }); } catch {}
+    try {
+      const payload = { from: winId, nodeId: state.nodeId, display: state.display, ts: Date.now(), ...msg };
+      if ((msg.type === "hello" || msg.type === "alive") && !payload.rect) {
+        payload.rect = getCanvasScreenRect();
+      }
+      dragChannel.postMessage(payload);
+    } catch {}
   }
 
   function hasSiblingPeerWindow() {
     const now = Date.now();
     for (const [id, info] of state.peerWindows.entries()) {
-      if (now - info.ts > 10000) state.peerWindows.delete(id);
+      if (now - info.ts > 12000) state.peerWindows.delete(id);
       else if (info.nodeId === state.nodeId) return true;
     }
     return false;
+  }
+
+  function findPeerByDisplay(nodeId, displayIdx) {
+    const now = Date.now();
+    for (const [id, info] of state.peerWindows.entries()) {
+      if (now - info.ts > 12000) { state.peerWindows.delete(id); continue; }
+      if (info.nodeId === nodeId && info.display === displayIdx) return { id, ...info };
+    }
+    return null;
+  }
+
+  function hitTestPeerWindow(screenX, screenY) {
+    if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) return null;
+    const now = Date.now();
+    for (const [id, info] of state.peerWindows.entries()) {
+      if (now - info.ts > 12000) { state.peerWindows.delete(id); continue; }
+      if (info.nodeId !== state.nodeId || !info.rect || info.rect.width < 20 || info.rect.height < 20) continue;
+      const rc = info.rect;
+      if (screenX >= rc.left && screenX <= rc.left + rc.width && screenY >= rc.top && screenY <= rc.top + rc.height) {
+        return {
+          winId: id,
+          display: info.display,
+          nx: clamp((screenX - rc.left) / rc.width, 0, 1),
+          ny: clamp((screenY - rc.top) / rc.height, 0, 1),
+        };
+      }
+    }
+    return null;
+  }
+
+  function setPeerDragHover(targetWinId) {
+    const next = targetWinId || "";
+    if (state.activeHoverPeerId === next) return;
+    if (state.activeHoverPeerId) {
+      broadcastPeer({ type: "drag_hover", targetWinId: state.activeHoverPeerId, active: false });
+    }
+    state.activeHoverPeerId = next;
+    if (next) {
+      broadcastPeer({ type: "drag_hover", targetWinId: next, active: true });
+    }
   }
 
   if (dragChannel) {
@@ -1268,22 +1394,53 @@
       const m = ev.data;
       if (!m || m.from === winId) return;
       if (m.type === "hello" || m.type === "alive") {
-        if (m.nodeId) state.peerWindows.set(m.from, { nodeId: m.nodeId, display: m.display, ts: Date.now() });
+        if (m.nodeId) {
+          state.peerWindows.set(m.from, {
+            nodeId: m.nodeId,
+            display: typeof m.display === "number" ? m.display : 0,
+            rect: m.rect || null,
+            ts: Date.now(),
+          });
+        }
         if (m.type === "hello" && state.open && state.nodeId) broadcastPeer({ type: "alive" });
+      } else if (m.type === "query_rect") {
+        if (state.open && state.nodeId && (!m.nodeId || m.nodeId === state.nodeId)) {
+          broadcastPeer({ type: "alive" });
+        }
       } else if (m.type === "bye") {
         state.peerWindows.delete(m.from);
+      } else if (m.type === "drag_hover") {
+        overlay.classList.toggle("peer-drag-target", Boolean(m.active && m.targetWinId === winId));
+      } else if (m.type === "focus_peer") {
+        if (m.targetWinId === winId) {
+          try { window.focus(); } catch {}
+        }
       } else if (m.type === "drag_handoff" && state.open && m.nodeId === state.nodeId) {
         state.remoteHandoff = { buttons: m.buttons || 1, button: m.button || "left", ts: Date.now() };
       } else if (m.type === "drag_done" && m.nodeId === state.nodeId) {
         state.remoteHandoff = null;
         state.activeButtons = 0;
+        overlay.classList.remove("peer-drag-target");
       } else if (m.type === "tab_return" && m.tab) {
         reclaimDetachedTab(m.tab);
       }
     };
     setInterval(() => {
       if (state.open && state.nodeId) broadcastPeer({ type: "alive" });
-    }, 4000);
+    }, 2500);
+    // 窗口在桌面上被拖动到新位置时，实时同步最新屏幕坐标给其它显示器窗口
+    let lastBroadX = window.screenX;
+    let lastBroadY = window.screenY;
+    setInterval(() => {
+      if (!state.open || !state.nodeId || !hasSiblingPeerWindow()) return;
+      if (window.screenX !== lastBroadX || window.screenY !== lastBroadY) {
+        lastBroadX = window.screenX;
+        lastBroadY = window.screenY;
+        state.screenOffsetX = null;
+        state.screenOffsetY = null;
+        broadcastPeer({ type: "alive" });
+      }
+    }, 700);
     const handleWindowUnload = () => {
       returnCurrentTabToMain();
       broadcastPeer({ type: "bye" });
@@ -1637,6 +1794,8 @@
     flushTouchWheel();
     hideGestureBadge();
     virtualCursor.classList.remove("dragging");
+    overlay.classList.remove("peer-drag-target");
+    setPeerDragHover("");
     overlay.style.setProperty("--rdp-kb-offset", "0px");
     releaseAllInputs();
     broadcastPeer({ type: "bye" });
@@ -2299,7 +2458,7 @@
     });
   }
 
-  // 桌面端分页式显示器标签栏（点击切换 · 点击 ↗ 拆窗 · 向下/向外拖拽直接拉出独立窗口 · 一键双屏并排）
+  // 桌面端分页式显示器标签栏（点击切换 · 点击 ↗ 拆窗 · 向下/向外拖拽拉出独立窗口 · 一键独立双窗）
   if (displayTabs) {
     let tabTear = null;
     displayTabs.addEventListener("click", (e) => {
@@ -2310,17 +2469,8 @@
         openDetachedWindow(state.nodeId, did, false);
         return;
       }
-      const multiBtn = e.target.closest("[data-dtab-multi]");
-      if (multiBtn) {
-        const act = multiBtn.dataset.dtabMulti;
-        if (act === "toggle") {
-          if (state.multiView) exitMultiView(state.display);
-          else enterMultiView();
-        } else if (act === "orient" && state.multiView) {
-          state.multiVertical = !state.multiVertical;
-          multiGrid.classList.toggle("vertical", state.multiVertical);
-          renderDisplayTabs();
-        }
+      if (e.target.closest("[data-dtab-pop-all]")) {
+        openAllDisplaysAsSeparateWindows();
         return;
       }
       const tab = e.target.closest("[data-dtab-display]");
@@ -2338,7 +2488,7 @@
     });
 
     displayTabs.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("[data-dtab-pop], [data-dtab-multi]")) return;
+      if (e.button !== 0 || e.target.closest("[data-dtab-pop], [data-dtab-pop-all]")) return;
       const tab = e.target.closest("[data-dtab-display]");
       if (!tab) return;
       const did = parseInt(tab.dataset.dtabDisplay, 10) || 0;
@@ -2587,7 +2737,9 @@
 
   canvas.addEventListener("pointerenter", (e) => {
     if (e.pointerType !== "mouse" || isRecentTouch() || !state.hasFrame || state.pipMode || state.multiView) return;
-    // 若用户从另一个独立的远控显示器窗口拖着 Mac 窗口跨屏滑入本窗口，无缝接管拖动！
+    calibrateScreenOffset(e);
+    if (hasSiblingPeerWindow()) broadcastPeer({ type: "alive" });
+    // 兼容旧交接路径：若源窗口已释放捕获且鼠标按住拖入本窗，直接接管
     if (state.remoteHandoff && (Date.now() - state.remoteHandoff.ts < 3000) && (e.buttons & 7)) {
       state.activeButtons = e.buttons & 7;
       state.activeDragDisplay = state.display;
@@ -2601,28 +2753,56 @@
 
   canvas.addEventListener("pointermove", (e) => {
     if (e.pointerType !== "mouse" || isRecentTouch() || !state.hasFrame || state.pipMode || state.multiView) return;
-    const pt = clientPointToNormalized(e.clientX, e.clientY);
-    if (!pt) return;
+    calibrateScreenOffset(e);
     const btns = e.buttons & 7;
+
     if (state.activeButtons !== 0 && btns === 0) {
       // 用户在窗口外松开了鼠标按键，自动补发释放防止远端粘滞
       state.activeButtons = 0;
+      setPeerDragHover("");
       flushPendingMouseMove();
-      sendMouse("up", pt.nx, pt.ny, { display: state.display, button: "left", buttons: 0, ...extractMouseMods(e) });
+      const peer = hitTestPeerWindow(e.screenX, e.screenY) || state.lastPeerDrop;
+      if (peer && state.activeDragDisplay !== state.display) {
+        sendMouse("up", peer.nx, peer.ny, { display: peer.display, button: "left", buttons: 0, ...extractMouseMods(e) });
+      } else {
+        const pt = clientPointToNormalized(e.clientX, e.clientY);
+        if (pt) sendMouse("up", pt.nx, pt.ny, { display: state.display, button: "left", buttons: 0, ...extractMouseMods(e) });
+      }
+      state.lastPeerDrop = null;
+      state.activeDragDisplay = state.display;
       broadcastPeer({ type: "drag_done" });
       return;
     }
-    // 如果存在同设备的另一个独立远控窗口，拖到本窗边缘时主动交接拖动手柄
-    if ((btns & 1) && hasSiblingPeerWindow()) {
-      const nearEdge = e.clientX <= 2 || e.clientX >= window.innerWidth - 2 || e.clientY <= 2 || e.clientY >= window.innerHeight - 2;
-      if (nearEdge) {
-        flushPendingMouseMove();
-        sendMouse("move", pt.nx, pt.ny, { display: state.display, buttons: btns, ...extractMouseMods(e) });
-        try { canvas.releasePointerCapture(e.pointerId); } catch {}
-        broadcastPeer({ type: "drag_handoff", buttons: btns, button: "left" });
+
+    // 核心：按住鼠标拖窗且存在同设备的另一块独立显示器窗口时，保持 PointerCapture，
+    // 直接按全局屏幕坐标实时路由到目标独立窗口所属的远端显示器，全程不断拖、不丢 pointerup！
+    if (btns !== 0 && hasSiblingPeerWindow()) {
+      const peer = hitTestPeerWindow(e.screenX, e.screenY);
+      if (peer) {
+        state.activeDragDisplay = peer.display;
+        state.lastPeerDrop = peer;
+        setPeerDragHover(peer.winId);
+        sendMouseMoveThrottled(peer.nx, peer.ny, { display: peer.display, buttons: btns, ...extractMouseMods(e) });
         return;
       }
+      // 若鼠标正穿过两个独立窗口之间的桌面缝隙：
+      const rect = canvas.getBoundingClientRect();
+      const insideSelf = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+      if (!insideSelf) {
+        setPeerDragHover("");
+        if (state.activeDragDisplay !== state.display) {
+          // 已进入过另一块屏但在窗外缝隙中，暂不把窗口扯回原屏，等待进入目标窗或返回本窗
+          return;
+        }
+      } else {
+        setPeerDragHover("");
+        state.activeDragDisplay = state.display;
+        state.lastPeerDrop = null;
+      }
     }
+
+    const pt = clientPointToNormalized(e.clientX, e.clientY);
+    if (!pt) return;
     sendMouseMoveThrottled(pt.nx, pt.ny, { display: state.display, buttons: btns, ...extractMouseMods(e) });
   });
 
@@ -2632,12 +2812,17 @@
     e.preventDefault();
     closePopovers();
     stage.focus();
+    calibrateScreenOffset(e);
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (!pt) return;
     flushPendingMouseMove();
     const btn = mapMouseButton(e.button);
     state.activeButtons = (e.buttons & 7) || buttonBit(e.button);
     state.activeDragDisplay = state.display;
+    state.lastPeerDrop = null;
+    setPeerDragHover("");
+    // 按下瞬间向所有同设备独立窗口广播一次坐标刷新，确保跨窗拖动前拿到最新窗口位置
+    if (hasSiblingPeerWindow()) broadcastPeer({ type: "query_rect" });
     try { canvas.setPointerCapture(e.pointerId); } catch {}
     sendMouse("down", pt.nx, pt.ny, { display: state.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
   });
@@ -2645,14 +2830,38 @@
   canvas.addEventListener("pointerup", (e) => {
     if (e.pointerType !== "mouse" || isRecentTouch() || !state.hasFrame || state.pipMode || state.multiView) return;
     e.preventDefault();
-    const pt = clientPointToNormalized(e.clientX, e.clientY);
-    if (!pt) return;
     flushPendingMouseMove();
     const btn = mapMouseButton(e.button);
     state.activeButtons = e.buttons & 7;
     try { canvas.releasePointerCapture(e.pointerId); } catch {}
+    setPeerDragHover("");
+
+    const peer = hasSiblingPeerWindow() ? hitTestPeerWindow(e.screenX, e.screenY) : null;
+    if (peer) {
+      sendMouse("up", peer.nx, peer.ny, { display: peer.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
+      if (state.activeButtons === 0) {
+        broadcastPeer({ type: "focus_peer", targetWinId: peer.winId });
+        broadcastPeer({ type: "drag_done" });
+      }
+      state.lastPeerDrop = null;
+      state.activeDragDisplay = state.display;
+      return;
+    }
+    if (state.activeDragDisplay !== state.display && state.lastPeerDrop) {
+      const drop = state.lastPeerDrop;
+      sendMouse("up", drop.nx, drop.ny, { display: drop.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
+      if (state.activeButtons === 0) broadcastPeer({ type: "drag_done" });
+      state.lastPeerDrop = null;
+      state.activeDragDisplay = state.display;
+      return;
+    }
+
+    const pt = clientPointToNormalized(e.clientX, e.clientY);
+    if (!pt) return;
     sendMouse("up", pt.nx, pt.ny, { display: state.display, button: btn, buttons: state.activeButtons, ...extractMouseMods(e) });
     if (state.activeButtons === 0) broadcastPeer({ type: "drag_done" });
+    state.lastPeerDrop = null;
+    state.activeDragDisplay = state.display;
   });
 
   canvas.addEventListener("wheel", (e) => {
@@ -3536,8 +3745,10 @@
     if (!state.desktopTabsReady || !isDesktopViewport()) return;
     const dev = shortNodeTitle(state.nodeId);
     const displays = state.displays || [];
-    // 主工作台窗口：多显示器设备自动铺出每个显示器标签 + 双屏并排标签（像 UU远程 / 浏览器标签页，一拖即拆出！）
+    // 主工作台窗口：多显示器设备铺出每个独立显示器标签（不再生成竖杠「双屏并排」标签，支持逐个拖出或一键拉成独立双窗！）
     if (!state.standalone && displays.length > 0) {
+      // 清理可能残留的旧并排标签
+      state.desktopTabs = state.desktopTabs.filter((t) => !(t.kind === "rdp" && t.nodeId === state.nodeId && t.multiView));
       for (const d of displays) {
         const tid = makeRdpTabId(state.nodeId, d.id, false);
         const lbl = `🖥 ${dev} · ${d.primary ? "主显示器" : `显示器 ${d.id + 1}`}`;
@@ -3559,33 +3770,13 @@
           });
         }
       }
-      if (displays.length > 1) {
-        const mid = makeRdpTabId(state.nodeId, 0, true);
-        if (!state.desktopTabs.some((t) => t.id === mid)) {
-          state.desktopTabs.push({
-            id: mid,
-            kind: "rdp",
-            nodeId: state.nodeId,
-            display: 0,
-            multiView: true,
-            label: `⊞ ${dev} · 双屏并排`,
-            sub: "",
-            closable: true,
-          });
-        }
-      }
     } else {
       // 独立远控窗口：更新当前标签名称与分辨率
       const cur = state.desktopTabs.find((t) => t.id === state.activeTabId);
       if (cur && cur.kind === "rdp") {
-        if (cur.multiView) {
-          cur.label = `⊞ ${dev} · 双屏并排`;
-          cur.sub = "";
-        } else {
-          const d = displays.find((x) => x.id === cur.display);
-          cur.label = `🖥 ${dev} · ${d && d.primary ? "主显示器" : `显示器 ${cur.display + 1}`}`;
-          cur.sub = (d && d.width && d.height) ? `${d.width}×${d.height}` : "";
-        }
+        const d = displays.find((x) => x.id === cur.display);
+        cur.label = `🖥 ${dev} · ${d && d.primary ? "主显示器" : `显示器 ${cur.display + 1}`}`;
+        cur.sub = (d && d.width && d.height) ? `${d.width}×${d.height}` : "";
       }
     }
     renderWorkspaceTabs();
@@ -3692,30 +3883,38 @@
 
   function renderWorkspaceTabs() {
     if (!linkTabList || !state.desktopTabsReady) return;
+    const isDetached = state.standalone || isDetachedPage;
     const tabsHtml = state.desktopTabs.map((t) => {
       const act = t.id === state.activeTabId ? "active" : "";
+      const popHtml = (!isDetached && t.kind === "rdp")
+        ? `<button type="button" class="link-wtab-pop" data-wtab-pop="${esc(t.id)}" title="拉出为独立窗口（支持多显示器间跨窗拖动远端窗口）">↗</button>`
+        : "";
       const closeHtml = t.closable
         ? `<button type="button" class="link-wtab-close" data-wtab-close="${esc(t.id)}" title="关闭标签页">✕</button>`
         : "";
       const subHtml = t.sub ? `<span class="link-wtab-sub">${esc(t.sub)}</span>` : "";
-      const tip = (state.standalone || isDetachedPage)
+      const tip = isDetached
         ? "独立窗口 · 关闭窗口自动收回主窗口标签栏"
-        : "单击切换 · 向下/向外拖出即拆为独立原生窗口";
+        : "单击切换 · 点 ↗ 或向下拖出即拆为独立窗口";
       return `
         <div class="link-wtab ${act}" role="tab" data-wtab-id="${esc(t.id)}" title="${tip}">
           <span>${esc(t.label)}</span>
           ${subHtml}
+          ${popHtml}
           ${closeHtml}
         </div>
       `;
     }).join("");
-    const dockBtnHtml = (state.standalone || isDetachedPage)
-      ? `<button type="button" class="link-wtab-dock" data-wtab-dock="1" title="关闭独立窗口并将此标签收回主窗口">↩ 收回主窗</button>`
-      : "";
-    linkTabList.innerHTML = tabsHtml + dockBtnHtml;
-
     const activeTab = state.desktopTabs.find((t) => t.id === state.activeTabId);
     const showingRdp = Boolean(activeTab && activeTab.kind === "rdp" && state.open);
+    const splitBtnHtml = (showingRdp && state.displays && state.displays.length > 1)
+      ? `<button type="button" class="link-wtab-split" data-wtab-pop-all="1" title="将其他显示器也拆成独立窗口，自由摆放并支持窗口间直接拖动远端窗口">⧉ 独立双窗</button>`
+      : "";
+    const dockBtnHtml = isDetached
+      ? `<button type="button" class="link-wtab-dock" data-wtab-dock="1" title="关闭独立窗口并将此标签收回主窗口">↩ 收回主窗</button>`
+      : "";
+    linkTabList.innerHTML = tabsHtml + splitBtnHtml + dockBtnHtml;
+
     if (linkTabRdpTools) linkTabRdpTools.classList.toggle("hidden", !showingRdp);
     if (barAnnotateBtn) barAnnotateBtn.classList.toggle("hidden", state.standalone);
     syncPresetButtons();
@@ -3843,6 +4042,18 @@
         else window.close();
         return;
       }
+      if (e.target.closest("[data-wtab-pop-all]")) {
+        e.stopPropagation();
+        openAllDisplaysAsSeparateWindows();
+        return;
+      }
+      const popEl = e.target.closest("[data-wtab-pop]");
+      if (popEl) {
+        e.stopPropagation();
+        const tab = state.desktopTabs.find((t) => t.id === popEl.dataset.wtabPop);
+        if (tab) tearOutWorkspaceTab(tab, null);
+        return;
+      }
       const closeEl = e.target.closest("[data-wtab-close]");
       if (closeEl) {
         e.stopPropagation();
@@ -3856,7 +4067,7 @@
     });
 
     linkTabList.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("[data-wtab-close], [data-wtab-dock]")) return;
+      if (e.button !== 0 || e.target.closest("[data-wtab-close], [data-wtab-dock], [data-wtab-pop], [data-wtab-pop-all]")) return;
       const tabEl = e.target.closest("[data-wtab-id]");
       if (!tabEl) return;
       const tab = state.desktopTabs.find((t) => t.id === tabEl.dataset.wtabId);
@@ -3963,7 +4174,10 @@
   if (barFullscreenBtn) barFullscreenBtn.addEventListener("click", () => fullscreenBtn && fullscreenBtn.click());
 
   window.addEventListener("resize", () => {
-    if (state.open && !state.pipMode) applyViewportTransform();
+    if (state.open && !state.pipMode) {
+      applyViewportTransform();
+      if (hasSiblingPeerWindow()) broadcastPeer({ type: "alive" });
+    }
     if (state.desktopTabsReady) {
       const show = isDesktopViewport();
       document.body.classList.toggle("has-desktop-tabs", show);

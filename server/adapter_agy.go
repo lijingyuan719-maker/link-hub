@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -523,7 +524,7 @@ func (a *AGYAdapter) pickFastTitleModel(fallback *ModelRef) string {
 	if fallback != nil && strings.TrimSpace(fallback.ID) != "" {
 		return fallback.ID
 	}
-	return "gemini-4-hydrogen-low"
+	return ""
 }
 
 func cleanGeneratedTitle(raw string) string {
@@ -604,23 +605,33 @@ func (a *AGYAdapter) AutoTitleSession(ctx context.Context, id string) (string, e
 	)
 
 	modelID := a.pickFastTitleModel(fallbackModel)
-	tctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(tctx, a.agyBin,
-		"--print",
+	// agy 的 --print 参数需要紧跟 prompt（--print=...），否则会吞掉紧随其后的布尔开关参数
+	args := []string{
 		"--disable-slash-commands",
 		"--output-format", "text",
-		"--model", modelID,
-		prompt,
-	)
+		"--effort", "low",
+	}
+	if modelID != "" {
+		args = append(args, "--model", modelID)
+	}
+	args = append(args, "--print="+prompt)
+	cmd := exec.CommandContext(tctx, a.agyBin, args...)
 	cmd.Dir = a.workspaceDir
 	cmd.Env = a.cmdEnv()
-	raw, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("生成智能标题失败: %v (%s)", err, truncateRunes(string(raw), 160))
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		errDetail := strings.TrimSpace(stderrBuf.String())
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(stdoutBuf.String())
+		}
+		return "", fmt.Errorf("生成智能标题失败: %v (%s)", err, truncateRunes(errDetail, 160))
 	}
 
-	title := cleanGeneratedTitle(string(raw))
+	title := cleanGeneratedTitle(stdoutBuf.String())
 	if title == "" {
 		return "", errors.New("模型未返回有效标题")
 	}
