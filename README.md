@@ -96,7 +96,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o link-server .
 
 1. **MCP 能力通道**：在各电脑运行 `mcp-proxy`（参考 `deploy/mcp-proxy.*.example.json`），将本地 `18080` 通过 OpenSSH 反向隧道映射到云端 `18101`（Mac）/ `18102`（Windows）。
 2. **远程桌面与 P2P（可选）**：
-   - **Windows**：编译 `windows/rdp-agent/MeshPilotRdp.csproj`（同目录放置 `ffmpeg.exe` 即可启用 DXGI + 硬件 H.264），监听 `127.0.0.1:18092`；交叉编译 `p2p-agent` 监听 `127.0.0.1:18094`。
+   - **Windows**：编译 `windows/rdp-agent/MeshPilotRdp.csproj`（同目录放置 `ffmpeg.exe` 即可启用 DXGI + 硬件 H.264），监听 `127.0.0.1:18092`；交叉编译 `p2p-agent` 监听 `127.0.0.1:18094`；可运行 `windows/rdp-agent/install_tasks.ps1` 一键注册交互式开机自启与断线守护计划任务（`Link-RdpAgent` / `Link-RdpP2P` / `Link-RdpTunnel`）。
    - **macOS**：直接运行 `bash macos/rdp-agent/setup_signing_cert.sh`（一次性生成本机 10 年期 `codeSign` 签名证书并构建 `/Applications/LinkRDP.app`，内置自动托管 `link-p2p` 并安装开机自启 `LaunchAgent`），随后仅需在「系统设置 → 隐私与安全性」中为 `LinkRDP` 开启一次「录屏与系统录音」与「辅助功能」权限；此后重新编译更新均直接运行 `bash macos/rdp-agent/build_and_sign.sh`，macOS 将自动沿用已有授权无需重复配置。
    - 建立独立反向隧道：
 

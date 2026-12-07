@@ -858,6 +858,11 @@ internal static class Program
                     inputs.Add(Native.MouseInput(0, 0, unchecked((uint)hwheelVal), Native.MOUSEEVENTF_HWHEEL));
                 }
                 break;
+            case "release_all":
+                inputs.Add(Native.MouseInput(0, 0, 0, Native.MOUSEEVENTF_LEFTUP));
+                inputs.Add(Native.MouseInput(0, 0, 0, Native.MOUSEEVENTF_RIGHTUP));
+                inputs.Add(Native.MouseInput(0, 0, 0, Native.MOUSEEVENTF_MIDDLEUP));
+                break;
         }
 
         if (inputs.Count > 0)

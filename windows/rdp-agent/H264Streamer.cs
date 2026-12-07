@@ -16,9 +16,20 @@ namespace MeshPilotRdp;
 /// </summary>
 internal static class H264Streamer
 {
+    private sealed class ActiveStream
+    {
+        public required CancellationTokenSource Cts;
+        public required Process Proc;
+        public required long StartedTicks;
+    }
+
     private static string? _ffmpegPath;
     private static string? _detectedEncoder;
     private static readonly object DetectLock = new();
+    private static readonly object StreamsLock = new();
+    // Windows DXGI 桌面复制单屏硬上限为 4 路会话：单屏最多保留 2 路并发流（兼容主连接 + P2P 平滑切换），新流进入时自动淘汰最旧僵死进程
+    private static readonly Dictionary<int, List<ActiveStream>> ActiveByDisplay = new();
+    private const int MaxConcurrentPerDisplay = 2;
 
     public static string? FindFfmpeg()
     {
@@ -141,6 +152,33 @@ internal static class H264Streamer
         string filter = $"ddagrab=output_idx={displayIdx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={dstW}:{dstH}:flags=fast_bilinear,format={pixFmt}";
         string args = $"-hide_banner -loglevel error -fflags nobuffer -flags low_delay -filter_complex \"{filter}\" {encArgs} -f h264 pipe:1";
 
+        // 启动新流前先释放同屏超限的旧流，绝不耗尽 Windows DXGI 4 路桌面复制上限
+        List<ActiveStream>? evicted = null;
+        lock (StreamsLock)
+        {
+            if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
+            {
+                list = new List<ActiveStream>();
+                ActiveByDisplay[displayIdx] = list;
+            }
+            list.RemoveAll(s => { try { return s.Proc.HasExited; } catch { return true; } });
+            while (list.Count >= MaxConcurrentPerDisplay)
+            {
+                evicted ??= new List<ActiveStream>();
+                evicted.Add(list[0]);
+                list.RemoveAt(0);
+            }
+        }
+        if (evicted != null)
+        {
+            foreach (var old in evicted)
+            {
+                try { old.Cts.Cancel(); } catch { }
+                try { if (!old.Proc.HasExited) old.Proc.Kill(true); } catch { }
+            }
+            try { await Task.Delay(80, ct); } catch { return; }
+        }
+
         var psi = new ProcessStartInfo(ff, args)
         {
             UseShellExecute = false,
@@ -156,10 +194,43 @@ internal static class H264Streamer
             return;
         }
 
-        // 消费 stderr 防止缓冲区满阻塞
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var streamEntry = new ActiveStream
+        {
+            Cts = linkedCts,
+            Proc = proc,
+            StartedTicks = Environment.TickCount64
+        };
+        lock (StreamsLock)
+        {
+            if (!ActiveByDisplay.TryGetValue(displayIdx, out var list))
+            {
+                list = new List<ActiveStream>();
+                ActiveByDisplay[displayIdx] = list;
+            }
+            list.Add(streamEntry);
+        }
+        using var killReg = linkedCts.Token.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(true); } catch { }
+        });
+
+        // 实时记录 stderr 到日志（既防止缓冲区满阻塞，也便于排障）
         _ = Task.Run(async () =>
         {
-            try { await proc.StandardError.ReadToEndAsync(); } catch { }
+            try
+            {
+                while (true)
+                {
+                    var line = await proc.StandardError.ReadLineAsync();
+                    if (line == null) break;
+                    if (!string.IsNullOrWhiteSpace(line))
+                    {
+                        Console.Error.WriteLine($"[H264Streamer d={displayIdx}] {line}");
+                    }
+                }
+            }
+            catch { }
         });
 
         resp.StatusCode = 200;
@@ -225,8 +296,10 @@ internal static class H264Streamer
             BinaryPrimitives.WriteUInt32BigEndian(frameBuf.AsSpan(16, 4), (uint)sw.ElapsedMilliseconds);
             Buffer.BlockCopy(auBytes, 0, frameBuf, 20, auBytes.Length);
 
-            await outStream.WriteAsync(frameBuf, 0, frameBuf.Length, ct);
-            await outStream.FlushAsync(ct);
+            using var writeCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+            writeCts.CancelAfter(5000);
+            await outStream.WriteAsync(frameBuf, 0, frameBuf.Length, writeCts.Token);
+            await outStream.FlushAsync(writeCts.Token);
         }
 
         async Task ProcessNalAsync(byte[] nal)
@@ -270,9 +343,11 @@ internal static class H264Streamer
 
         try
         {
-            while (!ct.IsCancellationRequested && !proc.HasExited)
+            while (!linkedCts.IsCancellationRequested && !proc.HasExited)
             {
-                int n = await stdout.ReadAsync(readBuf, 0, readBuf.Length, ct);
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token);
+                readCts.CancelAfter(10000);
+                int n = await stdout.ReadAsync(readBuf, 0, readBuf.Length, readCts.Token);
                 if (n <= 0) break;
                 pending.Write(readBuf, 0, n);
 
@@ -299,6 +374,13 @@ internal static class H264Streamer
         catch { }
         finally
         {
+            lock (StreamsLock)
+            {
+                if (ActiveByDisplay.TryGetValue(displayIdx, out var list))
+                {
+                    list.Remove(streamEntry);
+                }
+            }
             try { if (!proc.HasExited) proc.Kill(true); } catch { }
         }
     }
