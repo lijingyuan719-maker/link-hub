@@ -390,6 +390,49 @@ func (a *AGYAdapter) UpdateSession(ctx context.Context, id string, title *string
 	return err
 }
 
+// SetSessionArchived 将会话归档或从归档恢复（保留全部历史记录与磁盘文件，不删除数据）
+func (a *AGYAdapter) SetSessionArchived(ctx context.Context, id string, archived bool) error {
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	var cancelFn context.CancelFunc
+	var w *agyWorker
+	if archived {
+		if c, ok := a.cancels[id]; ok {
+			cancelFn = c
+			delete(a.cancels, id)
+		}
+		w = a.workers[id]
+		delete(a.workers, id)
+		rec.Busy = false
+		rec.BusyStartedAt = 0
+		rec.Archived = true
+		rec.ArchivedAt = time.Now().UnixMilli()
+	} else {
+		rec.Archived = false
+		rec.ArchivedAt = 0
+	}
+	err := a.saveLocked(rec)
+	a.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	if w != nil {
+		w.close()
+	}
+	if err == nil {
+		act := "unarchived"
+		if archived {
+			act = "archived"
+		}
+		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": act})
+	}
+	return err
+}
+
 func (a *AGYAdapter) DeleteSession(ctx context.Context, id string) error {
 	a.mu.Lock()
 	if cancel, ok := a.cancels[id]; ok {
@@ -654,6 +697,10 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 	doneCh := make(chan struct{})
 	rec.Messages = append(rec.Messages, userMsg)
 	rec.UpdatedAt = now
+	if rec.Archived {
+		rec.Archived = false
+		rec.ArchivedAt = 0
+	}
 	rec.Busy = true
 	rec.BusyStartedAt = now
 	nodeID := rec.NodeID

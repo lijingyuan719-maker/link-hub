@@ -551,6 +551,34 @@ body.native-desktop .sidebar-head .new-chat-btn {
 }
 .session-op-btn .icon-svg { width: 12px; height: 12px; }
 .session-op-btn:hover { background: var(--bg-hover); color: var(--text); }
+.session-op-btn.danger:hover { background: rgba(239, 68, 68, 0.14); color: var(--red); }
+
+.tree-archived-section {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tree-archived-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 11.8px;
+  font-weight: 550;
+  color: var(--text-light);
+  user-select: none;
+  transition: background 0.12s, color 0.12s;
+}
+.tree-archived-head:hover { background: var(--bg-hover); color: var(--text-muted); }
+.session-item.is-archived { opacity: 0.72; }
+.session-item.is-archived:hover,
+.session-item.is-archived.active { opacity: 1; }
 
 .sidebar-foot {
   border-top: 1px solid var(--border);

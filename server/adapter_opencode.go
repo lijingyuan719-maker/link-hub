@@ -124,12 +124,24 @@ func toHubSession(s ocSession) HubSession {
 	if title == "" {
 		title = "新对话"
 	}
+	var archived bool
+	var archivedAt int64
+	if hubRaw, ok := s.Metadata["hub"].(map[string]any); ok {
+		if v, ok := hubRaw["archived"].(bool); ok {
+			archived = v
+		}
+		if v, ok := hubRaw["archivedAt"].(float64); ok {
+			archivedAt = int64(v)
+		}
+	}
 	return HubSession{
 		ID:         s.ID,
 		Title:      title,
 		CreatedAt:  s.Time.Created,
 		UpdatedAt:  s.Time.Updated,
 		Busy:       s.Time.Busy > s.Time.Idle,
+		Archived:   archived,
+		ArchivedAt: archivedAt,
 		Outcome:    s.Outcome,
 		NodeID:     nodeID,
 		ProjectDir: projectDir,
@@ -246,6 +258,31 @@ func (a *OpenCodeAdapter) UpdateSession(ctx context.Context, id string, title *s
 		return err
 	}
 	return a.applyBinding(ctx, id, title, nodeID, projectDir, model, cur.Metadata)
+}
+
+func (a *OpenCodeAdapter) SetSessionArchived(ctx context.Context, id string, archived bool) error {
+	cur, err := a.GetSession(ctx, id)
+	if err != nil {
+		return err
+	}
+	meta := map[string]any{}
+	for k, v := range cur.Metadata {
+		meta[k] = v
+	}
+	hub := map[string]any{}
+	if prev, ok := meta["hub"].(map[string]any); ok {
+		for k, v := range prev {
+			hub[k] = v
+		}
+	}
+	hub["archived"] = archived
+	if archived {
+		hub["archivedAt"] = time.Now().UnixMilli()
+	} else {
+		delete(hub, "archivedAt")
+	}
+	meta["hub"] = hub
+	return a.doJSON(ctx, http.MethodPatch, "/api/session/"+id, map[string]any{"metadata": meta}, nil)
 }
 
 func (a *OpenCodeAdapter) DeleteSession(ctx context.Context, id string) error {

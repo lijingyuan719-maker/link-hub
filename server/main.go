@@ -410,14 +410,23 @@ func main() {
 			NodeID     *string   `json:"nodeId"`
 			ProjectDir *string   `json:"projectDir"`
 			Model      *ModelRef `json:"model"`
+			Archived   *bool     `json:"archived"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
 			return
 		}
-		if err := brain.UpdateSession(r.Context(), id, req.Title, req.NodeID, req.ProjectDir, req.Model); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-			return
+		if req.Archived != nil {
+			if err := brain.SetSessionArchived(r.Context(), id, *req.Archived); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if req.Title != nil || req.NodeID != nil || req.ProjectDir != nil || req.Model != nil {
+			if err := brain.UpdateSession(r.Context(), id, req.Title, req.NodeID, req.ProjectDir, req.Model); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		go func(sid string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

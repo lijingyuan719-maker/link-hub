@@ -47,6 +47,8 @@
     dirBrowser: { nodeId: "mac", path: "", parent: "" },
     projLimits: {},
     sessionLimits: {},
+    showArchived: false,
+    archivedLimit: 20,
     sidebarCollapsed: localStorage.getItem("agenthub_sidebar_collapsed") === "1",
     collapsedNodes: (() => {
       try {
@@ -856,6 +858,8 @@
   const PLUS_MINI_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`;
   const EDIT_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
   const CLOSE_MINI_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`;
+  const RESTORE_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>`;
+  const ARCHIVE_BOX_SVG = `<svg class="tree-proj-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>`;
   const COPY_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
   const RETRY_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
   const WORK_CHEV_SVG = `<svg class="work-chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>`;
@@ -1074,6 +1078,7 @@
   function renderSessionItem(s) {
     const active = s.id === state.currentSessionId ? "active" : "";
     const busyCls = s.busy ? "is-busy" : "";
+    const archCls = s.archived ? "is-archived" : "";
     const relTm = formatRelativeTime(s.updatedAt);
     const fullTm = formatTime(s.updatedAt);
     const hasDraft = state.drafts.has(s.id) && s.id !== state.currentSessionId;
@@ -1081,19 +1086,26 @@
     const statusDot = s.busy
       ? `<span class="session-busy-dot" title="云端运行中"></span>`
       : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : "");
-    const tip = fullTm ? `${s.title} · ${fullTm}` : s.title;
+    const projHint = s.archived ? `${nodeDisplayName(s.nodeId || "mac")}${s.projectDir ? " · " + shortDir(s.projectDir) : ""}` : "";
+    const tip = [s.title, projHint, fullTm].filter(Boolean).join(" · ");
+    const opsHtml = s.archived
+      ? `
+          <button class="session-op-btn" type="button" data-op="unarchive" title="取消归档">${RESTORE_SVG}</button>
+          <button class="session-op-btn danger" type="button" data-op="delete" title="永久删除">${CLOSE_MINI_SVG}</button>
+        `
+      : `
+          <button class="session-op-btn" type="button" data-op="rename" title="重命名">${EDIT_SVG}</button>
+          <button class="session-op-btn" type="button" data-op="archive" title="归档对话">${CLOSE_MINI_SVG}</button>
+        `;
     return `
-      <div class="session-item tree-session ${active} ${busyCls}" data-id="${esc(s.id)}" title="${esc(tip)}">
+      <div class="session-item tree-session ${active} ${busyCls} ${archCls}" data-id="${esc(s.id)}" title="${esc(tip)}">
         <div class="session-main">
           ${statusDot}
           <span class="session-title">${esc(s.title)}</span>
           ${draftTag}
         </div>
         <span class="session-time">${esc(relTm)}</span>
-        <div class="session-ops">
-          <button class="session-op-btn" type="button" data-op="rename" title="重命名">${EDIT_SVG}</button>
-          <button class="session-op-btn" type="button" data-op="delete" title="删除">${CLOSE_MINI_SVG}</button>
-        </div>
+        <div class="session-ops">${opsHtml}</div>
       </div>
     `;
   }
@@ -1102,16 +1114,19 @@
     const kw = $("session-search").value.trim().toLowerCase();
     const el = $("session-list");
 
+    const activeSessions = state.sessions.filter((s) => !s.archived);
+    const archivedSessions = state.sessions.filter((s) => Boolean(s.archived));
+
     const baseOrder = ["mac", "win", "cloud"];
     const nodeSet = new Set(baseOrder);
-    state.sessions.forEach((s) => nodeSet.add(s.nodeId || "mac"));
+    activeSessions.forEach((s) => nodeSet.add(s.nodeId || "mac"));
     state.favorites.forEach((f) => nodeSet.add(f.nodeId || "mac"));
     const nodeIds = [...baseOrder, ...[...nodeSet].filter((id) => !baseOrder.includes(id))];
 
     const sections = [];
     let autoExpandedAny = false;
     for (const nodeId of nodeIds) {
-      const nodeSessions = state.sessions.filter((s) => (s.nodeId || "mac") === nodeId);
+      const nodeSessions = activeSessions.filter((s) => (s.nodeId || "mac") === nodeId);
       const nodeFavs = state.favorites.filter((f) => (f.nodeId || "mac") === nodeId);
       if (!kw && nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
         continue;
@@ -1271,6 +1286,38 @@
     if (autoExpandedAny) {
       state.expandedProjs.init = true;
       saveTreePrefs();
+    }
+
+    const matchedArchived = kw
+      ? archivedSessions.filter((s) =>
+          (s.title || "").toLowerCase().includes(kw) ||
+          (s.projectDir || "").toLowerCase().includes(kw) ||
+          nodeDisplayName(s.nodeId || "mac").toLowerCase().includes(kw)
+        )
+      : archivedSessions;
+    if (matchedArchived.length > 0) {
+      const hasCurrentArchived = Boolean(state.currentSessionId && matchedArchived.some((s) => s.id === state.currentSessionId));
+      const archExpanded = Boolean(kw) || hasCurrentArchived || state.showArchived;
+      const sortedArch = [...matchedArchived].sort((a, b) => (b.archivedAt || b.updatedAt || 0) - (a.archivedAt || a.updatedAt || 0));
+      const limit = kw ? sortedArch.length : state.archivedLimit;
+      const visibleArch = sortedArch.slice(0, limit);
+      const remArch = sortedArch.length - visibleArch.length;
+      const archMoreHtml = (!kw && remArch > 0)
+        ? `<div class="tree-more-row"><button class="tree-more-btn" type="button" data-more-archived="1">展开更多归档（还有 ${remArch} 条）</button></div>`
+        : "";
+      sections.push(`
+        <div class="tree-archived-section">
+          <div class="tree-archived-head" data-toggle-archived="1" title="点击展开或收起已归档对话">
+            <div class="tree-node-left">
+              ${archExpanded ? CHEV_RIGHT_OPEN_SVG : CHEV_RIGHT_SVG}
+              ${ARCHIVE_BOX_SVG}
+              <span class="tree-node-name">已归档</span>
+            </div>
+            <span class="tree-count">${matchedArchived.length}</span>
+          </div>
+          ${archExpanded ? `<div class="tree-sessions">${visibleArch.map(renderSessionItem).join("")}${archMoreHtml}</div>` : ""}
+        </div>
+      `);
     }
 
     el.innerHTML = sections.length
@@ -3348,6 +3395,19 @@
       renderSessions();
       return;
     }
+    const toggleArchived = e.target.closest("[data-toggle-archived]");
+    if (toggleArchived) {
+      state.showArchived = !state.showArchived;
+      renderSessions();
+      return;
+    }
+    const moreArchived = e.target.closest("[data-more-archived]");
+    if (moreArchived) {
+      e.stopPropagation();
+      state.archivedLimit += 20;
+      renderSessions();
+      return;
+    }
     const opBtn = e.target.closest("[data-op]");
     const item = e.target.closest(".session-item");
     if (!item) return;
@@ -3355,8 +3415,8 @@
     if (opBtn) {
       e.stopPropagation();
       const op = opBtn.dataset.op;
+      const cur = state.sessions.find((x) => x.id === id);
       if (op === "rename") {
-        const cur = state.sessions.find((x) => x.id === id);
         const nextTitle = await openDialog({
           title: "重命名对话",
           inputValue: cur ? cur.title : "",
@@ -3373,12 +3433,59 @@
           renderSessions();
           showToast("已重命名对话", "success");
         }
+      } else if (op === "archive") {
+        await api(`/hub/api/sessions/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ archived: true }),
+        });
+        if (cur) {
+          cur.archived = true;
+          cur.archivedAt = Date.now();
+        }
+        if (state.currentSessionId === id) {
+          const nextActive = state.sessions.find((x) => !x.archived && x.id !== id);
+          if (nextActive) {
+            await selectSession(nextActive.id);
+          } else {
+            startNewChat();
+          }
+        } else {
+          renderSessions();
+        }
+        const label = cur ? cur.title : "该对话";
+        showToast(`已归档「${label}」 · 点击撤销`, "info", 4500, async () => {
+          try {
+            await api(`/hub/api/sessions/${encodeURIComponent(id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ archived: false }),
+            });
+            const sObj = state.sessions.find((x) => x.id === id);
+            if (sObj) {
+              sObj.archived = false;
+              sObj.archivedAt = 0;
+            }
+            renderSessions();
+            showToast(`已恢复「${label}」`, "success", 2200);
+          } catch (err) {
+            showToast(err.message || "撤销归档失败", "error");
+          }
+        });
+      } else if (op === "unarchive") {
+        await api(`/hub/api/sessions/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ archived: false }),
+        });
+        if (cur) {
+          cur.archived = false;
+          cur.archivedAt = 0;
+        }
+        renderSessions();
+        showToast(`已从归档恢复「${cur ? cur.title : "该对话"}」`, "success", 2400);
       } else if (op === "delete") {
-        const cur = state.sessions.find((x) => x.id === id);
         const ok = await openDialog({
-          title: "删除对话",
+          title: "永久删除对话",
           message: `确认永久删除「${cur ? cur.title : "该对话"}」的聊天记录吗？删除后无法恢复。`,
-          confirmText: "删除",
+          confirmText: "永久删除",
           danger: true,
         });
         if (ok) {
@@ -3390,7 +3497,7 @@
           } else {
             renderSessions();
           }
-          showToast("对话已删除", "success");
+          showToast("对话已永久删除", "success");
         }
       }
       return;

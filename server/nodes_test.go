@@ -123,3 +123,33 @@ func TestParseSkillFrontmatterAndLocalSkills(t *testing.T) {
 		t.Fatalf("未扫描到项目级本地 Skill: %+v", idx.Skills)
 	}
 }
+
+func TestAGYAdapter_SetSessionArchivedPreservesData(t *testing.T) {
+	tmp := t.TempDir()
+	nm := NewNodeManager("", "", filepath.Join(tmp, "fav.json"))
+	ad := NewAGYAdapter("/bin/false", tmp, "", filepath.Join(tmp, "chats"), nm)
+	sess, err := ad.CreateSession(context.Background(), "归档测试会话", "mac", "/tmp/demo", nil)
+	if err != nil {
+		t.Fatalf("创建会话失败: %v", err)
+	}
+	if err := ad.SetSessionArchived(context.Background(), sess.ID, true); err != nil {
+		t.Fatalf("归档会话失败: %v", err)
+	}
+	got, err := ad.GetSession(context.Background(), sess.ID)
+	if err != nil || !got.Archived || got.ArchivedAt == 0 {
+		t.Fatalf("归档状态异常: got=%+v err=%v", got, err)
+	}
+	// 重载磁盘归档验证数据未丢失且状态持久
+	ad2 := NewAGYAdapter("/bin/false", tmp, "", filepath.Join(tmp, "chats"), nm)
+	reloaded, err := ad2.GetSession(context.Background(), sess.ID)
+	if err != nil || !reloaded.Archived || reloaded.Title != "归档测试会话" {
+		t.Fatalf("重启重载后归档会话丢失或状态错误: reloaded=%+v err=%v", reloaded, err)
+	}
+	if err := ad2.SetSessionArchived(context.Background(), sess.ID, false); err != nil {
+		t.Fatalf("取消归档失败: %v", err)
+	}
+	restored, _ := ad2.GetSession(context.Background(), sess.ID)
+	if restored.Archived || restored.ArchivedAt != 0 {
+		t.Fatalf("恢复后归档状态未清零: %+v", restored)
+	}
+}

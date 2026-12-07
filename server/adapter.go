@@ -13,6 +13,8 @@ type HubSession struct {
 	UpdatedAt     int64          `json:"updatedAt"`
 	Busy          bool           `json:"busy"`
 	BusyStartedAt int64          `json:"busyStartedAt,omitempty"`
+	Archived      bool           `json:"archived,omitempty"`
+	ArchivedAt    int64          `json:"archivedAt,omitempty"`
 	Outcome       string         `json:"outcome,omitempty"`
 	NodeID     string         `json:"nodeId"`
 	ProjectDir string         `json:"projectDir"`
@@ -64,6 +66,7 @@ type AgentAdapter interface {
 	CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error)
 	GetSession(ctx context.Context, id string) (*HubSession, error)
 	UpdateSession(ctx context.Context, id string, title *string, nodeID, projectDir *string, model *ModelRef) error
+	SetSessionArchived(ctx context.Context, id string, archived bool) error
 	DeleteSession(ctx context.Context, id string) error
 	GetMessages(ctx context.Context, id string) ([]HubMessage, error)
 	SendPrompt(ctx context.Context, id, text string, model *ModelRef) error
