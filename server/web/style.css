@@ -443,34 +443,72 @@ body.native-desktop .sidebar-head .new-chat-btn {
 }
 .tree-empty-hint { padding: 3px 8px; font-size: 11px; color: var(--text-light); }
 .session-item {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-height: 29px;
-  padding: 4px 8px;
+  padding: 4px 8px 4px 10px;
   border-radius: 8px;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .session-item:hover { background: var(--bg-hover); }
 .session-item.active {
-  background: var(--bg-card);
-  border-color: var(--border);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.28);
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.08);
+}
+.session-item.active:hover {
+  background: rgba(37, 99, 235, 0.15);
+  border-color: rgba(37, 99, 235, 0.34);
+}
+.session-item.active::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 5px;
+  bottom: 5px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--accent);
 }
 .session-item.active .session-title {
   font-weight: 600;
-  color: var(--text);
+  color: #1d4ed8;
 }
-.session-item.is-busy {
-  background: rgba(22, 100, 255, 0.06);
-  border-color: rgba(22, 100, 255, 0.2);
+.session-item.active .session-time {
+  color: rgba(29, 78, 216, 0.72);
+  font-weight: 500;
 }
-[data-theme="dark"] .session-item.is-busy {
-  background: rgba(76, 141, 255, 0.12);
-  border-color: rgba(76, 141, 255, 0.28);
+[data-theme="dark"] .session-item.active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.42);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+[data-theme="dark"] .session-item.active:hover {
+  background: rgba(59, 130, 246, 0.27);
+  border-color: rgba(96, 165, 250, 0.5);
+}
+[data-theme="dark"] .session-item.active .session-title {
+  color: #eff6ff;
+}
+[data-theme="dark"] .session-item.active .session-time {
+  color: rgba(191, 219, 254, 0.8);
+}
+/* 运行中仅以旋转圆环和轻量状态提示标识，不铺蓝底边框，避免与“当前选中”混淆 */
+.session-item.is-busy:not(.active) {
+  background: transparent;
+  border-color: transparent;
+}
+.session-item.is-busy:not(.active):hover {
+  background: var(--bg-hover);
+}
+.session-item.is-busy:not(.active) .session-time {
+  color: var(--amber);
+  font-weight: 500;
 }
 .session-main {
   display: flex;
@@ -509,19 +547,47 @@ body.native-desktop .sidebar-head .new-chat-btn {
   gap: 3px;
   font-size: 10px;
   font-weight: 600;
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--amber);
+  background: rgba(217, 119, 6, 0.12);
   padding: 1px 5px;
   border-radius: 999px;
   flex-shrink: 0;
 }
-.session-busy-dot {
+[data-theme="dark"] .tree-busy-badge {
+  background: rgba(245, 158, 11, 0.16);
+}
+.tree-busy-badge .live-bars i {
+  background: var(--amber);
+}
+.tree-active-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--accent);
-  animation: workPulse 1.4s ease-in-out infinite;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
   flex-shrink: 0;
+}
+.tree-proj-head.has-active-collapsed .tree-proj-name,
+.tree-node-head.has-active-collapsed .tree-node-name,
+.tree-archived-head.has-active-collapsed .tree-node-name {
+  color: var(--accent);
+  font-weight: 600;
+}
+@keyframes sessionBusySpin {
+  to { transform: rotate(360deg); }
+}
+.session-busy-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.8px solid rgba(217, 119, 6, 0.25);
+  border-top-color: var(--amber);
+  animation: sessionBusySpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+[data-theme="dark"] .session-busy-dot {
+  border-color: rgba(245, 158, 11, 0.25);
+  border-top-color: var(--amber);
 }
 .session-unread-dot {
   width: 6px;

@@ -164,6 +164,8 @@ func utf16Len(s string) int {
 	return n
 }
 
+// calcLastMessageSignature 计算末尾消息轻量内容签名（与前端 calcLocalLastContentSig 保持严格一致；
+// 因 lite 接口与快照均裁剪了工具的 p.Output，故签名不计入 p.Output，避免每次心跳误判过期导致全量重刷）
 func calcLastMessageSignature(msgs []HubMessage) (string, int) {
 	if len(msgs) == 0 {
 		return "", 0
@@ -171,7 +173,7 @@ func calcLastMessageSignature(msgs []HubMessage) (string, int) {
 	m := msgs[len(msgs)-1]
 	sig := utf16Len(m.Text) + len(m.Parts)*100
 	for _, p := range m.Parts {
-		sig += utf16Len(p.Text) + utf16Len(p.Output)
+		sig += utf16Len(p.Text)
 		if p.Status == "completed" || p.Status == "error" {
 			sig += 50
 		}

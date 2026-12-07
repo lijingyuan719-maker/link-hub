@@ -117,15 +117,35 @@
     $("app-view").classList.add("sidebar-collapsed");
   }
 
-  // 代码块/表格/消息复制内存池
+  // 代码块/表格/消息复制内存池（按内容生成稳定键，既避免重复渲染变更 DOM 属性，又防止清空旧按钮）
   const copyTextStore = new Map();
-  let copyTextSeq = 0;
-  function registerCopyText(text) {
-    if (copyTextStore.size > 500) {
-      copyTextStore.clear();
+  function hashTextStable(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 = Math.imul(h2 ^ c, 0x85ebca6b);
     }
-    const key = `cp_${++copyTextSeq}`;
-    copyTextStore.set(key, String(text || ""));
+    return `${str.length}_${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+  }
+  function registerCopyText(text) {
+    const val = String(text || "");
+    const baseKey = `cp_${hashTextStable(val)}`;
+    let key = baseKey;
+    let salt = 1;
+    while (copyTextStore.has(key) && copyTextStore.get(key) !== val) {
+      key = `${baseKey}_${salt++}`;
+    }
+    if (copyTextStore.has(key)) {
+      // 刷新插入顺序，近似 LRU 淘汰
+      copyTextStore.delete(key);
+    } else if (copyTextStore.size >= 800) {
+      const oldest = copyTextStore.keys().next().value;
+      if (oldest !== undefined) copyTextStore.delete(oldest);
+    }
+    copyTextStore.set(key, val);
     return key;
   }
 
@@ -1075,16 +1095,31 @@
     return nodeId;
   }
 
+  function ensureSessionGroupExpanded(id) {
+    const s = state.sessions.find((x) => x.id === id);
+    if (!s) return;
+    if (s.archived) {
+      state.showArchived = true;
+      return;
+    }
+    const nodeId = s.nodeId || "mac";
+    const projKey = `proj:${nodeId}|${s.projectDir || ""}`;
+    state.collapsedNodes.delete(`node:${nodeId}`);
+    state.expandedProjs.keys.add(projKey);
+    state.expandedProjs.init = true;
+    saveTreePrefs();
+  }
+
   function renderSessionItem(s) {
     const active = s.id === state.currentSessionId ? "active" : "";
     const busyCls = s.busy ? "is-busy" : "";
     const archCls = s.archived ? "is-archived" : "";
-    const relTm = formatRelativeTime(s.updatedAt);
+    const relTm = s.busy ? "运行中" : formatRelativeTime(s.updatedAt);
     const fullTm = formatTime(s.updatedAt);
     const hasDraft = state.drafts.has(s.id) && s.id !== state.currentSessionId;
     const draftTag = hasDraft ? `<span class="session-draft-tag">草稿</span>` : "";
     const statusDot = s.busy
-      ? `<span class="session-busy-dot" title="云端运行中"></span>`
+      ? `<span class="session-busy-dot" title="后台运行中"></span>`
       : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : "");
     const projHint = s.archived ? `${nodeDisplayName(s.nodeId || "mac")}${s.projectDir ? " · " + shortDir(s.projectDir) : ""}` : "";
     const tip = [s.title, projHint, fullTm].filter(Boolean).join(" · ");
@@ -1205,7 +1240,8 @@
       let projHtml = visibleProjects.map((p) => {
         const projKey = `proj:${nodeId}|${p.dir}`;
         const hasCurrent = Boolean(state.currentSessionId && p.sessions.some((s) => s.id === state.currentSessionId));
-        const projExpanded = Boolean(kw) || hasCurrent || state.expandedProjs.keys.has(projKey);
+        // 仅按用户的展开/折叠偏好决定（搜索时临时展开），允许折叠包含当前选中对话的项目分组
+        const projExpanded = Boolean(kw) || state.expandedProjs.keys.has(projKey);
         const iconSvg = p.dir ? FOLDER_SVG : CHAT_SVG;
 
         let sessLimit = kw ? p.sessions.length : (state.sessionLimits[projKey] || 10);
@@ -1234,14 +1270,18 @@
         const projBusyBadge = projBusyCount > 0
           ? `<span class="tree-busy-badge" title="${projBusyCount} 个对话运行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>${projBusyCount}</span>`
           : "";
+        const collapsedActiveDot = (hasCurrent && !projExpanded)
+          ? `<span class="tree-active-dot" title="当前选中对话在此分组内"></span>`
+          : "";
 
         return `
           <div class="tree-proj">
-            <div class="tree-proj-head" data-toggle-proj="${esc(projKey)}" title="${esc(p.dir || "未绑定项目目录")}">
+            <div class="tree-proj-head ${hasCurrent && !projExpanded ? "has-active-collapsed" : ""}" data-toggle-proj="${esc(projKey)}" title="${esc(p.dir || "未绑定项目目录")}">
               <div class="tree-proj-left">
                 ${projExpanded ? CHEV_RIGHT_OPEN_SVG : CHEV_RIGHT_SVG}
                 ${iconSvg}
                 <span class="tree-proj-name">${esc(p.label)}</span>
+                ${collapsedActiveDot}
                 ${projBusyBadge}
               </div>
               <div class="tree-actions">
@@ -1263,14 +1303,19 @@
       const nodeBusyBadge = nodeBusyCount > 0
         ? `<span class="tree-busy-badge" title="${nodeBusyCount} 个对话运行中"><span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>${nodeBusyCount}</span>`
         : "";
+      const nodeHasCurrent = Boolean(state.currentSessionId && nodeSessions.some((s) => s.id === state.currentSessionId));
+      const nodeActiveDot = (nodeHasCurrent && nodeCollapsed)
+        ? `<span class="tree-active-dot" title="当前选中对话在此设备下"></span>`
+        : "";
 
       sections.push(`
         <div class="tree-node">
-          <div class="tree-node-head" data-toggle-node="${esc(nodeKey)}">
+          <div class="tree-node-head ${nodeHasCurrent && nodeCollapsed ? "has-active-collapsed" : ""}" data-toggle-node="${esc(nodeKey)}">
             <div class="tree-node-left">
               ${nodeCollapsed ? CHEV_RIGHT_SVG : CHEV_RIGHT_OPEN_SVG}
               <span class="dot ${nodeInfo.online ? "online" : "offline"}"></span>
               <span class="tree-node-name">${esc(nodeDisplayName(nodeId))}</span>
+              ${nodeActiveDot}
               ${nodeBusyBadge}
             </div>
             <div class="tree-actions">
@@ -1297,7 +1342,7 @@
       : archivedSessions;
     if (matchedArchived.length > 0) {
       const hasCurrentArchived = Boolean(state.currentSessionId && matchedArchived.some((s) => s.id === state.currentSessionId));
-      const archExpanded = Boolean(kw) || hasCurrentArchived || state.showArchived;
+      const archExpanded = Boolean(kw) || state.showArchived;
       const sortedArch = [...matchedArchived].sort((a, b) => (b.archivedAt || b.updatedAt || 0) - (a.archivedAt || a.updatedAt || 0));
       const limit = kw ? sortedArch.length : state.archivedLimit;
       const visibleArch = sortedArch.slice(0, limit);
@@ -1305,13 +1350,17 @@
       const archMoreHtml = (!kw && remArch > 0)
         ? `<div class="tree-more-row"><button class="tree-more-btn" type="button" data-more-archived="1">展开更多归档（还有 ${remArch} 条）</button></div>`
         : "";
+      const archActiveDot = (hasCurrentArchived && !archExpanded)
+        ? `<span class="tree-active-dot" title="当前选中对话在已归档中"></span>`
+        : "";
       sections.push(`
         <div class="tree-archived-section">
-          <div class="tree-archived-head" data-toggle-archived="1" title="点击展开或收起已归档对话">
+          <div class="tree-archived-head ${hasCurrentArchived && !archExpanded ? "has-active-collapsed" : ""}" data-toggle-archived="1" title="点击展开或收起已归档对话">
             <div class="tree-node-left">
               ${archExpanded ? CHEV_RIGHT_OPEN_SVG : CHEV_RIGHT_SVG}
               ${ARCHIVE_BOX_SVG}
               <span class="tree-node-name">已归档</span>
+              ${archActiveDot}
             </div>
             <span class="tree-count">${matchedArchived.length}</span>
           </div>
@@ -1320,9 +1369,15 @@
       `);
     }
 
-    el.innerHTML = sections.length
+    const nextHtml = sections.length
       ? sections.join("")
       : `<div style="padding:18px 8px;text-align:center;color:var(--text-light);font-size:12px;">无匹配对话或项目</div>`;
+    if (el._lastHtml !== nextHtml) {
+      const prevTop = el.scrollTop;
+      el._lastHtml = nextHtml;
+      el.innerHTML = nextHtml;
+      el.scrollTop = prevTop;
+    }
   }
 
   function renderWelcomeFavorites() {
@@ -1581,6 +1636,39 @@
     return { body, actionsHtml };
   }
 
+  // 捕获/恢复容器内长表格与代码块的横向滚动位置，防止局部或全量重绘把用户已向右滚动的表格弹回最左端
+  function captureHorizontalScrolls(root) {
+    if (!root) return null;
+    const tables = root.querySelectorAll(".md-table-wrap");
+    const pres = root.querySelectorAll("pre");
+    let hasNonZero = false;
+    const tPos = [];
+    for (let i = 0; i < tables.length; i++) {
+      const sl = tables[i].scrollLeft;
+      tPos.push(sl);
+      if (sl > 0) hasNonZero = true;
+    }
+    const pPos = [];
+    for (let i = 0; i < pres.length; i++) {
+      const sl = pres[i].scrollLeft;
+      pPos.push(sl);
+      if (sl > 0) hasNonZero = true;
+    }
+    return hasNonZero ? { tPos, pPos } : null;
+  }
+
+  function restoreHorizontalScrolls(root, snap) {
+    if (!root || !snap) return;
+    const tables = root.querySelectorAll(".md-table-wrap");
+    for (let i = 0; i < tables.length && i < snap.tPos.length; i++) {
+      if (snap.tPos[i] > 0) tables[i].scrollLeft = snap.tPos[i];
+    }
+    const pres = root.querySelectorAll("pre");
+    for (let i = 0; i < pres.length && i < snap.pPos.length; i++) {
+      if (snap.pPos[i] > 0) pres[i].scrollLeft = snap.pPos[i];
+    }
+  }
+
   function patchStreamingMessage(msgId, scrollMode) {
     const wrap = $("messages-wrap");
     if (!wrap || !state.currentSessionId || !state.messages.length) return false;
@@ -1597,7 +1685,11 @@
     if (!bubble) return false;
 
     const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs, mIdx - 1, mIdx);
+    const hScrolls = captureHorizontalScrolls(bubble);
     bubble.innerHTML = body;
+    restoreHorizontalScrolls(bubble, hScrolls);
+    // 同步清理 _lastInnerHtml 标记，避免后续完整 diff 认为整行未更新
+    lastRow._lastInnerHtml = "";
 
     if (scrollMode === "force" || (scrollMode === "auto" && state.autoScrollLocked)) {
       scrollChatToBottom();
@@ -1630,36 +1722,113 @@
         if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
       }
       const hiddenCount = Math.max(0, (state.totalMessages || totalMsgs) - totalMsgs);
-      const moreHtml = state.hasMoreHistory
-        ? `<div class="load-more-row"><button id="load-more-history-btn" class="load-more-history-btn" type="button" ${state.loadingMoreHistory ? "disabled" : ""}>${state.loadingMoreHistory ? "正在加载历史消息..." : `↑ 加载更早的历史消息${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ""}`}</button></div>`
-        : "";
-      const rowsHtml = state.messages.map((m, mIdx) => {
+      const desiredRows = [];
+      if (state.hasMoreHistory) {
+        desiredRows.push({
+          key: "__load_more__",
+          className: "load-more-row",
+          msgId: "",
+          innerHtml: `<button id="load-more-history-btn" class="load-more-history-btn" type="button" ${state.loadingMoreHistory ? "disabled" : ""}>${state.loadingMoreHistory ? "正在加载历史消息..." : `↑ 加载更早的历史消息${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ""}`}</button>`,
+        });
+      }
+      for (let mIdx = 0; mIdx < totalMsgs; mIdx++) {
+        const m = state.messages[mIdx];
         if (m.role === "user") {
           const imgs = (m.previewUrls && m.previewUrls.length)
             ? `<div class="user-img-row">${m.previewUrls.map((u) => `<img src="${esc(u)}" class="user-img-preview" data-lightbox-src="${esc(u)}" alt="用户图片" />`).join("")}</div>`
             : "";
           const copyKey = registerCopyText(m.text || "");
-          return `
-            <div class="msg-row user">
+          const uid = m.id || `user-${mIdx}`;
+          desiredRows.push({
+            key: `u:${uid}`,
+            className: "msg-row user",
+            msgId: uid,
+            innerHtml: `
               <div class="bubble-user">${imgs}<div>${esc(m.text)}</div></div>
               <div class="msg-actions">
                 <button class="msg-action-btn" type="button" data-edit-msg="${esc(copyKey)}" title="填入输入框编辑重发">${EDIT_SVG}<span>编辑</span></button>
                 <button class="msg-action-btn" type="button" data-copy-msg="${esc(copyKey)}" title="复制问题">${COPY_SVG}<span>复制</span></button>
               </div>
-            </div>
-          `;
+            `,
+          });
+          continue;
         }
         if (m.role === "error") {
-          return `<div class="msg-row error"><div class="bubble-error">${esc(m.text)}</div></div>`;
+          const eid = m.id || `err-${mIdx}`;
+          desiredRows.push({
+            key: `e:${eid}`,
+            className: "msg-row error",
+            msgId: eid,
+            innerHtml: `<div class="bubble-error">${esc(m.text)}</div>`,
+          });
+          continue;
         }
         const mid = m.id || `msg-${mIdx}`;
         const { body, actionsHtml } = buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx, lastAssistantIdx);
-        return `<div class="msg-row assistant" data-msg-id="${esc(mid)}"><div class="bubble-assistant">${body}</div>${actionsHtml}</div>`;
-      }).join("");
-      const virtualPendingHtml = (state.streaming && totalMsgs > 0 && state.messages[totalMsgs - 1].role !== "assistant")
-        ? `<div class="msg-row assistant" data-msg-id="pending-virtual"><div class="bubble-assistant">${buildPendingPlaceholderHtml(state.livePhase || "云端正在运行中，等待回复…")}</div></div>`
-        : "";
-      wrap.innerHTML = moreHtml + rowsHtml + virtualPendingHtml;
+        desiredRows.push({
+          key: `a:${mid}`,
+          className: "msg-row assistant",
+          msgId: mid,
+          innerHtml: `<div class="bubble-assistant">${body}</div>${actionsHtml}`,
+        });
+      }
+      if (state.streaming && totalMsgs > 0 && state.messages[totalMsgs - 1].role !== "assistant") {
+        desiredRows.push({
+          key: "a:pending-virtual",
+          className: "msg-row assistant",
+          msgId: "pending-virtual",
+          innerHtml: `<div class="bubble-assistant">${buildPendingPlaceholderHtml(state.livePhase || "云端正在运行中，等待回复…")}</div>`,
+        });
+      }
+
+      // 按行 key 增量复用 DOM：未变化的消息节点完全不动，避免长表格横向滚动条跳回左端、图片闪烁或选区丢失
+      const existingByKey = new Map();
+      const toRemove = [];
+      for (const child of Array.from(wrap.children)) {
+        const rk = child.dataset && child.dataset.rowKey;
+        if (rk && !existingByKey.has(rk)) {
+          existingByKey.set(rk, child);
+        } else {
+          toRemove.push(child);
+        }
+      }
+      for (const orphan of toRemove) {
+        wrap.removeChild(orphan);
+      }
+
+      for (let i = 0; i < desiredRows.length; i++) {
+        const spec = desiredRows[i];
+        let node = existingByKey.get(spec.key);
+        if (node) {
+          existingByKey.delete(spec.key);
+          if (node.className !== spec.className) node.className = spec.className;
+          if (spec.msgId) {
+            if (node.dataset.msgId !== spec.msgId) node.dataset.msgId = spec.msgId;
+          } else if (node.dataset.msgId) {
+            delete node.dataset.msgId;
+          }
+          if (node._lastInnerHtml !== spec.innerHtml) {
+            const hScrolls = captureHorizontalScrolls(node);
+            node.innerHTML = spec.innerHtml;
+            node._lastInnerHtml = spec.innerHtml;
+            restoreHorizontalScrolls(node, hScrolls);
+          }
+        } else {
+          node = document.createElement("div");
+          node.dataset.rowKey = spec.key;
+          node.className = spec.className;
+          if (spec.msgId) node.dataset.msgId = spec.msgId;
+          node.innerHTML = spec.innerHtml;
+          node._lastInnerHtml = spec.innerHtml;
+        }
+        const curAtPos = wrap.children[i];
+        if (curAtPos !== node) {
+          wrap.insertBefore(node, curAtPos || null);
+        }
+      }
+      for (const stale of existingByKey.values()) {
+        if (stale.parentNode === wrap) wrap.removeChild(stale);
+      }
     }
 
     if (shouldKeepAuto) {
@@ -1871,7 +2040,9 @@
     return api("/hub/api/favorites").then((r) => {
       state.favorites = r.favorites || [];
       renderSessions();
-      renderMessages("none");
+      if (!state.currentSessionId || !state.messages.length) {
+        renderWelcomeFavorites();
+      }
     }).catch(() => {});
   }
 
@@ -2001,9 +2172,13 @@
   }
 
   async function selectSession(id) {
+    const isSwitching = id !== state.currentSessionId;
     saveCurrentDraft();
     state.unreadDoneSessions.delete(id);
     state.currentSessionId = id;
+    if (isSwitching) {
+      ensureSessionGroupExpanded(id);
+    }
     state.streamStartedAt = 0;
     try { sessionStorage.setItem("agenthub_last_session", id); } catch {}
     state.autoScrollLocked = true;
@@ -2040,6 +2215,10 @@
       }, 120);
     }
 
+    const prevMeta = cached ? getLocalSyncMeta() : null;
+    const prevBusy = state.streaming;
+    const prevHasMore = state.hasMoreHistory;
+
     try {
       const res = await api(messagesUrl(id));
       clearTimeout(skelTimer);
@@ -2047,6 +2226,7 @@
       const freshMsgs = mergePreviewUrls(res.messages);
       const total = typeof res.total === "number" ? res.total : freshMsgs.length;
       const hasMore = Boolean(res.hasMore);
+      const freshLastId = freshMsgs.length ? (freshMsgs[freshMsgs.length - 1].id || "") : "";
       state.messages = freshMsgs;
       state.totalMessages = total;
       state.hasMoreHistory = hasMore;
@@ -2065,7 +2245,18 @@
         stopLiveTimer();
       }
       renderSessions();
-      renderMessages(cached ? "none" : "force");
+      const nextSig = calcLocalLastContentSig();
+      const needRender = !cached ||
+        freshLastId !== prevMeta.lastMessageID ||
+        total !== prevMeta.messageCount ||
+        nextSig !== prevMeta.lastContentSig ||
+        isBusy !== prevBusy ||
+        hasMore !== prevHasMore;
+      if (needRender) {
+        renderMessages(cached ? "none" : "force");
+      } else {
+        updateSendButton();
+      }
     } catch (err) {
       clearTimeout(skelTimer);
       if (!cached && state.currentSessionId === id && wrap) {
@@ -2216,9 +2407,10 @@
     const m = state.messages[state.messages.length - 1];
     if (!m || m.pending) return 0;
     const parts = Array.isArray(m.parts) ? m.parts : [];
+    // 与后端 ws.go calcLastMessageSignature 保持一致（不计入 lite 已裁剪的 p.output）
     let sig = (m.text || "").length + parts.length * 100;
     for (const p of parts) {
-      sig += (p.text || "").length + (p.output || "").length;
+      sig += (p.text || "").length;
       if (p.status === "completed" || p.status === "error") sig += 50;
     }
     return sig;
@@ -2243,6 +2435,8 @@
     if (state.sending || sessionSyncInFlight) return;
     sessionSyncInFlight = true;
     const prevMeta = getLocalSyncMeta();
+    const prevBusy = state.streaming;
+    const prevHasMore = state.hasMoreHistory;
     api(messagesUrl(sid))
       .then((r) => {
         if (state.currentSessionId !== sid || state.sending) return;
@@ -2257,7 +2451,9 @@
         const nextSig = calcLocalLastContentSig();
         const changed = (freshLastId !== prevMeta.lastMessageID) || (total !== prevMeta.messageCount) || (nextSig !== prevMeta.lastContentSig);
         writeSessionCache(sid, fresh, total, hasMore);
+        let busyChanged = false;
         if (typeof r.busy === "boolean") {
+          busyChanged = (r.busy !== prevBusy);
           state.streaming = r.busy;
           if (r.busy) {
             if (r.busyStartedAt) state.streamStartedAt = r.busyStartedAt;
@@ -2268,7 +2464,9 @@
           syncSessionBusy(sid, r.busy);
           updateSendButton();
         }
-        renderMessages((scrollOnNew && changed && state.autoScrollLocked) ? "auto" : "none");
+        if (changed || busyChanged || hasMore !== prevHasMore) {
+          renderMessages((scrollOnNew && changed && state.autoScrollLocked) ? "auto" : "none");
+        }
       })
       .catch(() => {})
       .finally(() => {
@@ -2752,6 +2950,7 @@
         });
         state.sessions.unshift(created.session);
         state.currentSessionId = created.session.id;
+        ensureSessionGroupExpanded(created.session.id);
         try { sessionStorage.setItem("agenthub_last_session", created.session.id); } catch {}
         syncSessionBusy(state.currentSessionId, true);
         renderSessions();
