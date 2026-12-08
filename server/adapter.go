@@ -129,6 +129,11 @@ type EventBroker interface {
 	SubscribeEvents() (<-chan []byte, func())
 }
 
+// EventPublisher 可选接口：允许服务端模块向在线客户端广播实时事件
+type EventPublisher interface {
+	PublishEvent(evType string, data map[string]any)
+}
+
 // BusySessionInfo 表示当前正在执行中的活跃会话摘要（用于防打断安全热更新检查）
 type BusySessionInfo struct {
 	ID            string `json:"id"`

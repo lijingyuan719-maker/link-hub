@@ -156,7 +156,7 @@
       if (!silent) toast(err.message || "加载自动化列表失败", "error");
     } finally {
       ui.loading = false;
-      if (ui.open) render();
+      if (ui.open && (!silent || ui.mode === "list")) render();
     }
   }
 
@@ -667,6 +667,18 @@
         toast(err.message || "删除失败", "error");
       }
     }
+  });
+
+  // 监听云端实时广播事件（含 link-auto CLI 增删改与单次执行完自动停用），0ms 刷新角标与列表
+  let syncTimer = null;
+  window.addEventListener("meshpilot:automations-changed", () => {
+    const appView = $("app-view");
+    if (!appView || appView.classList.contains("hidden")) return;
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      loadAutomations(true);
+    }, 200);
   });
 
   // 登录后静默同步一次启用数量徽章

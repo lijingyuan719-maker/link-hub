@@ -2604,6 +2604,10 @@
       scheduleLoadSessions();
       return;
     }
+    if (ev.type === "automations.changed") {
+      window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: d }));
+      return;
+    }
     if (ev.type === "session.status") {
       if (d.sessionID && d.sessionID === state.currentSessionId) {
         const busy = Boolean(d.busy);

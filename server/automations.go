@@ -538,7 +538,6 @@ func (m *AutomationManager) List() []*AutomationTask {
 
 func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := m.nowFn().In(m.loc)
 	nowMs := now.UnixMilli()
 
@@ -601,21 +600,26 @@ func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) 
 	}
 
 	if err := m.validateAndNormalize(t, now); err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
 	m.tasks[t.ID] = t
 	if err := m.saveLocked(); err != nil {
 		delete(m.tasks, t.ID)
+		m.mu.Unlock()
 		return nil, fmt.Errorf("保存自动化任务失败: %w", err)
 	}
-	return cloneAutomationTask(t), nil
+	res := cloneAutomationTask(t)
+	m.mu.Unlock()
+	m.notifyChanged("created", res.ID)
+	return res, nil
 }
 
 func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTask, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	cur, ok := m.tasks[id]
 	if !ok {
+		m.mu.Unlock()
 		return nil, fmt.Errorf("自动化任务不存在: %s", id)
 	}
 	cand := cloneAutomationTask(cur)
@@ -682,29 +686,110 @@ func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTa
 	now := m.nowFn().In(m.loc)
 	cand.UpdatedAt = now.UnixMilli()
 	if err := m.validateAndNormalize(cand, now); err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
 	m.tasks[id] = cand
 	if err := m.saveLocked(); err != nil {
 		m.tasks[id] = cur
+		m.mu.Unlock()
 		return nil, fmt.Errorf("保存自动化任务失败: %w", err)
 	}
-	return cloneAutomationTask(cand), nil
+	var clearSIDs []string
+	if cur.Enabled && !cand.Enabled {
+		clearSIDs = m.collectUnboundSessionIDsLocked(cand.SessionID, cand.LastSessionID)
+	}
+	res := cloneAutomationTask(cand)
+	m.mu.Unlock()
+	for _, sid := range clearSIDs {
+		m.clearSessionAlarmPrefix(sid)
+	}
+	m.notifyChanged("updated", id)
+	return res, nil
 }
 
 func (m *AutomationManager) Delete(id string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.tasks[id]; !ok {
+	prev, ok := m.tasks[id]
+	if !ok {
+		m.mu.Unlock()
 		return fmt.Errorf("自动化任务不存在: %s", id)
 	}
-	prev := m.tasks[id]
 	delete(m.tasks, id)
 	if err := m.saveLocked(); err != nil {
 		m.tasks[id] = prev
+		m.mu.Unlock()
 		return fmt.Errorf("删除自动化任务失败: %w", err)
 	}
+	clearSIDs := m.collectUnboundSessionIDsLocked(prev.SessionID, prev.LastSessionID)
+	m.mu.Unlock()
+
+	for _, sid := range clearSIDs {
+		m.clearSessionAlarmPrefix(sid)
+	}
+	m.notifyChanged("deleted", id)
 	return nil
+}
+
+// notifyChanged 向所有在线客户端广播自动化列表变更事件，实时刷新角标与弹窗
+func (m *AutomationManager) notifyChanged(action, taskID string) {
+	if ep, ok := m.brain.(EventPublisher); ok {
+		ep.PublishEvent("automations.changed", map[string]any{
+			"action": action,
+			"taskId": taskID,
+		})
+	}
+}
+
+// collectUnboundSessionIDsLocked 返回传入会话 ID 中不再被任何启用中自动化任务绑定的去重集合
+func (m *AutomationManager) collectUnboundSessionIDsLocked(candidates ...string) []string {
+	bound := make(map[string]bool)
+	for _, t := range m.tasks {
+		if t == nil || !t.Enabled {
+			continue
+		}
+		if s := strings.TrimSpace(t.SessionID); s != "" {
+			bound[s] = true
+		}
+		if s := strings.TrimSpace(t.LastSessionID); s != "" {
+			bound[s] = true
+		}
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range candidates {
+		sid := strings.TrimSpace(raw)
+		if sid == "" || seen[sid] || bound[sid] {
+			continue
+		}
+		seen[sid] = true
+		out = append(out, sid)
+	}
+	return out
+}
+
+// clearSessionAlarmPrefix 自动化任务删除、暂停或单次执行完毕自动停用后，自动摘除对应会话标题开头的「⏰ 」前缀
+func (m *AutomationManager) clearSessionAlarmPrefix(sessionID string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || m.brain == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sess, err := m.brain.GetSession(ctx, sid)
+	if err != nil || sess == nil {
+		return
+	}
+	if !strings.HasPrefix(sess.Title, "⏰ ") {
+		return
+	}
+	cleaned := strings.TrimSpace(strings.TrimPrefix(sess.Title, "⏰ "))
+	if cleaned == "" {
+		return
+	}
+	if err := m.brain.UpdateSession(ctx, sid, &cleaned, nil, nil, nil); err != nil {
+		log.Printf("摘除自动化会话闹钟前缀失败 (%s): %v", sid, err)
+	}
 }
 
 // Start 启动云端 24/7 定时扫描循环，每 15 秒检查到期任务
@@ -875,7 +960,16 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		_ = m.saveLocked()
 		outTask = cloneAutomationTask(cur)
 	}
+	var clearSIDs []string
+	if stillExists && !cur.Enabled {
+		clearSIDs = m.collectUnboundSessionIDsLocked(targetSessionID, cur.SessionID, cur.LastSessionID)
+	}
 	m.mu.Unlock()
+
+	for _, sid := range clearSIDs {
+		m.clearSessionAlarmPrefix(sid)
+	}
+	m.notifyChanged("ran", id)
 
 	if targetSessionID != "" && m.archive != nil {
 		go func(sid string) {

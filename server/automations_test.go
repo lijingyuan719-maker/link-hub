@@ -14,6 +14,7 @@ type fakeAutoBrain struct {
 		id   string
 		text string
 	}
+	events []string
 }
 
 func (f *fakeAutoBrain) Name() string                                                     { return "fake" }
@@ -21,7 +22,14 @@ func (f *fakeAutoBrain) ListModels(ctx context.Context) ([]HubModel, error)     
 func (f *fakeAutoBrain) ListSessions(ctx context.Context) ([]HubSession, error)           { return nil, nil }
 func (f *fakeAutoBrain) GetMessages(ctx context.Context, id string) ([]HubMessage, error) { return nil, nil }
 func (f *fakeAutoBrain) UpdateSession(ctx context.Context, id string, title, nodeID, projectDir *string, model *ModelRef) error {
+	if s, ok := f.sessions[id]; ok && title != nil {
+		s.Title = *title
+	}
 	return nil
+}
+func (f *fakeAutoBrain) PublishEvent(evType string, data map[string]any) {
+	act, _ := data["action"].(string)
+	f.events = append(f.events, evType+":"+act)
 }
 func (f *fakeAutoBrain) SetSessionArchived(ctx context.Context, id string, archived bool) error {
 	return nil
@@ -195,5 +203,56 @@ func TestAutomationManager_BindExistingSessionID(t *testing.T) {
 	}
 	if gotSID != existing.ID || ran.LastSessionID != existing.ID || len(brain.sessions) != 1 {
 		t.Fatalf("期望直接复用到原会话 %s，实际 gotSID=%s LastSessionID=%s sessions=%d", existing.ID, gotSID, ran.LastSessionID, len(brain.sessions))
+	}
+}
+
+func TestAutomationManager_ClearsAlarmPrefixAndPublishesEvents(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{sessions: map[string]*HubSession{}}
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+
+	name := "BW1000 模型下载巡检"
+	prompt := "检查下载进度"
+	kind := "interval"
+	iv := 30
+	mode := "reuse_session"
+	task, err := mgr.Create(AutomationInput{
+		Name:         &name,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		IntervalMins: &iv,
+		SessionMode:  &mode,
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	sid, _, err := mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil {
+		t.Fatalf("RunNow failed: %v", err)
+	}
+	if brain.sessions[sid].Title != "⏰ BW1000 模型下载巡检" {
+		t.Fatalf("运行期间应带闹钟前缀，实际 %q", brain.sessions[sid].Title)
+	}
+
+	// 删除自动化任务后，应自动摘除对应会话标题开头的 ⏰ 前缀并广播删除事件
+	if err := mgr.Delete(task.ID); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+	if brain.sessions[sid].Title != "BW1000 模型下载巡检" {
+		t.Fatalf("删除自动化后未摘除闹钟前缀，实际 %q", brain.sessions[sid].Title)
+	}
+	wantEvents := []string{"automations.changed:created", "automations.changed:ran", "automations.changed:deleted"}
+	if len(brain.events) != len(wantEvents) {
+		t.Fatalf("事件广播数量不符: got %v want %v", brain.events, wantEvents)
+	}
+	for i, w := range wantEvents {
+		if brain.events[i] != w {
+			t.Fatalf("事件[%d] = %q, want %q", i, brain.events[i], w)
+		}
 	}
 }

@@ -267,11 +267,17 @@ func isCriticalSSEEvent(evType string) bool {
 		"session.execution.succeeded",
 		"session.execution.failed",
 		"session.execution.interrupted",
-		"session.list.changed":
+		"session.list.changed",
+		"automations.changed":
 		return true
 	default:
 		return false
 	}
+}
+
+// PublishEvent 对外暴露事件广播入口，供自动化调度器等模块实时推送状态变更
+func (a *AGYAdapter) PublishEvent(evType string, data map[string]any) {
+	a.publishSSE(evType, data)
 }
 
 func (a *AGYAdapter) publishSSE(evType string, data map[string]any) {
