@@ -152,7 +152,7 @@
         id: t.id,
         name: t.name || "定时自动化",
         nextRunAt: t.nextRunAt || 0,
-        schedule: describeSchedule(t),
+        schedule: formatScheduleLabel(t),
       });
     }
     bridge()?.setActiveAutomationSessions?.(activeBySession);
@@ -168,6 +168,7 @@
       ui.tasks = Array.isArray(data.automations) ? data.automations : [];
       syncBadges();
     } catch (err) {
+      console.error("[automations] 加载或同步失败:", err);
       if (!silent) toast(err.message || "加载自动化列表失败", "error");
     } finally {
       ui.loading = false;

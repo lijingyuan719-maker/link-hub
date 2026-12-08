@@ -123,9 +123,24 @@ class MainActivity : Activity() {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
                 this@MainActivity.filePathCallback = filePathCallback
                 return try {
-                    val intent = fileChooserParams.createIntent()
+                    val allowMultiple = fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    val acceptTypes = fileChooserParams.acceptTypes
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = if (acceptTypes.size == 1) acceptTypes[0] else "*/*"
+                        if (acceptTypes.size > 1) {
+                            putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes.toTypedArray())
+                        }
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    // 若只选图片，优先弹出系统选择器（支持相册直选与文件管理双入口）
+                    val chooser = Intent.createChooser(intent, "选择图片或文件")
                     @Suppress("DEPRECATION")
-                    startActivityForResult(intent, fileChooserReqCode)
+                    startActivityForResult(chooser, fileChooserReqCode)
                     true
                 } catch (_: Exception) {
                     this@MainActivity.filePathCallback = null
@@ -248,7 +263,20 @@ class MainActivity : Activity() {
     @Deprecated("文件选择结果回调")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == fileChooserReqCode) {
-            val res = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            val res: Array<Uri>? = if (resultCode == RESULT_OK && data != null) {
+                val clip = data.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    // 三星/安卓相册多选（即便只勾选 1 张）通常走 clipData 而 data.data 为空，
+                    // 原生 FileChooserParams.parseResult 会忽略 clipData 导致选图无反应
+                    Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                } else if (data.data != null) {
+                    arrayOf(data.data!!)
+                } else {
+                    WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+                }
+            } else {
+                null
+            }
             filePathCallback?.onReceiveValue(res)
             filePathCallback = null
         } else {
