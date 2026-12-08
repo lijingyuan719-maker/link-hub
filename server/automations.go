@@ -169,13 +169,23 @@ func (m *AutomationManager) load() error {
 			dirty = true
 		}
 		if t.Enabled {
-			next, err := ComputeNextRun(t, now, m.loc)
-			if err == nil && !next.IsZero() {
-				t.NextRunAt = next.UnixMilli()
-			} else if t.ScheduleKind == "once" {
-				t.Enabled = false
-				t.NextRunAt = 0
-				dirty = true
+			nowMs := now.UnixMilli()
+			if t.ScheduleKind == "interval" && t.NextRunAt > 0 {
+				// 间隔任务重启后保留原定触发时刻（含重启短暂错过的补触发），不再按重启时刻重置推迟一整轮
+			} else if t.ScheduleKind == "once" && t.RunAt > 0 && t.RunAt <= nowMs && nowMs-t.RunAt <= 10*60*1000 {
+				// 单次任务若恰好落在重启窗口内（10 分钟内错过），保留待补触发而非静默取消
+				t.NextRunAt = t.RunAt
+			} else if t.NextRunAt > nowMs {
+				// 原定下次触发仍在未来，直接沿用持久化排程
+			} else {
+				next, err := ComputeNextRun(t, now, m.loc)
+				if err == nil && !next.IsZero() {
+					t.NextRunAt = next.UnixMilli()
+				} else if t.ScheduleKind == "once" {
+					t.Enabled = false
+					t.NextRunAt = 0
+					dirty = true
+				}
 			}
 		} else {
 			t.NextRunAt = 0

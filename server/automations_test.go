@@ -257,3 +257,45 @@ func TestAutomationManager_ClearsAlarmPrefixAndPublishesEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestAutomationManager_ReloadPreservesIntervalNextRun(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{sessions: map[string]*HubSession{}}
+	loc := time.FixedZone("CST", 8*3600)
+	t0 := time.Date(2026, 12, 9, 0, 30, 0, 0, loc)
+
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+	mgr.nowFn = func() time.Time { return t0 }
+
+	name := "BW1000巡检"
+	prompt := "检查进度"
+	kind := "interval"
+	iv := 30
+	task, err := mgr.Create(AutomationInput{
+		Name:         &name,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		IntervalMins: &iv,
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	wantNext := t0.Add(30 * time.Minute).UnixMilli()
+	if task.NextRunAt != wantNext {
+		t.Fatalf("初始 NextRunAt = %d, want %d", task.NextRunAt, wantNext)
+	}
+
+	// 模拟 9 分钟后服务热更新重启，interval 任务应保持原定 01:00 触发，不得顺延至 01:09
+	mgr2, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	list := mgr2.List()
+	if len(list) != 1 || list[0].NextRunAt != wantNext {
+		t.Fatalf("重启后 NextRunAt 被篡改: got %d, want %d", list[0].NextRunAt, wantNext)
+	}
+}
