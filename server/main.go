@@ -7,11 +7,13 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
@@ -174,6 +176,48 @@ func envOr(key, def string) string {
 	return def
 }
 
+// stagedBinaryPath 返回预发布新版本二进制文件路径（优先环境变量，默认当前可执行文件加 .new 后缀）
+func stagedBinaryPath() string {
+	if v := strings.TrimSpace(os.Getenv("AGENTHUB_STAGED_BINARY")); v != "" {
+		return v
+	}
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	return exe + ".new"
+}
+
+// hasStagedUpdate 检查是否存在待切换的非空预发布新版本文件
+func hasStagedUpdate(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode().IsRegular() && info.Size() > 0
+}
+
+// buildHealthzPayload 构造健康检查响应（不含敏感会话内容，可供防打断热更新脚本轮询活跃会话数）
+func buildHealthzPayload(brain AgentAdapter, frontendVersion, stagedBin string) map[string]any {
+	busySupported := false
+	busyCount := 0
+	if bp, ok := brain.(BusyStatusProvider); ok {
+		busySupported = true
+		busyCount = len(bp.BusySessions())
+	}
+	return map[string]any{
+		"status":          "ok",
+		"adapter":         brain.Name(),
+		"frontendVersion": frontendVersion,
+		"busySupported":   busySupported,
+		"busyCount":       busyCount,
+		"pendingUpdate":   hasStagedUpdate(stagedBin),
+	}
+}
+
 func main() {
 	listenAddr := envOr("AGENTHUB_LISTEN", "127.0.0.1:4100")
 	opencodeURL := envOr("OPENCODE_URL", "http://127.0.0.1:4096")
@@ -246,12 +290,69 @@ func main() {
 	go archive.StartEventWatcher(context.Background(), brain)
 
 	frontendVersion := computeWebVersion(webFS)
+	stagedBin := stagedBinaryPath()
 	mux := http.NewServeMux()
 
-	// 健康检查（不含敏感数据）
+	// 健康检查（不含敏感数据；公开活跃会话数与预发布版本状态供防打断热更新脚本轮询）
 	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "adapter": brain.Name(), "frontendVersion": frontendVersion})
+		writeJSON(w, http.StatusOK, buildHealthzPayload(brain, frontendVersion, stagedBin))
 	})
+
+	// 系统运行态与防打断安全热更新接口
+	mux.HandleFunc("GET /hub/api/system/status", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		busySupported := false
+		busySessions := make([]BusySessionInfo, 0)
+		if bp, ok := brain.(BusyStatusProvider); ok {
+			busySupported = true
+			if list := bp.BusySessions(); list != nil {
+				busySessions = list
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"adapter":         brain.Name(),
+			"frontendVersion": frontendVersion,
+			"busySupported":   busySupported,
+			"busyCount":       len(busySessions),
+			"busySessions":    busySessions,
+			"pendingUpdate":   hasStagedUpdate(stagedBin),
+			"serverTime":      time.Now().UnixMilli(),
+		})
+	}))
+	mux.HandleFunc("POST /hub/api/system/apply-update", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if !hasStagedUpdate(stagedBin) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前没有待生效的预发布新版本文件"})
+			return
+		}
+		reloadScript := envOr("AGENTHUB_RELOAD_SCRIPT", "/usr/local/bin/link-safe-reload")
+		if info, err := os.Stat(reloadScript); err != nil || info.IsDir() {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "未找到安全热更新脚本: " + reloadScript})
+			return
+		}
+		systemdRun, err := exec.LookPath("systemd-run")
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "当前环境缺少 systemd-run，无法脱离服务 cgroup 安全触发热更新"})
+			return
+		}
+		unitName := fmt.Sprintf("link-hub-safe-reload-%d", time.Now().Unix())
+		cmd := exec.Command(systemdRun, "--unit="+unitName, "--collect", "--no-block", reloadScript)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": fmt.Sprintf("启动安全热更新任务失败: %v (%s)", err, strings.TrimSpace(string(out))),
+			})
+			return
+		}
+		busyCount := 0
+		if bp, ok := brain.(BusyStatusProvider); ok {
+			busyCount = len(bp.BusySessions())
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"unit":      unitName,
+			"busyCount": busyCount,
+			"message":   "已提交防打断安全更新任务，将在所有活跃会话完全空闲后自动切换并重启",
+		})
+	}))
 
 	// 登录状态、登录与退出
 	mux.HandleFunc("GET /hub/api/auth/me", func(w http.ResponseWriter, r *http.Request) {

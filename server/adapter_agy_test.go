@@ -137,3 +137,69 @@ func TestMatchSkillsForPrompt_AvoidsFalsePositiveAndHitsOA(t *testing.T) {
 		}
 	}
 }
+
+func TestAGYAdapter_BusySessionsAndHealthz(t *testing.T) {
+	dir := t.TempDir()
+	a := NewAGYAdapter("/bin/false", dir, "", dir, NewNodeManager(dir+"/nodes.json", dir+"/favs.json", dir))
+
+	s1, err := a.CreateSession(context.Background(), "会话一", "mac", "/tmp/a", nil)
+	if err != nil {
+		t.Fatalf("CreateSession s1 failed: %v", err)
+	}
+	s2, err := a.CreateSession(context.Background(), "会话二", "win", "/tmp/b", nil)
+	if err != nil {
+		t.Fatalf("CreateSession s2 failed: %v", err)
+	}
+
+	staged := filepath.Join(dir, "agenthub-server.new")
+	p0 := buildHealthzPayload(a, "abc123", staged)
+	if p0["busySupported"] != true || p0["busyCount"] != 0 || p0["pendingUpdate"] != false {
+		t.Fatalf("初始 healthz 异常: %+v", p0)
+	}
+
+	// 空文件不应视为有效预发布版本
+	if err := os.WriteFile(staged, []byte{}, 0o755); err != nil {
+		t.Fatalf("write empty staged: %v", err)
+	}
+	if hasStagedUpdate(staged) {
+		t.Fatalf("空文件不应被判定为待更新版本")
+	}
+
+	// 写入非空预发布文件并模拟两个活跃会话
+	if err := os.WriteFile(staged, []byte("binary-payload"), 0o755); err != nil {
+		t.Fatalf("write staged: %v", err)
+	}
+	a.mu.Lock()
+	a.sessions[s1.ID].Busy = true
+	a.sessions[s1.ID].BusyStartedAt = 2000
+	a.sessions[s2.ID].Busy = true
+	a.sessions[s2.ID].BusyStartedAt = 1000
+	a.activeTurns[s2.ID] = &HubMessage{ID: "m-live", Role: "assistant"}
+	a.mu.Unlock()
+
+	busy := a.BusySessions()
+	if len(busy) != 2 {
+		t.Fatalf("BusySessions 数量 = %d, want 2", len(busy))
+	}
+	if busy[0].ID != s2.ID || busy[1].ID != s1.ID {
+		t.Fatalf("BusySessions 排序应按 BusyStartedAt 升序: %+v", busy)
+	}
+
+	p1 := buildHealthzPayload(a, "abc123", staged)
+	if p1["busyCount"] != 2 || p1["pendingUpdate"] != true {
+		t.Fatalf("忙碌态 healthz 异常: %+v", p1)
+	}
+
+	// 清理后归零
+	a.mu.Lock()
+	a.sessions[s1.ID].Busy = false
+	a.sessions[s1.ID].BusyStartedAt = 0
+	a.sessions[s2.ID].Busy = false
+	a.sessions[s2.ID].BusyStartedAt = 0
+	delete(a.activeTurns, s2.ID)
+	a.mu.Unlock()
+
+	if got := len(a.BusySessions()); got != 0 {
+		t.Fatalf("空闲后 BusySessions 数量 = %d, want 0", got)
+	}
+}

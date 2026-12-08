@@ -128,3 +128,16 @@ type ImagePromptAdapter interface {
 type EventBroker interface {
 	SubscribeEvents() (<-chan []byte, func())
 }
+
+// BusySessionInfo 表示当前正在执行中的活跃会话摘要（用于防打断安全热更新检查）
+type BusySessionInfo struct {
+	ID            string `json:"id"`
+	Title         string `json:"title,omitempty"`
+	NodeID        string `json:"nodeId,omitempty"`
+	BusyStartedAt int64  `json:"busyStartedAt,omitempty"`
+}
+
+// BusyStatusProvider 可选接口：支持实时查询正在运行中的活跃会话
+type BusyStatusProvider interface {
+	BusySessions() []BusySessionInfo
+}

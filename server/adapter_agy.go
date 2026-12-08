@@ -1750,6 +1750,43 @@ func (a *AGYAdapter) persistAssistantParts(sessionID, newConvID, assistantMsgID 
 	_ = a.saveLocked(rec)
 }
 
+// BusySessions 返回当前所有正在执行中的活跃会话列表，供防打断安全热更新使用
+func (a *AGYAdapter) BusySessions() []BusySessionInfo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	seen := make(map[string]struct{})
+	out := make([]BusySessionInfo, 0)
+	for id, rec := range a.sessions {
+		if rec == nil {
+			continue
+		}
+		_, hasActive := a.activeTurns[id]
+		_, hasCancel := a.cancels[id]
+		if rec.Busy || hasActive || hasCancel {
+			seen[id] = struct{}{}
+			out = append(out, BusySessionInfo{
+				ID:            rec.ID,
+				Title:         rec.Title,
+				NodeID:        rec.NodeID,
+				BusyStartedAt: rec.BusyStartedAt,
+			})
+		}
+	}
+	for id := range a.activeTurns {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		out = append(out, BusySessionInfo{ID: id})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].BusyStartedAt != out[j].BusyStartedAt {
+			return out[i].BusyStartedAt < out[j].BusyStartedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // FlushActiveTurnsOnShutdown 在服务收到退出信号热重启前，将内存中的进行中回复刷盘保存，避免前端刷新后整轮消失
 func (a *AGYAdapter) FlushActiveTurnsOnShutdown() {
 	a.mu.Lock()
