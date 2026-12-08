@@ -684,7 +684,14 @@
     }
   });
 
-  // 监听云端实时广播事件（含 link-auto CLI 增删改与单次执行完自动停用），0ms 刷新角标与列表
+  function trySilentSync() {
+    const appView = $("app-view");
+    if (appView && !appView.classList.contains("hidden")) {
+      loadAutomations(true);
+    }
+  }
+
+  // 监听云端实时广播事件（含 link-auto CLI 增删改、登录完成、手机端打开侧边栏或切回前台），0ms 刷新角标与时钟图标
   let syncTimer = null;
   window.addEventListener("meshpilot:automations-changed", () => {
     const appView = $("app-view");
@@ -693,14 +700,10 @@
     syncTimer = setTimeout(() => {
       syncTimer = null;
       loadAutomations(true);
-    }, 200);
+    }, 150);
   });
 
-  // 登录后静默同步一次启用数量徽章
-  setTimeout(() => {
-    const appView = $("app-view");
-    if (appView && !appView.classList.contains("hidden")) {
-      loadAutomations(true);
-    }
-  }, 1600);
+  // 避免 app.js 的 showApp() 早于本脚本执行导致漏收首次 init 事件：加载完成即刻检查一次 + 延迟兜底检查
+  trySilentSync();
+  setTimeout(trySilentSync, 1200);
 })();

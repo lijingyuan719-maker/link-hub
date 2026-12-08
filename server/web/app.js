@@ -1052,7 +1052,17 @@
     const sess = currentSession();
     const mobileTitle = $("mobile-topbar-title");
     if (mobileTitle) {
-      mobileTitle.textContent = (sess && sess.title) ? sess.title : "Link";
+      const rawTitle = (sess && sess.title) ? sess.title : "Link";
+      const autoList = sess ? (state.activeAutomationBySession.get(sess.id) || []) : [];
+      if (autoList.length) {
+        const autoTip = `已激活定时自动化：${autoList.map((a) => `${a.name}${a.nextRunAt ? `（下次 ${formatAutoClockNext(a.nextRunAt)}）` : ""}`).join("；")}`;
+        const cleanTitle = String(rawTitle).replace(/^⏰\s+/, "");
+        mobileTitle.innerHTML = `<span class="session-auto-clock" title="${esc(autoTip)}" aria-label="已激活定时自动化">${CLOCK_MINI_SVG}</span><span class="topbar-title-text">${esc(cleanTitle)}</span>`;
+        mobileTitle.title = `${cleanTitle} · ${autoTip}`;
+      } else {
+        mobileTitle.textContent = rawTitle;
+        mobileTitle.title = rawTitle;
+      }
     }
     const dot = $("pill-node-dot");
     dot.className = "dot " + (node.online ? "online" : "offline");
@@ -3654,7 +3664,10 @@
 
   $("new-chat-btn").addEventListener("click", () => startNewChat());
   $("session-search").addEventListener("input", renderSessions);
-  $("menu-btn").addEventListener("click", openMobileDrawer);
+  $("menu-btn").addEventListener("click", () => {
+    openMobileDrawer();
+    window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "drawer" } }));
+  });
   $("drawer-backdrop").addEventListener("click", closeMobileDrawer);
   if ($("sidebar-toggle-btn")) {
     $("sidebar-toggle-btn").addEventListener("click", toggleDesktopSidebar);
@@ -4878,6 +4891,7 @@
       subscribeSessionWS(state.currentSessionId);
     }
     loadSessions();
+    window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "resume" } }));
     loadModels();
     loadNodes();
     loadQuota(false);
@@ -4926,6 +4940,7 @@
     setActiveAutomationSessions: (map) => {
       state.activeAutomationBySession = map instanceof Map ? map : new Map();
       renderSessions();
+      renderTopContext();
     },
     focusComposer: () => { if (composer) composer.focus(); },
     resyncChat: () => resyncOnResume(true),

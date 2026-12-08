@@ -849,6 +849,9 @@ body.native-desktop .sidebar-head .new-chat-btn {
 .topbar-title {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -856,6 +859,12 @@ body.native-desktop .sidebar-head .new-chat-btn {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.topbar-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mobile-only { display: none; }
 .desktop-only { display: inline-flex; }
