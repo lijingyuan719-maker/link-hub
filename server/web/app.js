@@ -4881,12 +4881,22 @@
       head.insertBefore(newBtn, themeBtn);
     }
   }
-  // 向独立模块（如远程桌面 rdp.js）暴露安全桥接接口
+  // 向独立模块（如远程桌面 rdp.js、悬浮浏览器、自动化管理）暴露安全桥接接口
   window.MeshPilotBridge = {
     getNodes: () => state.nodes,
+    getModels: () => state.models,
+    getCurrentModel: () => state.currentModel,
     getActiveNodeId: () => activeNodeId(),
+    getActiveProjectDir: () => activeProjectDir(),
     attachFiles: (files) => addAttachmentFiles(files),
     showToast: (msg, type) => showToast(msg, type),
+    confirmDialog: (opts) => openDialogModal(opts),
+    openSessionById: async (sessionId) => {
+      if (!sessionId) return;
+      closeDrawer();
+      await loadSessions();
+      await selectSession(sessionId);
+    },
     focusComposer: () => { if (composer) composer.focus(); },
     resyncChat: () => resyncOnResume(true),
     fillComposerAndSend: async (text, autoSend) => {

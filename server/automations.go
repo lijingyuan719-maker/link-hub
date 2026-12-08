@@ -1,0 +1,874 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// AutomationRun 记录单次自动化任务的触发与派发结果
+type AutomationRun struct {
+	ID         string `json:"id"`
+	Trigger    string `json:"trigger"` // schedule | manual
+	Status     string `json:"status"`  // running | ok | error
+	SessionID  string `json:"sessionId,omitempty"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// AutomationTask 表示一条托管在云端的定时自动化任务
+type AutomationTask struct {
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Enabled       bool            `json:"enabled"`
+	NodeID        string          `json:"nodeId"`
+	ProjectDir    string          `json:"projectDir"`
+	Model         *ModelRef       `json:"model,omitempty"`
+	Prompt        string          `json:"prompt"`
+	ScheduleKind  string          `json:"scheduleKind"`           // daily | weekly | interval | once | cron
+	TimeOfDay     string          `json:"timeOfDay,omitempty"`    // HH:MM（北京时间）
+	Weekdays      []int           `json:"weekdays,omitempty"`     // 0=周日 .. 6=周六
+	IntervalMins  int             `json:"intervalMins,omitempty"` // >= 5 分钟
+	RunAt         int64           `json:"runAt,omitempty"`        // 单次触发 Unix 毫秒
+	CronExpr      string          `json:"cronExpr,omitempty"`     // 标准 5 段 Cron：分 时 日 月 周
+	SessionMode   string          `json:"sessionMode"`            // new_session | reuse_session
+	SessionID     string          `json:"sessionId,omitempty"`    // reuse_session 绑定的固定会话 ID
+	LastSessionID string          `json:"lastSessionId,omitempty"`
+	LastRunAt     int64           `json:"lastRunAt,omitempty"`
+	LastStatus    string          `json:"lastStatus,omitempty"` // running | ok | error
+	LastError     string          `json:"lastError,omitempty"`
+	NextRunAt     int64           `json:"nextRunAt,omitempty"`
+	RunCount      int             `json:"runCount"`
+	RecentRuns    []AutomationRun `json:"recentRuns,omitempty"`
+	CreatedAt     int64           `json:"createdAt"`
+	UpdatedAt     int64           `json:"updatedAt"`
+}
+
+// AutomationInput 用于创建或更新自动化任务
+type AutomationInput struct {
+	Name         *string   `json:"name"`
+	Enabled      *bool     `json:"enabled"`
+	NodeID       *string   `json:"nodeId"`
+	ProjectDir   *string   `json:"projectDir"`
+	Model        *ModelRef `json:"model"`
+	ClearModel   bool      `json:"clearModel,omitempty"`
+	Prompt       *string   `json:"prompt"`
+	ScheduleKind *string   `json:"scheduleKind"`
+	TimeOfDay    *string   `json:"timeOfDay"`
+	Weekdays     []int     `json:"weekdays"`
+	HasWeekdays  bool      `json:"-"`
+	IntervalMins *int      `json:"intervalMins"`
+	RunAt        *int64    `json:"runAt"`
+	CronExpr     *string   `json:"cronExpr"`
+	SessionMode  *string   `json:"sessionMode"`
+}
+
+type automationFileStore struct {
+	Version int               `json:"version"`
+	Tasks   []*AutomationTask `json:"tasks"`
+}
+
+// AutomationManager 负责云端自动化任务的持久化、排程计算与定时派发执行
+type AutomationManager struct {
+	mu       sync.Mutex
+	filePath string
+	loc      *time.Location
+	brain    AgentAdapter
+	nodes    *NodeManager
+	archive  *ChatArchive
+	tasks    map[string]*AutomationTask
+	running  map[string]bool
+	nowFn    func() time.Time
+}
+
+func loadBeijingLocation() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil && loc != nil {
+		return loc
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+func NewAutomationManager(filePath string, brain AgentAdapter, nodes *NodeManager, archive *ChatArchive) (*AutomationManager, error) {
+	m := &AutomationManager{
+		filePath: filePath,
+		loc:      loadBeijingLocation(),
+		brain:    brain,
+		nodes:    nodes,
+		archive:  archive,
+		tasks:    make(map[string]*AutomationTask),
+		running:  make(map[string]bool),
+		nowFn:    time.Now,
+	}
+	if err := m.load(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func genAutoID(prefix string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s_%d_%s", prefix, time.Now().UnixMilli(), hex.EncodeToString(b[:]))
+}
+
+func cloneAutomationTask(src *AutomationTask) *AutomationTask {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Model != nil {
+		m := *src.Model
+		cp.Model = &m
+	}
+	if len(src.Weekdays) > 0 {
+		cp.Weekdays = append([]int(nil), src.Weekdays...)
+	}
+	if len(src.RecentRuns) > 0 {
+		cp.RecentRuns = append([]AutomationRun(nil), src.RecentRuns...)
+	}
+	return &cp
+}
+
+func (m *AutomationManager) load() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	raw, err := os.ReadFile(m.filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("读取自动化任务配置失败: %w", err)
+	}
+	var st automationFileStore
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("解析自动化任务配置失败: %w", err)
+	}
+	now := m.nowFn().In(m.loc)
+	dirty := false
+	for _, t := range st.Tasks {
+		if t == nil || strings.TrimSpace(t.ID) == "" {
+			continue
+		}
+		// 服务重启时，若存在遗留的 running 标记，恢复为明确状态
+		if t.LastStatus == "running" {
+			t.LastStatus = "error"
+			t.LastError = "服务重启中断了上次派发"
+			dirty = true
+		}
+		if t.Enabled {
+			next, err := ComputeNextRun(t, now, m.loc)
+			if err == nil && !next.IsZero() {
+				t.NextRunAt = next.UnixMilli()
+			} else if t.ScheduleKind == "once" {
+				t.Enabled = false
+				t.NextRunAt = 0
+				dirty = true
+			}
+		} else {
+			t.NextRunAt = 0
+		}
+		m.tasks[t.ID] = t
+	}
+	if dirty {
+		_ = m.saveLocked()
+	}
+	return nil
+}
+
+func (m *AutomationManager) saveLocked() error {
+	if err := os.MkdirAll(filepath.Dir(m.filePath), 0700); err != nil {
+		return err
+	}
+	list := make([]*AutomationTask, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		list = append(list, cloneAutomationTask(t))
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].CreatedAt != list[j].CreatedAt {
+			return list[i].CreatedAt < list[j].CreatedAt
+		}
+		return list[i].ID < list[j].ID
+	})
+	raw, err := json.MarshalIndent(automationFileStore{Version: 1, Tasks: list}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := m.filePath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.filePath)
+}
+
+func parseTimeOfDay(s string) (int, int, error) {
+	s = strings.TrimSpace(s)
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 {
+		return 0, 0, errors.New("时间格式必须为 HH:MM，例如 09:00")
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	mn, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || mn < 0 || mn > 59 {
+		return 0, 0, errors.New("时间范围无效，小时需 00-23、分钟需 00-59")
+	}
+	return h, mn, nil
+}
+
+type cronMatcher struct {
+	mins  [60]bool
+	hours [24]bool
+	doms  [32]bool
+	mons  [13]bool
+	dows  [7]bool
+	domAny bool
+	dowAny bool
+}
+
+func parseCronField(field string, minVal, maxVal int, allow7As0 bool) ([]bool, bool, error) {
+	field = strings.TrimSpace(field)
+	if field == "" {
+		return nil, false, errors.New("Cron 字段不能为空")
+	}
+	res := make([]bool, maxVal+1)
+	if field == "*" {
+		for i := minVal; i <= maxVal; i++ {
+			res[i] = true
+		}
+		return res, true, nil
+	}
+	for _, part := range strings.Split(field, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, false, fmt.Errorf("Cron 表达式包含空项: %q", field)
+		}
+		step := 1
+		rangePart := part
+		if strings.Contains(part, "/") {
+			sp := strings.Split(part, "/")
+			if len(sp) != 2 {
+				return nil, false, fmt.Errorf("无效的步长语法: %q", part)
+			}
+			var err error
+			step, err = strconv.Atoi(strings.TrimSpace(sp[1]))
+			if err != nil || step <= 0 {
+				return nil, false, fmt.Errorf("无效的步长值: %q", part)
+			}
+			rangePart = strings.TrimSpace(sp[0])
+		}
+
+		var lo, hi int
+		if rangePart == "*" {
+			lo, hi = minVal, maxVal
+		} else if strings.Contains(rangePart, "-") {
+			rp := strings.Split(rangePart, "-")
+			if len(rp) != 2 {
+				return nil, false, fmt.Errorf("无效的范围语法: %q", part)
+			}
+			var err1, err2 error
+			lo, err1 = strconv.Atoi(strings.TrimSpace(rp[0]))
+			hi, err2 = strconv.Atoi(strings.TrimSpace(rp[1]))
+			if err1 != nil || err2 != nil {
+				return nil, false, fmt.Errorf("无效的起止数字: %q", part)
+			}
+		} else {
+			v, err := strconv.Atoi(rangePart)
+			if err != nil {
+				return nil, false, fmt.Errorf("无效的数值: %q", part)
+			}
+			lo, hi = v, v
+			if strings.Contains(part, "/") {
+				hi = maxVal
+			}
+		}
+
+		if allow7As0 && lo == 7 {
+			lo = 0
+		}
+		if allow7As0 && hi == 7 {
+			if lo == 0 && rangePart == "7" {
+				hi = 0
+			} else {
+				hi = 6
+				res[0] = true
+			}
+		}
+		if lo < minVal || hi > maxVal || lo > hi {
+			return nil, false, fmt.Errorf("数值超出允许范围 (%d-%d): %q", minVal, maxVal, part)
+		}
+		for v := lo; v <= hi; v += step {
+			res[v] = true
+		}
+	}
+	return res, false, nil
+}
+
+func parseCronExpr(expr string) (*cronMatcher, error) {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return nil, errors.New("Cron 表达式必须为标准 5 段格式：分 时 日 月 周（例如 0 9 * * 1-5）")
+	}
+	mins, _, err := parseCronField(fields[0], 0, 59, false)
+	if err != nil {
+		return nil, fmt.Errorf("分钟字段错误: %w", err)
+	}
+	hours, _, err := parseCronField(fields[1], 0, 23, false)
+	if err != nil {
+		return nil, fmt.Errorf("小时字段错误: %w", err)
+	}
+	doms, domAny, err := parseCronField(fields[2], 1, 31, false)
+	if err != nil {
+		return nil, fmt.Errorf("日期字段错误: %w", err)
+	}
+	mons, _, err := parseCronField(fields[3], 1, 12, false)
+	if err != nil {
+		return nil, fmt.Errorf("月份字段错误: %w", err)
+	}
+	dows, dowAny, err := parseCronField(fields[4], 0, 6, true)
+	if err != nil {
+		return nil, fmt.Errorf("星期字段错误: %w", err)
+	}
+	cm := &cronMatcher{domAny: domAny, dowAny: dowAny}
+	copy(cm.mins[:], mins)
+	copy(cm.hours[:], hours)
+	copy(cm.doms[:], doms)
+	copy(cm.mons[:], mons)
+	copy(cm.dows[:], dows)
+	return cm, nil
+}
+
+func (c *cronMatcher) nextAfter(from time.Time) (time.Time, error) {
+	// 从下一整分钟开始向前搜索，最多跨越 2 年
+	t := from.Truncate(time.Minute).Add(time.Minute)
+	limit := t.AddDate(2, 0, 0)
+	for !t.After(limit) {
+		if !c.mons[int(t.Month())] {
+			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, t.Location())
+			continue
+		}
+		domMatch := c.doms[t.Day()]
+		dowMatch := c.dows[int(t.Weekday())]
+		var dayOK bool
+		if c.domAny && c.dowAny {
+			dayOK = true
+		} else if c.domAny {
+			dayOK = dowMatch
+		} else if c.dowAny {
+			dayOK = domMatch
+		} else {
+			dayOK = domMatch || dowMatch
+		}
+		if !dayOK {
+			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, t.Location())
+			continue
+		}
+		if !c.hours[t.Hour()] {
+			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, t.Location())
+			continue
+		}
+		if !c.mins[t.Minute()] {
+			t = t.Add(time.Minute)
+			continue
+		}
+		return t, nil
+	}
+	return time.Time{}, errors.New("该 Cron 表达式在未来 2 年内没有匹配触发时间")
+}
+
+// ComputeNextRun 按任务排程规则与北京时区计算下一次触发时刻
+func ComputeNextRun(t *AutomationTask, from time.Time, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = loadBeijingLocation()
+	}
+	now := from.In(loc)
+	switch t.ScheduleKind {
+	case "daily":
+		h, mn, err := parseTimeOfDay(t.TimeOfDay)
+		if err != nil {
+			return time.Time{}, err
+		}
+		cand := time.Date(now.Year(), now.Month(), now.Day(), h, mn, 0, 0, loc)
+		if !cand.After(now) {
+			cand = cand.AddDate(0, 0, 1)
+		}
+		return cand, nil
+	case "weekly":
+		h, mn, err := parseTimeOfDay(t.TimeOfDay)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if len(t.Weekdays) == 0 {
+			return time.Time{}, errors.New("每周定时至少需要勾选一个星期几")
+		}
+		allowed := make(map[int]bool, len(t.Weekdays))
+		for _, wd := range t.Weekdays {
+			if wd < 0 || wd > 6 {
+				return time.Time{}, errors.New("星期取值必须为 0（周日）至 6（周六）")
+			}
+			allowed[wd] = true
+		}
+		for d := 0; d <= 7; d++ {
+			day := now.AddDate(0, 0, d)
+			if !allowed[int(day.Weekday())] {
+				continue
+			}
+			cand := time.Date(day.Year(), day.Month(), day.Day(), h, mn, 0, 0, loc)
+			if cand.After(now) {
+				return cand, nil
+			}
+		}
+		return time.Time{}, errors.New("无法计算每周触发时间")
+	case "interval":
+		if t.IntervalMins < 5 || t.IntervalMins > 10080 {
+			return time.Time{}, errors.New("间隔分钟数需在 5 到 10080（7 天）之间")
+		}
+		return now.Add(time.Duration(t.IntervalMins) * time.Minute), nil
+	case "once":
+		if t.RunAt <= 0 {
+			return time.Time{}, errors.New("单次定时需要指定明确的触发时间")
+		}
+		target := time.UnixMilli(t.RunAt).In(loc)
+		if !target.After(now) {
+			return time.Time{}, errors.New("单次定时触发时间必须晚于当前时间")
+		}
+		return target, nil
+	case "cron":
+		cm, err := parseCronExpr(t.CronExpr)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return cm.nextAfter(now)
+	default:
+		return time.Time{}, fmt.Errorf("不支持的排程类型: %s", t.ScheduleKind)
+	}
+}
+
+func (m *AutomationManager) validateAndNormalize(t *AutomationTask, now time.Time) error {
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Name == "" {
+		return errors.New("任务名称不能为空")
+	}
+	t.Prompt = strings.TrimSpace(t.Prompt)
+	if t.Prompt == "" {
+		return errors.New("执行指令（Prompt）不能为空")
+	}
+	t.NodeID = strings.TrimSpace(t.NodeID)
+	if t.NodeID == "" {
+		t.NodeID = "mac"
+	}
+	t.ProjectDir = strings.TrimSpace(t.ProjectDir)
+	if t.ProjectDir == "" && m.nodes != nil {
+		if cfg, ok := m.nodes.FindNode(t.NodeID); ok {
+			t.ProjectDir = cfg.DefaultDir
+		}
+	}
+	if t.SessionMode != "reuse_session" {
+		t.SessionMode = "new_session"
+	}
+	if t.ScheduleKind == "" {
+		t.ScheduleKind = "daily"
+	}
+	if t.ScheduleKind == "daily" || t.ScheduleKind == "weekly" {
+		if strings.TrimSpace(t.TimeOfDay) == "" {
+			t.TimeOfDay = "09:00"
+		}
+		h, mn, err := parseTimeOfDay(t.TimeOfDay)
+		if err != nil {
+			return err
+		}
+		t.TimeOfDay = fmt.Sprintf("%02d:%02d", h, mn)
+	}
+	if t.ScheduleKind == "weekly" && len(t.Weekdays) > 0 {
+		seen := make(map[int]bool)
+		dedup := make([]int, 0, len(t.Weekdays))
+		for _, wd := range t.Weekdays {
+			if !seen[wd] {
+				seen[wd] = true
+				dedup = append(dedup, wd)
+			}
+		}
+		sort.Ints(dedup)
+		t.Weekdays = dedup
+	}
+	if t.Enabled {
+		next, err := ComputeNextRun(t, now, m.loc)
+		if err != nil {
+			return err
+		}
+		t.NextRunAt = next.UnixMilli()
+	} else {
+		// 即便暂时禁用，也校验排程配置本身合法（单次定时允许保存过去的草稿除外）
+		if t.ScheduleKind != "once" {
+			if _, err := ComputeNextRun(t, now, m.loc); err != nil {
+				return err
+			}
+		}
+		t.NextRunAt = 0
+	}
+	return nil
+}
+
+func (m *AutomationManager) List() []*AutomationTask {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*AutomationTask, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		out = append(out, cloneAutomationTask(t))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Enabled != out[j].Enabled {
+			return out[i].Enabled
+		}
+		return out[i].UpdatedAt > out[j].UpdatedAt
+	})
+	return out
+}
+
+func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.nowFn().In(m.loc)
+	nowMs := now.UnixMilli()
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	t := &AutomationTask{
+		ID:          genAutoID("auto"),
+		Enabled:     enabled,
+		SessionMode: "new_session",
+		CreatedAt:   nowMs,
+		UpdatedAt:   nowMs,
+	}
+	if in.Name != nil {
+		t.Name = *in.Name
+	}
+	if in.NodeID != nil {
+		t.NodeID = *in.NodeID
+	}
+	if in.ProjectDir != nil {
+		t.ProjectDir = *in.ProjectDir
+	}
+	if in.Model != nil && strings.TrimSpace(in.Model.ID) != "" {
+		cp := *in.Model
+		t.Model = &cp
+	}
+	if in.Prompt != nil {
+		t.Prompt = *in.Prompt
+	}
+	if in.ScheduleKind != nil {
+		t.ScheduleKind = strings.TrimSpace(*in.ScheduleKind)
+	}
+	if in.TimeOfDay != nil {
+		t.TimeOfDay = *in.TimeOfDay
+	}
+	if len(in.Weekdays) > 0 {
+		t.Weekdays = append([]int(nil), in.Weekdays...)
+	}
+	if in.IntervalMins != nil {
+		t.IntervalMins = *in.IntervalMins
+	}
+	if in.RunAt != nil {
+		t.RunAt = *in.RunAt
+	}
+	if in.CronExpr != nil {
+		t.CronExpr = strings.TrimSpace(*in.CronExpr)
+	}
+	if in.SessionMode != nil {
+		t.SessionMode = strings.TrimSpace(*in.SessionMode)
+	}
+
+	if err := m.validateAndNormalize(t, now); err != nil {
+		return nil, err
+	}
+	m.tasks[t.ID] = t
+	if err := m.saveLocked(); err != nil {
+		delete(m.tasks, t.ID)
+		return nil, fmt.Errorf("保存自动化任务失败: %w", err)
+	}
+	return cloneAutomationTask(t), nil
+}
+
+func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTask, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.tasks[id]
+	if !ok {
+		return nil, fmt.Errorf("自动化任务不存在: %s", id)
+	}
+	cand := cloneAutomationTask(cur)
+	if in.Name != nil {
+		cand.Name = *in.Name
+	}
+	if in.Enabled != nil {
+		cand.Enabled = *in.Enabled
+	}
+	if in.NodeID != nil {
+		cand.NodeID = *in.NodeID
+	}
+	if in.ProjectDir != nil {
+		cand.ProjectDir = *in.ProjectDir
+	}
+	if in.ClearModel {
+		cand.Model = nil
+	} else if in.Model != nil {
+		if strings.TrimSpace(in.Model.ID) == "" {
+			cand.Model = nil
+		} else {
+			cp := *in.Model
+			cand.Model = &cp
+		}
+	}
+	if in.Prompt != nil {
+		cand.Prompt = *in.Prompt
+	}
+	if in.ScheduleKind != nil {
+		cand.ScheduleKind = strings.TrimSpace(*in.ScheduleKind)
+	}
+	if in.TimeOfDay != nil {
+		cand.TimeOfDay = *in.TimeOfDay
+	}
+	if in.HasWeekdays {
+		cand.Weekdays = append([]int(nil), in.Weekdays...)
+	}
+	if in.IntervalMins != nil {
+		cand.IntervalMins = *in.IntervalMins
+	}
+	if in.RunAt != nil {
+		cand.RunAt = *in.RunAt
+	}
+	if in.CronExpr != nil {
+		cand.CronExpr = strings.TrimSpace(*in.CronExpr)
+	}
+	if in.SessionMode != nil {
+		nextMode := strings.TrimSpace(*in.SessionMode)
+		if nextMode != cand.SessionMode && nextMode == "new_session" {
+			cand.SessionID = ""
+		}
+		cand.SessionMode = nextMode
+	}
+
+	now := m.nowFn().In(m.loc)
+	cand.UpdatedAt = now.UnixMilli()
+	if err := m.validateAndNormalize(cand, now); err != nil {
+		return nil, err
+	}
+	m.tasks[id] = cand
+	if err := m.saveLocked(); err != nil {
+		m.tasks[id] = cur
+		return nil, fmt.Errorf("保存自动化任务失败: %w", err)
+	}
+	return cloneAutomationTask(cand), nil
+}
+
+func (m *AutomationManager) Delete(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.tasks[id]; !ok {
+		return fmt.Errorf("自动化任务不存在: %s", id)
+	}
+	prev := m.tasks[id]
+	delete(m.tasks, id)
+	if err := m.saveLocked(); err != nil {
+		m.tasks[id] = prev
+		return fmt.Errorf("删除自动化任务失败: %w", err)
+	}
+	return nil
+}
+
+// Start 启动云端 24/7 定时扫描循环，每 15 秒检查到期任务
+func (m *AutomationManager) Start(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	log.Printf("云端自动化调度器已启动（时区: %s，已加载 %d 条任务）", m.loc.String(), len(m.tasks))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.tickDueTasks()
+		}
+	}
+}
+
+func (m *AutomationManager) tickDueTasks() {
+	now := m.nowFn().In(m.loc)
+	nowMs := now.UnixMilli()
+
+	var dueIDs []string
+	m.mu.Lock()
+	dirty := false
+	for id, t := range m.tasks {
+		if !t.Enabled || t.NextRunAt <= 0 || nowMs < t.NextRunAt {
+			continue
+		}
+		if m.running[id] {
+			continue
+		}
+		// 立即推进下一次触发时间，避免重复派发
+		if t.ScheduleKind == "once" {
+			t.Enabled = false
+			t.NextRunAt = 0
+		} else if next, err := ComputeNextRun(t, now.Add(time.Second), m.loc); err == nil {
+			t.NextRunAt = next.UnixMilli()
+		} else {
+			t.Enabled = false
+			t.NextRunAt = 0
+			t.LastStatus = "error"
+			t.LastError = err.Error()
+		}
+		dirty = true
+		dueIDs = append(dueIDs, id)
+	}
+	if dirty {
+		_ = m.saveLocked()
+	}
+	m.mu.Unlock()
+
+	for _, id := range dueIDs {
+		go func(tid string) {
+			if _, _, err := m.RunNow(context.Background(), tid, "schedule"); err != nil {
+				log.Printf("定时自动化任务 %s 派发失败: %v", tid, err)
+			}
+		}(id)
+	}
+}
+
+// RunNow 立即执行指定自动化任务（支持手动测试与定时触发）
+func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (string, *AutomationTask, error) {
+	if trigger == "" {
+		trigger = "manual"
+	}
+
+	m.mu.Lock()
+	t, ok := m.tasks[id]
+	if !ok {
+		m.mu.Unlock()
+		return "", nil, fmt.Errorf("自动化任务不存在: %s", id)
+	}
+	if m.running[id] {
+		m.mu.Unlock()
+		return "", nil, errors.New("该自动化任务正在派发中，请稍候")
+	}
+	m.running[id] = true
+	snap := cloneAutomationTask(t)
+	now := m.nowFn().In(m.loc)
+	runID := genAutoID("run")
+	t.LastRunAt = now.UnixMilli()
+	t.LastStatus = "running"
+	t.LastError = ""
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.running, id)
+		m.mu.Unlock()
+	}()
+
+	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	var targetSessionID string
+	var runErr error
+
+	// 1. 准备或复用目标会话
+	if snap.SessionMode == "reuse_session" && snap.SessionID != "" {
+		if _, err := m.brain.GetSession(runCtx, snap.SessionID); err == nil {
+			targetSessionID = snap.SessionID
+		}
+	}
+	if targetSessionID == "" {
+		title := fmt.Sprintf("⏰ %s", snap.Name)
+		if snap.SessionMode != "reuse_session" {
+			title = fmt.Sprintf("⏰ %s · %s", snap.Name, now.Format("01-02 15:04"))
+		}
+		sess, err := m.brain.CreateSession(runCtx, title, snap.NodeID, snap.ProjectDir, snap.Model)
+		if err != nil {
+			runErr = fmt.Errorf("创建自动化会话失败: %w", err)
+		} else {
+			targetSessionID = sess.ID
+		}
+	}
+
+	// 2. 派发 Prompt 到大脑执行
+	if runErr == nil {
+		triggerLabel := "定时触发"
+		if trigger == "manual" {
+			triggerLabel = "手动立即运行"
+		}
+		wrappedPrompt := fmt.Sprintf(
+			"[云端自动化任务：%s | %s | %s]\n\n%s",
+			snap.Name, triggerLabel, now.Format("2006-01-02 15:04"), snap.Prompt,
+		)
+		if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
+			runErr = fmt.Errorf("派发自动化指令失败: %w", err)
+		}
+	}
+
+	finishedAt := m.nowFn().In(m.loc).UnixMilli()
+	runRec := AutomationRun{
+		ID:         runID,
+		Trigger:    trigger,
+		Status:     "ok",
+		SessionID:  targetSessionID,
+		StartedAt:  now.UnixMilli(),
+		FinishedAt: finishedAt,
+	}
+	if runErr != nil {
+		runRec.Status = "error"
+		runRec.Error = runErr.Error()
+	}
+
+	// 3. 回写状态与最近 10 条执行历史
+	m.mu.Lock()
+	cur, stillExists := m.tasks[id]
+	var outTask *AutomationTask
+	if stillExists {
+		cur.LastRunAt = runRec.StartedAt
+		cur.LastStatus = runRec.Status
+		cur.LastError = runRec.Error
+		if targetSessionID != "" {
+			cur.LastSessionID = targetSessionID
+			if cur.SessionMode == "reuse_session" {
+				cur.SessionID = targetSessionID
+			}
+		}
+		if runErr == nil {
+			cur.RunCount++
+		}
+		cur.RecentRuns = append([]AutomationRun{runRec}, cur.RecentRuns...)
+		if len(cur.RecentRuns) > 10 {
+			cur.RecentRuns = cur.RecentRuns[:10]
+		}
+		cur.UpdatedAt = finishedAt
+		_ = m.saveLocked()
+		outTask = cloneAutomationTask(cur)
+	}
+	m.mu.Unlock()
+
+	if targetSessionID != "" && m.archive != nil {
+		go func(sid string) {
+			sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer scancel()
+			_ = m.archive.SyncSession(sctx, m.brain, sid)
+		}(targetSessionID)
+	}
+
+	if runErr != nil {
+		return targetSessionID, outTask, runErr
+	}
+	log.Printf("云端自动化任务已触发: %s (%s) -> 会话 %s", snap.Name, trigger, targetSessionID)
+	return targetSessionID, outTask, nil
+}

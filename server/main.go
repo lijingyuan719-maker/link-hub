@@ -185,6 +185,7 @@ func main() {
 	macToken := strings.TrimSpace(os.Getenv("MAC_MCP_TOKEN"))
 	winToken := strings.TrimSpace(os.Getenv("WIN_MCP_TOKEN"))
 	favPath := envOr("AGENTHUB_FAVORITES_PATH", "/opt/remote-agent-hub/hub-favorites.json")
+	autoPath := envOr("AGENTHUB_AUTOMATIONS_PATH", filepath.Join(filepath.Dir(favPath), "hub-automations.json"))
 	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
 	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
 	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
@@ -217,6 +218,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化对话归档目录失败: %v", err)
 	}
+	automations, err := NewAutomationManager(autoPath, brain, nodes, archive)
+	if err != nil {
+		log.Fatalf("初始化云端自动化调度器失败: %v", err)
+	}
+	autoCtx, autoCancel := context.WithCancel(context.Background())
+	defer autoCancel()
+	go automations.Start(autoCtx)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -346,6 +354,70 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"favorites": list})
+	}))
+
+	// 云端定时自动化任务管理（24/7 云端调度与手动触发）
+	mux.HandleFunc("GET /hub/api/automations", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"automations": automations.List(),
+			"serverTime":  time.Now().UnixMilli(),
+			"timezone":    automations.loc.String(),
+		})
+	}))
+	mux.HandleFunc("POST /hub/api/automations", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var in AutomationInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		task, err := automations.Create(in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "automation": task})
+	}))
+	mux.HandleFunc("PATCH /hub/api/automations/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取请求体失败"})
+			return
+		}
+		var in AutomationInput
+		if err := json.Unmarshal(rawBody, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal(rawBody, &rawMap) == nil {
+			if _, has := rawMap["weekdays"]; has {
+				in.HasWeekdays = true
+			}
+		}
+		task, err := automations.Update(id, in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "automation": task})
+	}))
+	mux.HandleFunc("DELETE /hub/api/automations/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := automations.Delete(id); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("POST /hub/api/automations/{id}/run", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		sessionID, task, err := automations.RunNow(r.Context(), id, "manual")
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "automation": task})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessionId": sessionID, "automation": task})
 	}))
 
 	// 模型列表与账户额度

@@ -1,0 +1,157 @@
+package main
+
+import (
+	"context"
+	"io"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type fakeAutoBrain struct {
+	sessions map[string]*HubSession
+	sent     []struct {
+		id   string
+		text string
+	}
+}
+
+func (f *fakeAutoBrain) Name() string                                                     { return "fake" }
+func (f *fakeAutoBrain) ListModels(ctx context.Context) ([]HubModel, error)               { return nil, nil }
+func (f *fakeAutoBrain) ListSessions(ctx context.Context) ([]HubSession, error)           { return nil, nil }
+func (f *fakeAutoBrain) GetMessages(ctx context.Context, id string) ([]HubMessage, error) { return nil, nil }
+func (f *fakeAutoBrain) UpdateSession(ctx context.Context, id string, title, nodeID, projectDir *string, model *ModelRef) error {
+	return nil
+}
+func (f *fakeAutoBrain) SetSessionArchived(ctx context.Context, id string, archived bool) error {
+	return nil
+}
+func (f *fakeAutoBrain) DeleteSession(ctx context.Context, id string) error { return nil }
+func (f *fakeAutoBrain) Interrupt(ctx context.Context, id string) error     { return nil }
+func (f *fakeAutoBrain) StreamEvents(ctx context.Context, w io.Writer, flusher func()) error {
+	return nil
+}
+func (f *fakeAutoBrain) GetSession(ctx context.Context, id string) (*HubSession, error) {
+	s, ok := f.sessions[id]
+	if !ok {
+		return nil, context.DeadlineExceeded
+	}
+	return s, nil
+}
+func (f *fakeAutoBrain) CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	if f.sessions == nil {
+		f.sessions = make(map[string]*HubSession)
+	}
+	id := genAutoID("sess")
+	s := &HubSession{ID: id, Title: title, NodeID: nodeID, ProjectDir: projectDir, Model: model}
+	f.sessions[id] = s
+	return s, nil
+}
+func (f *fakeAutoBrain) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
+	f.sent = append(f.sent, struct {
+		id   string
+		text string
+	}{id: id, text: text})
+	return nil
+}
+
+func TestComputeNextRun_AllSchedules(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	// 2026-12-08 周二 10:15
+	base := time.Date(2026, 12, 8, 10, 15, 0, 0, loc)
+
+	// 1. daily（今天已过 09:00 -> 明天 09:00）
+	next, err := ComputeNextRun(&AutomationTask{ScheduleKind: "daily", TimeOfDay: "09:00"}, base, loc)
+	if err != nil {
+		t.Fatalf("daily failed: %v", err)
+	}
+	if want := time.Date(2026, 12, 9, 9, 0, 0, 0, loc); !next.Equal(want) {
+		t.Fatalf("daily got %v, want %v", next, want)
+	}
+
+	// 2. weekly（仅周一和周四 14:30 -> 下一次是周四 2026-12-10 14:30）
+	next, err = ComputeNextRun(&AutomationTask{ScheduleKind: "weekly", TimeOfDay: "14:30", Weekdays: []int{1, 4}}, base, loc)
+	if err != nil {
+		t.Fatalf("weekly failed: %v", err)
+	}
+	if want := time.Date(2026, 12, 10, 14, 30, 0, 0, loc); !next.Equal(want) {
+		t.Fatalf("weekly got %v, want %v", next, want)
+	}
+
+	// 3. interval（每 30 分钟）
+	next, err = ComputeNextRun(&AutomationTask{ScheduleKind: "interval", IntervalMins: 30}, base, loc)
+	if err != nil {
+		t.Fatalf("interval failed: %v", err)
+	}
+	if want := time.Date(2026, 12, 8, 10, 45, 0, 0, loc); !next.Equal(want) {
+		t.Fatalf("interval got %v, want %v", next, want)
+	}
+
+	// 4. cron（每小时第 30 分：30 * * * * -> 10:30）
+	next, err = ComputeNextRun(&AutomationTask{ScheduleKind: "cron", CronExpr: "30 * * * *"}, base, loc)
+	if err != nil {
+		t.Fatalf("cron failed: %v", err)
+	}
+	if want := time.Date(2026, 12, 8, 10, 30, 0, 0, loc); !next.Equal(want) {
+		t.Fatalf("cron got %v, want %v", next, want)
+	}
+
+	// 5. 非法 cron 应明确报错
+	if _, err := ComputeNextRun(&AutomationTask{ScheduleKind: "cron", CronExpr: "bad cron"}, base, loc); err == nil {
+		t.Fatalf("expected error for invalid cron expression")
+	}
+}
+
+func TestAutomationManager_CRUDAndRun(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{}
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+
+	name := "每日巡检"
+	node := "mac"
+	proj := "/tmp/demo"
+	prompt := "检查服务状态"
+	kind := "daily"
+	tod := "09:00"
+	mode := "reuse_session"
+	task, err := mgr.Create(AutomationInput{
+		Name: &name, NodeID: &node, ProjectDir: &proj, Prompt: &prompt,
+		ScheduleKind: &kind, TimeOfDay: &tod, SessionMode: &mode,
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if !task.Enabled || task.NextRunAt <= 0 {
+		t.Fatalf("created task should be enabled with NextRunAt > 0: %+v", task)
+	}
+
+	// 第一次手动运行创建固定会话，第二次复用同一会话
+	sid1, updated1, err := mgr.RunNow(context.Background(), task.ID, "manual")
+	if err != nil || sid1 == "" {
+		t.Fatalf("RunNow #1 failed: %v", err)
+	}
+	sid2, updated2, err := mgr.RunNow(context.Background(), task.ID, "manual")
+	if err != nil {
+		t.Fatalf("RunNow #2 failed: %v", err)
+	}
+	if sid1 != sid2 {
+		t.Fatalf("reuse_session 应复用会话，got %s vs %s", sid1, sid2)
+	}
+	if updated1.RunCount != 1 || updated2.RunCount != 2 || len(updated2.RecentRuns) != 2 {
+		t.Fatalf("unexpected run stats: %+v", updated2)
+	}
+
+	// 重新加载验证 JSON 持久化
+	mgr2, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	list := mgr2.List()
+	if len(list) != 1 || list[0].SessionID != sid1 || list[0].RunCount != 2 {
+		t.Fatalf("reloaded task mismatch: %+v", list)
+	}
+}
