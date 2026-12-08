@@ -749,7 +749,108 @@ type promptInjectState struct {
 	skillsTurns int
 }
 
-func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir string, prev promptInjectState) (string, promptInjectState) {
+// isASCIIAlphaNum 判断字节是否为 ASCII 字母或数字，用于短英文词（如 oa/uu/awp）的边界匹配，避免把 load 误匹配成 oa
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func containsTokenWithASCIIBoundary(lowerText, token string) bool {
+	if token == "" {
+		return false
+	}
+	isASCII := true
+	for i := 0; i < len(token); i++ {
+		if token[i] >= 128 {
+			isASCII = false
+			break
+		}
+	}
+	if !isASCII || len(token) >= 5 {
+		return strings.Contains(lowerText, token)
+	}
+	start := 0
+	for {
+		idx := strings.Index(lowerText[start:], token)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(token)
+		leftOK := pos == 0 || !isASCIIAlphaNum(lowerText[pos-1])
+		rightOK := end == len(lowerText) || !isASCIIAlphaNum(lowerText[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+// matchSkillsForPrompt 根据本轮用户提问，精准匹配可能命中的远端 Skill（防上下文压缩后遗忘直接直推对应 SKILL.md 路径）
+func matchSkillsForPrompt(skills []ProjectSkillItem, userText string) []ProjectSkillItem {
+	q := strings.ToLower(strings.TrimSpace(userText))
+	if q == "" || len(skills) == 0 {
+		return nil
+	}
+	genericSkip := map[string]bool{
+		"kt": true, "run": true, "mac": true, "win": true, "use": true,
+		"agent": true, "local": true, "remote": true, "api": true, "cloud": true,
+		"client": true, "server": true, "tool": true, "tools": true, "cli": true,
+	}
+	// 高频中文/业务同义触发词补充（当 Skill 描述包含该词组且用户本轮也提到时直推）
+	domainHints := []string{
+		"oa", "泛微", "审批", "流程", "待办", "表单", "草稿", "年假", "假期", "通讯录", "人事",
+		"邮件", "outlook", "teams", "日历", "会议室", "会议",
+		"awp", "堡垒机", "sftp", "devops", "流水线", "lmp", "eureka",
+		"dpl", "贸易合规", "天眼查", "confluence", "wiki", "知识库", "腾讯文档",
+		"云打印", "打印", "网盘", "filez", "物料", "借用", "改密码", "密码同步",
+		"pxe", "ipkvm", "装机", "重装", "earth", "部署", "uu远程", "pdf", "3d打印", "cad",
+	}
+
+	type scored struct {
+		sk    ProjectSkillItem
+		score int
+	}
+	var hits []scored
+	for _, sk := range skills {
+		score := 0
+		nameLower := strings.ToLower(strings.TrimSpace(sk.Name))
+		descLower := strings.ToLower(sk.Description)
+		if nameLower != "" && strings.Contains(q, nameLower) {
+			score += 10
+		}
+		for _, tok := range strings.FieldsFunc(nameLower, func(r rune) bool {
+			return r == '-' || r == '_' || r == ' '
+		}) {
+			if len(tok) < 2 || genericSkip[tok] {
+				continue
+			}
+			if containsTokenWithASCIIBoundary(q, tok) {
+				score += 5
+			}
+		}
+		for _, kw := range domainHints {
+			if containsTokenWithASCIIBoundary(q, kw) && containsTokenWithASCIIBoundary(descLower+" "+nameLower, kw) {
+				score += 3
+			}
+		}
+		if score > 0 {
+			hits = append(hits, scored{sk: sk, score: score})
+		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		return hits[i].score > hits[j].score
+	})
+	if len(hits) > 6 {
+		hits = hits[:6]
+	}
+	out := make([]ProjectSkillItem, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.sk)
+	}
+	return out
+}
+
+func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
 	var nodeInfo NodeStatus
 	for _, st := range a.nodes.ProbeAll(ctx) {
 		if st.ID == nodeID {
@@ -819,7 +920,7 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir s
 	if !sameAsHubRoot && strings.TrimSpace(projectDir) != "" && nodeReachable {
 		if rule.Found {
 			curKey := fmt.Sprintf("%s|%s|%s|%s", nodeID, strings.TrimSpace(projectDir), rule.FilePath, rule.Hash)
-			if curKey != prev.agentKey || prev.agentTurns >= 15 {
+			if forceFullRefresh || curKey != prev.agentKey || prev.agentTurns >= 8 {
 				b.WriteString(fmt.Sprintf("\n[目录级 Agent 规则（已自动从目标目录 %s 映射注入，必须严格遵守）]:\n<PROJECT_AGENT_RULES path=%q>\n%s\n</PROJECT_AGENT_RULES>\n", rule.FilePath, rule.FilePath, rule.Content))
 				next.agentKey = curKey
 				next.agentTurns = 0
@@ -836,15 +937,15 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir s
 
 	if nodeReachable {
 		if len(skillIdx.Skills) > 0 {
+			toolHint := "本机工具"
+			if nodeID == "mac" {
+				toolHint = "mac_desktop"
+			} else if nodeID == "win" {
+				toolHint = "win_desktop"
+			}
 			curSkillsKey := fmt.Sprintf("%s|%s|%s", nodeID, strings.TrimSpace(projectDir), skillIdx.Hash)
-			if curSkillsKey != prev.skillsKey || prev.skillsTurns >= 15 {
-				toolHint := "本机工具"
-				if nodeID == "mac" {
-					toolHint = "mac_desktop"
-				} else if nodeID == "win" {
-					toolHint = "win_desktop"
-				}
-				b.WriteString(fmt.Sprintf("\n[目标电脑可用 Skill 索引（渐进式按需加载；仅当任务相关时通过 %s 读取对应 SKILL.md 全文并在目标电脑执行其脚本）]:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", toolHint, nodeID, len(skillIdx.Skills)))
+			if forceFullRefresh || curSkillsKey != prev.skillsKey || prev.skillsTurns >= 6 {
+				b.WriteString(fmt.Sprintf("\n[目标电脑可用 Skill 索引（渐进式按需加载；仅当任务相关时通过 %s 读取对应 SKILL.md 全文并在目标电脑执行其脚本，禁止绕过已有 Skill 手动点网页登录）]:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", toolHint, nodeID, len(skillIdx.Skills)))
 				for _, sk := range skillIdx.Skills {
 					tag := "全局"
 					if sk.Scope == "project" {
@@ -856,7 +957,23 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir s
 				next.skillsKey = curSkillsKey
 				next.skillsTurns = 0
 			} else {
-				b.WriteString(fmt.Sprintf("[目标电脑可用 Skill 索引]: 已自动索引 %d 个 Skill（索引未变动，按需从目标机读取对应 SKILL.md）\n", len(skillIdx.Skills)))
+				// 即使未触发全量重注，也每轮常驻极简全名目录（防上下文压缩丢 Skill），并对本轮命中关键词的 Skill 直推完整路径
+				names := make([]string, 0, len(skillIdx.Skills))
+				for _, sk := range skillIdx.Skills {
+					names = append(names, sk.Name)
+				}
+				b.WriteString(fmt.Sprintf("[目标电脑可用 Skill 速览（共 %d 个；涉及对应系统/流程时请优先通过 %s 读取对应 SKILL.md 走接口，勿绕过 Skill 手点网页登录）]: %s\n", len(skillIdx.Skills), toolHint, strings.Join(names, ", ")))
+				if matched := matchSkillsForPrompt(skillIdx.Skills, userText); len(matched) > 0 {
+					b.WriteString(fmt.Sprintf("<MATCHED_SKILLS node=%q hint=\"本轮提问命中以下 Skill，优先读取对应 SKILL.md 执行\">\n", nodeID))
+					for _, sk := range matched {
+						tag := "全局"
+						if sk.Scope == "project" {
+							tag = "项目"
+						}
+						b.WriteString(fmt.Sprintf("- [%s] %s: %s (路径: %s)\n", tag, sk.Name, sk.Description, sk.SkillPath))
+					}
+					b.WriteString("</MATCHED_SKILLS>\n")
+				}
 				next.skillsKey = prev.skillsKey
 				next.skillsTurns = prev.skillsTurns + 1
 			}
@@ -963,16 +1080,32 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
 	useModel := rec.Model
+	convID := rec.AGYConversationID
+	pendingFork := strings.TrimSpace(rec.PendingForkContext)
+	if pendingFork != "" {
+		rec.PendingForkContext = ""
+	}
+	_, hasLiveWorker := a.workers[id]
+	prevHeavyTurn := false
+	for i := len(rec.Messages) - 2; i >= 0; i-- {
+		if rec.Messages[i].Role == "assistant" {
+			toolCnt := 0
+			for _, pt := range rec.Messages[i].Parts {
+				if pt.Type == "tool" {
+					toolCnt++
+				}
+			}
+			prevHeavyTurn = toolCnt >= 12
+			break
+		}
+	}
+	// 服务重启/进程冷恢复、或上一轮有大量工具调用（极易触发上下文压缩）时，主动全量重注项目规则与 Skill 索引
+	forceFullRefresh := !hasLiveWorker || prevHeavyTurn || pendingFork != ""
 	prevInject := promptInjectState{
 		agentKey:    rec.InjectedAgentKey,
 		agentTurns:  rec.InjectedAgentTurns,
 		skillsKey:   rec.InjectedSkillsKey,
 		skillsTurns: rec.InjectedSkillsTurns,
-	}
-	convID := rec.AGYConversationID
-	pendingFork := strings.TrimSpace(rec.PendingForkContext)
-	if pendingFork != "" {
-		rec.PendingForkContext = ""
 	}
 	if err := a.saveLocked(rec); err != nil {
 		rec.Busy = false
@@ -1023,7 +1156,7 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
 	}
 
-	prefix, nextInject := a.buildPromptPrefix(ctx, nodeID, projectDir, prevInject)
+	prefix, nextInject := a.buildPromptPrefix(ctx, nodeID, projectDir, text, prevInject, forceFullRefresh)
 	if nextInject != prevInject {
 		a.mu.Lock()
 		if cur, ok := a.sessions[id]; ok {

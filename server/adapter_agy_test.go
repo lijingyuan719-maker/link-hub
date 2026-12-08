@@ -115,3 +115,25 @@ echo "远程桌面独立双窗拖拽优化"
 		t.Fatalf("AutoTitleSession = %q, want %q", got, "远程桌面独立双窗拖拽优化")
 	}
 }
+
+func TestMatchSkillsForPrompt_AvoidsFalsePositiveAndHitsOA(t *testing.T) {
+	skills := []ProjectSkillItem{
+		{Name: "kt-oa", Scope: "global", Description: "操作开天 OA（泛微 E-cology）流程、待办、表单与草稿", SkillPath: "/home/u/.agents/skills/kt-oa/SKILL.md"},
+		{Name: "kt-m366", Scope: "global", Description: "通过 Microsoft Graph 查询 Outlook 邮件、Teams 会议与日历", SkillPath: "/home/u/.agents/skills/kt-m366/SKILL.md"},
+		{Name: "awp-remote-access", Scope: "global", Description: "操作 xcloud AWP 服务器与文件中心", SkillPath: "/home/u/.agents/skills/awp-remote-access/SKILL.md"},
+	}
+
+	// 提到「OA」应精准命中 kt-oa
+	hits := matchSkillsForPrompt(skills, "帮我查一下之前那单 OA 并保存草稿")
+	if len(hits) == 0 || hits[0].Name != "kt-oa" {
+		t.Fatalf("expected kt-oa as top match for OA prompt, got %+v", hits)
+	}
+
+	// 普通英文单词 load/board 不应因包含 oa 子串误命中 kt-oa
+	falseHits := matchSkillsForPrompt(skills, "please reload the dashboard layout")
+	for _, h := range falseHits {
+		if h.Name == "kt-oa" {
+			t.Fatalf("unexpected false-positive match for kt-oa on reload/dashboard: %+v", falseHits)
+		}
+	}
+}
