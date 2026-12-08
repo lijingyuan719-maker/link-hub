@@ -155,3 +155,45 @@ func TestAutomationManager_CRUDAndRun(t *testing.T) {
 		t.Fatalf("reloaded task mismatch: %+v", list)
 	}
 }
+
+func TestAutomationManager_BindExistingSessionID(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{sessions: map[string]*HubSession{}}
+	existing, err := brain.CreateSession(context.Background(), "原压测会话", "mac", "/tmp/bench", nil)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+
+	name := "910B压测延迟巡检"
+	prompt := "检查容器内压测是否完成"
+	kind := "interval"
+	iv := 30
+	sid := existing.ID
+	task, err := mgr.Create(AutomationInput{
+		Name:         &name,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		IntervalMins: &iv,
+		SessionID:    &sid,
+	})
+	if err != nil {
+		t.Fatalf("Create with SessionID failed: %v", err)
+	}
+	if task.SessionMode != "reuse_session" || task.SessionID != existing.ID {
+		t.Fatalf("期望自动绑定为 reuse_session + %s，实际 mode=%s sid=%s", existing.ID, task.SessionMode, task.SessionID)
+	}
+
+	gotSID, ran, err := mgr.RunNow(context.Background(), task.ID, "manual")
+	if err != nil {
+		t.Fatalf("RunNow failed: %v", err)
+	}
+	if gotSID != existing.ID || ran.LastSessionID != existing.ID || len(brain.sessions) != 1 {
+		t.Fatalf("期望直接复用到原会话 %s，实际 gotSID=%s LastSessionID=%s sessions=%d", existing.ID, gotSID, ran.LastSessionID, len(brain.sessions))
+	}
+}

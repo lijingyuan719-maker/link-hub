@@ -850,7 +850,7 @@ func matchSkillsForPrompt(skills []ProjectSkillItem, userText string) []ProjectS
 	return out
 }
 
-func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
+func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, sessionID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
 	var nodeInfo NodeStatus
 	for _, st := range a.nodes.ProbeAll(ctx) {
 		if st.ID == nodeID {
@@ -872,6 +872,10 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, nodeID, projectDir, 
 	b.WriteString(nodeDesc)
 	b.WriteString("\n[目标工作目录]: ")
 	b.WriteString(dirText)
+	if strings.TrimSpace(sessionID) != "" {
+		b.WriteString("\n[当前会话 ID]: ")
+		b.WriteString(strings.TrimSpace(sessionID))
+	}
 	b.WriteString("\n[设备状态]: ")
 	if nodeInfo.HasLocalMCP && !nodeInfo.Online {
 		b.WriteString("离线 (" + nodeInfo.StatusText + ")\n")
@@ -1156,7 +1160,7 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
 	}
 
-	prefix, nextInject := a.buildPromptPrefix(ctx, nodeID, projectDir, text, prevInject, forceFullRefresh)
+	prefix, nextInject := a.buildPromptPrefix(ctx, id, nodeID, projectDir, text, prevInject, forceFullRefresh)
 	if nextInject != prevInject {
 		a.mu.Lock()
 		if cur, ok := a.sessions[id]; ok {

@@ -73,6 +73,7 @@ type AutomationInput struct {
 	RunAt        *int64    `json:"runAt"`
 	CronExpr     *string   `json:"cronExpr"`
 	SessionMode  *string   `json:"sessionMode"`
+	SessionID    *string   `json:"sessionId"`
 }
 
 type automationFileStore struct {
@@ -589,6 +590,15 @@ func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) 
 	if in.SessionMode != nil {
 		t.SessionMode = strings.TrimSpace(*in.SessionMode)
 	}
+	if in.SessionID != nil && strings.TrimSpace(*in.SessionID) != "" {
+		t.SessionID = strings.TrimSpace(*in.SessionID)
+		if in.SessionMode == nil {
+			t.SessionMode = "reuse_session"
+		}
+	}
+	if t.SessionMode == "new_session" {
+		t.SessionID = ""
+	}
 
 	if err := m.validateAndNormalize(t, now); err != nil {
 		return nil, err
@@ -658,6 +668,15 @@ func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTa
 			cand.SessionID = ""
 		}
 		cand.SessionMode = nextMode
+	}
+	if in.SessionID != nil {
+		cand.SessionID = strings.TrimSpace(*in.SessionID)
+		if cand.SessionID != "" && in.SessionMode == nil {
+			cand.SessionMode = "reuse_session"
+		}
+	}
+	if cand.SessionMode == "new_session" {
+		cand.SessionID = ""
 	}
 
 	now := m.nowFn().In(m.loc)
@@ -809,8 +828,8 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 			triggerLabel = "手动立即运行"
 		}
 		wrappedPrompt := fmt.Sprintf(
-			"[云端自动化任务：%s | %s | %s]\n\n%s",
-			snap.Name, triggerLabel, now.Format("2006-01-02 15:04"), snap.Prompt,
+			"[云端自动化任务：%s (ID: %s) | %s | %s]\n\n%s",
+			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), snap.Prompt,
 		)
 		if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
 			runErr = fmt.Errorf("派发自动化指令失败: %w", err)
