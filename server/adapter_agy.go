@@ -1685,13 +1685,40 @@ func (a *AGYAdapter) Interrupt(ctx context.Context, id string) error {
 	return nil
 }
 
+// runAGYCommandWithRetry 执行轻量查询命令（models / usage），遇到瞬时代理 EOF 或超时被杀时明确重试一次；仍失败则如实返回错误
+func (a *AGYAdapter) runAGYCommandWithRetry(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
+	var lastRaw []byte
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		cmd := exec.CommandContext(cctx, a.agyBin, args...)
+		cmd.Dir = a.workspaceDir
+		cmd.Env = a.cmdEnv()
+		raw, err := cmd.CombinedOutput()
+		cancel()
+		if err == nil {
+			return raw, nil
+		}
+		lastRaw, lastErr = raw, err
+		msg := strings.ToLower(err.Error() + " " + string(raw))
+		transient := strings.Contains(msg, "eof") ||
+			strings.Contains(msg, "connection reset") ||
+			strings.Contains(msg, "signal: killed") ||
+			strings.Contains(msg, "deadline exceeded")
+		if !transient || ctx.Err() != nil || attempt == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return lastRaw, lastErr
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	return lastRaw, lastErr
+}
+
 func (a *AGYAdapter) fetchModels(ctx context.Context) ([]HubModel, error) {
-	mctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(mctx, a.agyBin, "models")
-	cmd.Dir = a.workspaceDir
-	cmd.Env = a.cmdEnv()
-	raw, err := cmd.CombinedOutput()
+	raw, err := a.runAGYCommandWithRetry(ctx, 30*time.Second, "models")
 	if err != nil {
 		return nil, fmt.Errorf("读取 AGY 模型列表失败: %v (%s)", err, strings.TrimSpace(string(raw)))
 	}
@@ -1774,12 +1801,7 @@ func cloneQuota(q *HubQuota) *HubQuota {
 }
 
 func (a *AGYAdapter) fetchQuota(ctx context.Context) (*HubQuota, error) {
-	qctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(qctx, a.agyBin, "usage", "--json")
-	cmd.Dir = a.workspaceDir
-	cmd.Env = a.cmdEnv()
-	raw, err := cmd.CombinedOutput()
+	raw, err := a.runAGYCommandWithRetry(ctx, 30*time.Second, "usage", "--json")
 	if err != nil {
 		return nil, fmt.Errorf("查询 AGY 额度失败: %v (%s)", err, strings.TrimSpace(string(raw)))
 	}
