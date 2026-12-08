@@ -598,6 +598,21 @@ body.native-desktop .sidebar-head .new-chat-btn {
   min-width: 0;
   flex: 1;
 }
+/* 绑定启用中定时自动化任务的会话实时时钟状态图标 */
+.session-auto-clock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent);
+  opacity: 0.9;
+}
+[data-theme="dark"] .session-auto-clock {
+  color: #60a5fa;
+}
+.session-item.active .session-auto-clock {
+  opacity: 1;
+}
 .session-title {
   font-size: 12.6px;
   font-weight: 450;

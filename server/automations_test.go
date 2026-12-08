@@ -235,16 +235,17 @@ func TestAutomationManager_ClearsAlarmPrefixAndPublishesEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunNow failed: %v", err)
 	}
-	if brain.sessions[sid].Title != "⏰ BW1000 模型下载巡检" {
-		t.Fatalf("运行期间应带闹钟前缀，实际 %q", brain.sessions[sid].Title)
+	if brain.sessions[sid].Title != "BW1000 模型下载巡检" {
+		t.Fatalf("新建自动化会话应保持干净标题（由前端渲染实时时钟图标），实际 %q", brain.sessions[sid].Title)
 	}
 
-	// 删除自动化任务后，应自动摘除对应会话标题开头的 ⏰ 前缀并广播删除事件
+	// 兼容旧历史遗留的「⏰ 」标题前缀：删除自动化任务后仍应自动摘除
+	brain.sessions[sid].Title = "⏰ BW1000 模型下载巡检"
 	if err := mgr.Delete(task.ID); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
 	if brain.sessions[sid].Title != "BW1000 模型下载巡检" {
-		t.Fatalf("删除自动化后未摘除闹钟前缀，实际 %q", brain.sessions[sid].Title)
+		t.Fatalf("删除自动化后未摘除历史遗留闹钟前缀，实际 %q", brain.sessions[sid].Title)
 	}
 	wantEvents := []string{"automations.changed:created", "automations.changed:ran", "automations.changed:deleted"}
 	if len(brain.events) != len(wantEvents) {

@@ -894,9 +894,10 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		}
 	}
 	if targetSessionID == "" {
-		title := fmt.Sprintf("⏰ %s", snap.Name)
+		// 激活中的自动化由前端侧边栏实时展示时钟状态图标，不再向会话标题硬编码「⏰ 」前缀
+		title := snap.Name
 		if snap.SessionMode != "reuse_session" {
-			title = fmt.Sprintf("⏰ %s · %s", snap.Name, now.Format("01-02 15:04"))
+			title = fmt.Sprintf("%s · %s", snap.Name, now.Format("01-02 15:04"))
 		}
 		sess, err := m.brain.CreateSession(runCtx, title, snap.NodeID, snap.ProjectDir, snap.Model)
 		if err != nil {

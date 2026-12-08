@@ -24,6 +24,7 @@
     draftModel: { providerID: "", id: "" },
     drafts: new Map(), // 按会话保存未发送的输入框草稿
     unreadDoneSessions: new Set(),
+    activeAutomationBySession: new Map(), // 按会话记录当前启用中的云端自动化任务（用于侧边栏实时时钟标记）
     streaming: false,
     sending: false,
     streamStartedAt: 0,
@@ -331,6 +332,7 @@
     $("login-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     $("app-view").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+    window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "init" } }));
     if (window.MeshPilotRDP?.initDesktopTabs) {
       window.MeshPilotRDP.initDesktopTabs({ standalone: isDetachedWindow, mode: isStandaloneRdp ? "rdp" : "chat" });
     }
@@ -1129,6 +1131,16 @@
     saveTreePrefs();
   }
 
+  const CLOCK_MINI_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>';
+
+  function formatAutoClockNext(ms) {
+    if (!ms) return "";
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   function renderSessionItem(s) {
     const active = s.id === state.currentSessionId ? "active" : "";
     const busyCls = s.busy ? "is-busy" : "";
@@ -1140,8 +1152,17 @@
     const statusDot = s.busy
       ? `<span class="session-busy-dot" title="后台运行中"></span>`
       : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : "");
+    const autoList = state.activeAutomationBySession.get(s.id) || [];
+    const autoTip = autoList.length
+      ? `已激活定时自动化：${autoList.map((a) => `${a.name}${a.nextRunAt ? `（下次 ${formatAutoClockNext(a.nextRunAt)}）` : ""}`).join("；")}`
+      : "";
+    const autoClockHtml = autoList.length
+      ? `<span class="session-auto-clock" title="${esc(autoTip)}" aria-label="已激活定时自动化">${CLOCK_MINI_SVG}</span>`
+      : "";
+    // 已有实时时钟徽章时隐藏历史遗留的「⏰ 」标题前缀，避免双时钟重复显示
+    const displayTitle = autoList.length ? String(s.title || "").replace(/^⏰\s+/, "") : s.title;
     const projHint = s.archived ? `${nodeDisplayName(s.nodeId || "mac")}${s.projectDir ? " · " + shortDir(s.projectDir) : ""}` : "";
-    const tip = [s.title, projHint, fullTm].filter(Boolean).join(" · ");
+    const tip = [displayTitle, autoTip, projHint, fullTm].filter(Boolean).join(" · ");
     const opsHtml = s.archived
       ? `
           <button class="session-op-btn" type="button" data-op="unarchive" title="取消归档">${RESTORE_SVG}</button>
@@ -1156,7 +1177,8 @@
       <div class="session-item tree-session ${active} ${busyCls} ${archCls}" data-id="${esc(s.id)}" draggable="${s.archived ? "false" : "true"}" title="${esc(tip)}">
         <div class="session-main">
           ${statusDot}
-          <span class="session-title">${esc(s.title)}</span>
+          ${autoClockHtml}
+          <span class="session-title">${esc(displayTitle)}</span>
           ${draftTag}
         </div>
         <span class="session-time">${esc(relTm)}</span>
@@ -4900,6 +4922,10 @@
       closeDrawer();
       await loadSessions();
       await selectSession(sessionId);
+    },
+    setActiveAutomationSessions: (map) => {
+      state.activeAutomationBySession = map instanceof Map ? map : new Map();
+      renderSessions();
     },
     focusComposer: () => { if (composer) composer.focus(); },
     resyncChat: () => resyncOnResume(true),

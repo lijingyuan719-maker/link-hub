@@ -135,12 +135,27 @@
   }
 
   function syncBadges() {
-    const enabledCount = ui.tasks.filter((t) => t.enabled).length;
+    const enabledTasks = ui.tasks.filter((t) => t.enabled);
+    const enabledCount = enabledTasks.length;
     if (countBadge) countBadge.textContent = `${enabledCount} 条启用 / 共 ${ui.tasks.length} 条`;
     if (navBadge) {
       navBadge.textContent = String(enabledCount);
       navBadge.classList.toggle("hidden", enabledCount === 0);
     }
+    // 汇总每个绑定会话当前激活中的自动化任务，交由侧边栏实时渲染时钟状态标记
+    const activeBySession = new Map();
+    for (const t of enabledTasks) {
+      const sid = (t.sessionId || (t.sessionMode === "reuse_session" ? t.lastSessionId : "") || "").trim();
+      if (!sid) continue;
+      if (!activeBySession.has(sid)) activeBySession.set(sid, []);
+      activeBySession.get(sid).push({
+        id: t.id,
+        name: t.name || "定时自动化",
+        nextRunAt: t.nextRunAt || 0,
+        schedule: describeSchedule(t),
+      });
+    }
+    bridge()?.setActiveAutomationSessions?.(activeBySession);
   }
 
   async function loadAutomations(silent = false) {
