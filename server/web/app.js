@@ -290,13 +290,17 @@
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const fetchOpts = { ...opts };
     delete fetchOpts.timeoutMs;
+    const isFormData = typeof FormData !== "undefined" && fetchOpts.body instanceof FormData;
+    const reqHeaders = isFormData
+      ? { ...(fetchOpts.headers || {}) }
+      : { "Content-Type": "application/json", ...(fetchOpts.headers || {}) };
     let res;
     try {
       res = await fetch(url, {
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...(fetchOpts.headers || {}) },
-        signal: ctrl.signal,
         ...fetchOpts,
+        headers: reqHeaders,
+        signal: ctrl.signal,
       });
     } catch (err) {
       if (err && err.name === "AbortError") {
@@ -3147,8 +3151,8 @@
     const pendingAtts = [...state.attachments];
     if (!rawText && !pendingAtts.length) return;
 
-    const textAttachments = pendingAtts.filter((a) => a.kind !== "image");
-    const imageAttachments = pendingAtts.filter((a) => a.kind === "image");
+    const textAttachments = pendingAtts.filter((a) => a.kind === "text");
+    const uploadAttachments = pendingAtts.filter((a) => a.kind === "image" || a.kind === "file");
 
     let text = rawText;
     if (textAttachments.length) {
@@ -3158,8 +3162,8 @@
 
     state.sending = true;
     state.streamStartedAt = Date.now();
-    if (imageAttachments.length) {
-      state.livePhase = "正在上传附件图片…";
+    if (uploadAttachments.length) {
+      state.livePhase = uploadAttachments.some((a) => a.kind === "file") ? "正在上传附件文件…" : "正在上传附件图片…";
       startLiveTimer();
     } else if (wasStreaming) {
       state.livePhase = "正在打断当前步骤并切换新指令…";
@@ -3169,15 +3173,17 @@
     const uploadedImages = [];
     const previewUrls = [];
     try {
-      for (const img of imageAttachments) {
-        const dataBase64 = await fileToBase64(img.file);
+      for (const att of uploadAttachments) {
+        const fd = new FormData();
+        fd.append("file", att.file, att.name);
         const res = await api("/hub/api/uploads", {
           method: "POST",
-          timeoutMs: 30000,
-          body: JSON.stringify({ name: img.name, mimeType: img.mimeType, dataBase64 }),
+          timeoutMs: 60000,
+          body: fd,
         });
-        uploadedImages.push({ name: res.name || img.name, path: res.path });
-        if (img.previewUrl) previewUrls.push(img.previewUrl);
+        const resolvedKind = res.kind || att.kind;
+        uploadedImages.push({ name: res.name || att.name, path: res.path, kind: resolvedKind });
+        if (att.kind === "image" && att.previewUrl) previewUrls.push(att.previewUrl);
       }
 
       input.value = "";
@@ -3185,7 +3191,8 @@
       state.attachments = [];
       renderAttachments();
 
-      const optimisticText = text || imageAttachments.map((a) => `[图片: ${a.name}]`).join(" ");
+      const attTags = uploadedImages.map((a) => (a.kind === "file" ? `[文件: ${a.name}]` : `[图片: ${a.name}]`)).join(" ");
+      const optimisticText = text && attTags ? `${text}\n${attTags}` : (text || attTags);
       await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming });
     } catch (err) {
       if (!state.streaming) stopLiveTimer();
@@ -3230,6 +3237,10 @@
             <button type="button" data-rm-att="${i}" class="attach-rm-btn">✕</button>
           </span>
         `;
+      }
+      if (a.kind === "file") {
+        const sz = formatAttachmentSize(a.size || 0);
+        return `<span class="attach-chip" title="${esc(a.name)}">📎 ${esc(a.name)}${sz ? ` (${esc(sz)})` : ""} <button type="button" data-rm-att="${i}" class="attach-rm-btn">✕</button></span>`;
       }
       return `<span class="attach-chip">${esc(a.name)} <button type="button" data-rm-att="${i}" class="attach-rm-btn">✕</button></span>`;
     }).join("");
@@ -4615,25 +4626,69 @@
   }
   $("send-btn").addEventListener("click", handleSend);
 
+  const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+  const INLINE_TEXT_EXTS = new Set([
+    "txt", "md", "markdown", "json", "yaml", "yml", "xml", "csv", "tsv", "log",
+    "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "rs", "c", "h", "cpp", "hpp",
+    "sh", "zsh", "bash", "ps1", "sql", "html", "htm", "css", "scss",
+    "ini", "conf", "cfg", "toml", "env", "properties", "gitignore", "dockerfile",
+  ]);
+  const MAX_INLINE_TEXT_BYTES = 64 * 1024;
+  const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
+
+  function formatAttachmentSize(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  // 仅对明确白名单扩展名、64KB 以内且前 4KB 不含二进制控制字节的小文本文件直接内联，避免 .xlsx/.docx/.pdf 等二进制文件被读成乱码
+  async function isPlainTextAttachment(file) {
+    if (!file || file.size > MAX_INLINE_TEXT_BYTES) return false;
+    const baseName = (file.name || "").toLowerCase();
+    const dotIdx = baseName.lastIndexOf(".");
+    const ext = dotIdx > 0 ? baseName.slice(dotIdx + 1) : baseName;
+    if (!INLINE_TEXT_EXTS.has(ext)) return false;
+    const sampleBuf = await file.slice(0, 4096).arrayBuffer();
+    const bytes = new Uint8Array(sampleBuf);
+    let ctrlCount = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      const b = bytes[i];
+      if (b === 0) return false;
+      if ((b < 9) || (b > 13 && b < 32)) ctrlCount++;
+    }
+    return bytes.length === 0 || (ctrlCount / bytes.length) <= 0.05;
+  }
+
   async function addAttachmentFiles(files) {
     for (const file of files) {
       if (!file) continue;
-      if (file.type && file.type.startsWith("image/")) {
+      const mime = (file.type || "").toLowerCase();
+      if (INLINE_IMAGE_MIMES.has(mime)) {
         if (file.size > 15 * 1024 * 1024) {
           showToast(`图片 ${file.name || ""} 请勿超过 15 MB`, "error");
           continue;
         }
         const previewUrl = URL.createObjectURL(file);
-        const ext = file.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
         const name = file.name && file.name !== "image.png" ? file.name : `screenshot-${Date.now()}.${ext}`;
-        state.attachments.push({ kind: "image", name, mimeType: file.type, file, previewUrl });
-      } else {
-        if (file.size > 512 * 1024) {
-          showToast(`文本附件 ${file.name || ""} 请勿超过 512 KB`, "error");
-          continue;
-        }
+        state.attachments.push({ kind: "image", name, mimeType: mime, file, previewUrl });
+      } else if (await isPlainTextAttachment(file)) {
         const content = await file.text();
         state.attachments.push({ kind: "text", name: file.name, content });
+      } else {
+        if (file.size > MAX_UPLOAD_FILE_BYTES) {
+          showToast(`附件 ${file.name || ""} 请勿超过 25 MB`, "error");
+          continue;
+        }
+        state.attachments.push({
+          kind: "file",
+          name: file.name || `attachment-${Date.now()}.bin`,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size || 0,
+          file,
+        });
       }
     }
     renderAttachments();
@@ -4647,20 +4702,21 @@
 
   composer.addEventListener("paste", async (e) => {
     const items = [...(e.clipboardData?.items || [])];
-    const imgFiles = [];
+    const pastedFiles = [];
     for (const it of items) {
-      if (it.kind === "file" && it.type && it.type.startsWith("image/")) {
+      if (it.kind === "file") {
         const f = it.getAsFile();
-        if (f) imgFiles.push(f);
+        if (f) pastedFiles.push(f);
       }
     }
-    if (!imgFiles.length) return;
+    if (!pastedFiles.length) return;
     const plainTxt = e.clipboardData?.getData("text/plain") || "";
     if (!plainTxt) {
       e.preventDefault();
     }
-    await addAttachmentFiles(imgFiles);
-    showToast(`已添加 ${imgFiles.length} 张图片`, "success");
+    await addAttachmentFiles(pastedFiles);
+    const allImages = pastedFiles.every((f) => INLINE_IMAGE_MIMES.has((f.type || "").toLowerCase()));
+    showToast(`已添加 ${pastedFiles.length} 个${allImages ? "图片" : "附件"}`, "success");
   });
 
   // 全窗口文件拖拽上传遮罩

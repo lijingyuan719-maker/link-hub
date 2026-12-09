@@ -108,10 +108,11 @@ type HubQuota struct {
 	UpdatedAt   int64           `json:"updatedAt"`
 }
 
-// PromptImage 表示随消息临时上传的图片引用（仅保存在云端 /tmp，执行完毕即删）
+// PromptImage 表示随消息临时上传的图片或文件引用（仅保存在云端 /tmp，执行完毕即删）
 type PromptImage struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+	Kind string `json:"kind,omitempty"` // image | file（空值默认视为 image）
 }
 
 // QuotaProvider 可选接口：支持实时额度查询的大脑适配器可实现

@@ -1054,18 +1054,22 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 
 	displayText := strings.TrimSpace(text)
 	if len(images) > 0 {
-		var imgTags []string
+		var attTags []string
 		for _, img := range images {
 			label := strings.TrimSpace(img.Name)
 			if label == "" {
 				label = filepath.Base(img.Path)
 			}
-			imgTags = append(imgTags, fmt.Sprintf("[图片: %s]", label))
+			if img.Kind == "file" {
+				attTags = append(attTags, fmt.Sprintf("[文件: %s]", label))
+			} else {
+				attTags = append(attTags, fmt.Sprintf("[图片: %s]", label))
+			}
 		}
 		if displayText != "" {
-			displayText += "\n" + strings.Join(imgTags, " ")
+			displayText += "\n" + strings.Join(attTags, " ")
 		} else {
-			displayText = strings.Join(imgTags, " ")
+			displayText = strings.Join(attTags, " ")
 		}
 	}
 
@@ -1154,16 +1158,39 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString(pendingFork)
 		promptBody.WriteString("\n\n")
 	}
-	if len(images) > 0 {
+	var imgItems []PromptImage
+	var fileItems []PromptImage
+	for _, img := range images {
+		if img.Kind == "file" {
+			fileItems = append(fileItems, img)
+		} else {
+			imgItems = append(imgItems, img)
+		}
+	}
+	if len(imgItems) > 0 {
 		promptBody.WriteString("[用户随本条消息附带了以下临时图片（位于腾讯云本地临时目录，请直接调用 read_file 查看其图像内容，不要尝试从 Mac/Win 节点读取此路径）]:\n")
-		for _, img := range images {
+		for _, img := range imgItems {
 			promptBody.WriteString(fmt.Sprintf("- %s: %s\n", img.Name, img.Path))
+		}
+		promptBody.WriteString("\n")
+	}
+	if len(fileItems) > 0 {
+		promptBody.WriteString("[用户随本条消息附带了以下临时文件（位于腾讯云本地临时目录，请直接在云端本机用 python3/openpyxl/zipfile/read_file 等工具解析，不要尝试从 Mac/Win 节点读取此路径；本轮结束后会自动清理）]:\n")
+		for _, f := range fileItems {
+			promptBody.WriteString(fmt.Sprintf("- %s: %s\n", f.Name, f.Path))
 		}
 		promptBody.WriteString("\n")
 	}
 	promptBody.WriteString(text)
 	if strings.TrimSpace(text) == "" && len(images) > 0 {
-		promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
+		switch {
+		case len(imgItems) > 0 && len(fileItems) > 0:
+			promptBody.WriteString("请查看并解析上面附带的图片与文件内容，结合上下文回答。")
+		case len(fileItems) > 0:
+			promptBody.WriteString("请查看并解析上面附带的文件内容，结合上下文回答。")
+		default:
+			promptBody.WriteString("请查看上面附带的图片并结合上下文回答。")
+		}
 	}
 
 	prefix, nextInject := a.buildPromptPrefix(ctx, id, nodeID, projectDir, text, prevInject, forceFullRefresh)

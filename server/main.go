@@ -775,7 +775,7 @@ func main() {
 		if strings.HasPrefix(ct, "multipart/form-data") {
 			r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+512*1024)
 			if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "图片解析失败或超过 15 MB"})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "附件解析失败或超过 25 MB"})
 				return
 			}
 			f, hdr, err := r.FormFile("file")
@@ -786,11 +786,11 @@ func main() {
 			defer f.Close()
 			data, rerr := io.ReadAll(io.LimitReader(f, maxUploadBytes+1))
 			if rerr != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取图片流失败"})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取附件流失败"})
 				return
 			}
 			if len(data) > maxUploadBytes {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "单张图片不能超过 15 MB"})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "单个附件不能超过 25 MB"})
 				return
 			}
 			item, err := uploads.SaveBytes(hdr.Filename, hdr.Header.Get("Content-Type"), data)
@@ -802,14 +802,14 @@ func main() {
 			return
 		}
 
-		r.Body = http.MaxBytesReader(w, r.Body, 24<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 36<<20)
 		var req struct {
 			Name       string `json:"name"`
 			MimeType   string `json:"mimeType"`
 			DataBase64 string `json:"dataBase64"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "图片请求格式错误"})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "附件请求格式错误"})
 			return
 		}
 		item, err := uploads.SaveBase64(req.Name, req.MimeType, req.DataBase64)
@@ -839,7 +839,11 @@ func main() {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"error": verr.Error()})
 				return
 			}
-			validImages = append(validImages, PromptImage{Name: img.Name, Path: cleanPath})
+			kind := strings.TrimSpace(img.Kind)
+			if kind != "file" {
+				kind = "image"
+			}
+			validImages = append(validImages, PromptImage{Name: img.Name, Path: cleanPath, Kind: kind})
 		}
 		if req.Interrupt {
 			if _, ok := brain.(*AGYAdapter); !ok {
@@ -853,7 +857,7 @@ func main() {
 					return
 				}
 			} else {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器暂不支持图片输入"})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器暂不支持附件输入"})
 				return
 			}
 		} else if err := brain.SendPrompt(r.Context(), id, req.Text, req.Model); err != nil {
