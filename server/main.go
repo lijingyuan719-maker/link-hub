@@ -942,8 +942,12 @@ func main() {
 		if p != "" {
 			if f, err := subWeb.Open(p); err == nil {
 				_ = f.Close()
-				// 禁止 WebView 缓存 JS/CSS，云端发版后各端立刻生效
-				w.Header().Set("Cache-Control", "no-store")
+				// 静态第三方库（mermaid.min.js）允许本地强缓存一周；其余自研 JS/CSS 禁止缓存确保热更新立即可见
+				if p == "mermaid.min.js" {
+					w.Header().Set("Cache-Control", "public, max-age=604800")
+				} else {
+					w.Header().Set("Cache-Control", "no-store")
+				}
 				fileSrv.ServeHTTP(w, r)
 				return
 			}

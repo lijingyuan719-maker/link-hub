@@ -706,9 +706,12 @@
 
   function renderCodeBlockHtml(lang, code, streamingOpen) {
     const key = registerCopyText(code);
+    const highlighted = highlightCode(code, lang);
+    if (window.LinkDiagrams && window.LinkDiagrams.isDiagramLang(lang)) {
+      return window.LinkDiagrams.renderBlockHtml(lang, code, streamingOpen, key, highlighted);
+    }
     const label = esc(lang || "code");
     const streamBadge = streamingOpen ? `<span class="code-streaming-tag">输出中...</span>` : "";
-    const highlighted = highlightCode(code, lang);
     return `<div class="code-block"><div class="code-head"><span><span class="code-lang">${label}</span>${streamBadge}</span><div class="code-head-actions"><button class="wrap-code-btn" type="button" title="切换自动换行">折行</button><button class="copy-code-btn" type="button" data-copy-key="${esc(key)}">复制</button></div></div><pre><code>${highlighted}</code></pre></div>`;
   }
 
@@ -2127,6 +2130,9 @@
       }
       for (const stale of existingByKey.values()) {
         if (stale.parentNode === wrap) wrap.removeChild(stale);
+      }
+      if (window.LinkDiagrams) {
+        window.LinkDiagrams.hydrate(wrap, false);
       }
     }
 
@@ -3858,6 +3864,7 @@
     document.documentElement.dataset.theme = next;
     localStorage.setItem("agenthub_theme", next);
     notifyNativeTheme(next);
+    window.dispatchEvent(new CustomEvent("meshpilot:theme-changed", { detail: { theme: next } }));
   });
 
   $("new-chat-btn").addEventListener("click", () => startNewChat());
