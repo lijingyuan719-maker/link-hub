@@ -2,6 +2,7 @@
 # Link Hub 防打断安全热更新脚本（Drain-and-Restart）
 # 用法：
 #   link-safe-reload                  # 等待所有活跃会话空闲（连续 3 次轮询 busyCount=0）后切换 .new 并重启
+#   link-safe-reload --timer          # 供 systemd timer 周期巡检使用：无 .new 或当前繁忙时正常退出，下次继续
 #   link-safe-reload --check          # 仅检查当前活跃会话数与预发布文件状态，不重启
 #   link-safe-reload --restart-only   # 仅等待空闲后重启服务（不要求 .new 文件）
 #   link-safe-reload --allow-legacy-healthz  # 仅用于从旧版本（无 busyCount 字段）首次升级过渡
@@ -20,18 +21,24 @@ LINK_HUB_SERVICE="${LINK_HUB_SERVICE:-link-hub.service}"
 LINK_HUB_HEALTH_URL="${LINK_HUB_HEALTH_URL:-http://127.0.0.1:4100/hub/healthz}"
 LINK_HUB_POLL_SEC="${LINK_HUB_POLL_SEC:-2}"
 LINK_HUB_IDLE_STREAK="${LINK_HUB_IDLE_STREAK:-3}"
-LINK_HUB_MAX_WAIT_SEC="${LINK_HUB_MAX_WAIT_SEC:-900}"
+LINK_HUB_MAX_WAIT_SEC="${LINK_HUB_MAX_WAIT_SEC:-3600}"
 LINK_HUB_LOCK_FILE="${LINK_HUB_LOCK_FILE:-/run/link-safe-reload.lock}"
 LINK_HUB_LEGACY_WAIT_SEC="${LINK_HUB_LEGACY_WAIT_SEC:-15}"
 
 CHECK_ONLY=0
 RESTART_ONLY=0
 ALLOW_LEGACY=0
+TIMER_MODE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check|--dry-run)
       CHECK_ONLY=1
+      shift
+      ;;
+    --timer)
+      TIMER_MODE=1
+      LINK_HUB_MAX_WAIT_SEC=45
       shift
       ;;
     --restart-only)
@@ -117,15 +124,26 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
+# 周期巡检模式：无预发布文件时静默退出，零开销
+if [[ "$TIMER_MODE" -eq 1 && "$RESTART_ONLY" -eq 0 ]] && ! check_staged_file; then
+  exit 0
+fi
+
 # 非 --check 模式：加文件锁防止并发热更新互相冲突
 exec 9>"$LINK_HUB_LOCK_FILE"
 if ! flock -n 9; then
+  if [[ "$TIMER_MODE" -eq 1 ]]; then
+    exit 0
+  fi
   log "已有另一个 link-safe-reload 任务正在等待空闲切换，退出避免冲突"
   exit 1
 fi
 
 if [[ "$RESTART_ONLY" -eq 0 ]]; then
   if ! check_staged_file; then
+    if [[ "$TIMER_MODE" -eq 1 ]]; then
+      exit 0
+    fi
     log "错误: 未找到非空预发布文件 $LINK_HUB_NEW_BIN，拒绝执行重启" >&2
     exit 1
   fi
@@ -138,9 +156,17 @@ last_log_ts=0
 log "开始等待所有活跃会话空闲（service=$LINK_HUB_SERVICE, 连续空闲阈值=${LINK_HUB_IDLE_STREAK} 次 × ${LINK_HUB_POLL_SEC}s, 最长等待=${LINK_HUB_MAX_WAIT_SEC}s）"
 
 while true; do
+  if [[ "$RESTART_ONLY" -eq 0 ]] && ! check_staged_file; then
+    log "预发布文件 $LINK_HUB_NEW_BIN 已由其他任务完成切换，退出等待"
+    exit 0
+  fi
   now_ts="$(date +%s)"
   elapsed=$(( now_ts - start_ts ))
   if (( elapsed >= LINK_HUB_MAX_WAIT_SEC )); then
+    if [[ "$TIMER_MODE" -eq 1 ]]; then
+      log "本轮巡检窗口内仍有活跃会话，留待下一分钟继续检测（不打断对话）"
+      exit 0
+    fi
     log "已达最长等待时间 ${LINK_HUB_MAX_WAIT_SEC}s，仍有会话运行或服务状态不可判定；为避免打断对话，已取消本次重启" >&2
     exit 2
   fi

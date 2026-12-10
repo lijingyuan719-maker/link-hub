@@ -27,7 +27,18 @@
     },
     "chrome-devtools": {
       "command": "npx",
-      "args": ["-y", "chrome-devtools-mcp", "--autoConnect"]
+      "args": [
+        "-y",
+        "chrome-devtools-mcp",
+        "--autoConnect",
+        "--acceptInsecureCerts",
+        "--workspace",
+        "/Users/<your-user>/project",
+        "--workspace",
+        "/Users/<your-user>/Downloads",
+        "--workspace",
+        "/tmp"
+      ]
     }
   }
 }

@@ -27,18 +27,25 @@
       "command": "node",
       "args": [
         "C:\\remote-agent-hub\\local-tools\\node_modules\\chrome-devtools-mcp\\out\\Default\\gen\\src\\bin\\chrome-devtools-mcp.js",
-        "--autoConnect"
+        "--autoConnect",
+        "--acceptInsecureCerts",
+        "--workspace",
+        "C:\\Users\\<your-user>\\Desktop",
+        "--workspace",
+        "C:\\Users\\<your-user>\\Downloads",
+        "--workspace",
+        "C:\\Temp"
       ],
-      "timeout": "20s"
+      "timeout": "60s"
     },
-    "cua-computer": {
-      "_comment": "Windows 桌面后台 Computer Use（可选开源方案：pip install cua-computer-server[mcp] 或 vercel-labs/agent-desktop）",
-      "command": "python",
+    "agent-desktop": {
+      "_comment": "Windows 桌面 GUI 自动化（加 --headed 允许切换窗口焦点与物理键鼠操作）",
+      "command": "C:\\remote-agent-hub\\bin\\agent-desktop.exe",
       "args": [
-        "-m",
-        "computer_server",
-        "--mcp"
-      ]
+        "mcp",
+        "--headed"
+      ],
+      "timeout": "30s"
     }
   }
 }
