@@ -1175,7 +1175,7 @@ func (a *AGYAdapter) SendPromptWithImages(ctx context.Context, id, text string, 
 		promptBody.WriteString("\n")
 	}
 	if len(fileItems) > 0 {
-		promptBody.WriteString("[用户随本条消息附带了以下临时文件（位于腾讯云本地临时目录，请直接在云端本机用 python3/openpyxl/zipfile/read_file 等工具解析，不要尝试从 Mac/Win 节点读取此路径；本轮结束后会自动清理）]:\n")
+		promptBody.WriteString("[用户随本条消息附带了以下临时文件（位于腾讯云本地临时目录；文本/HTML/代码/JSON/CSV 等请直接调用云端本机 read_file 读取，Excel/PDF/Word/压缩包等可用云端 python3/openpyxl/zipfile/read_file 解析，不要尝试从 Mac/Win 节点读取此路径；本轮结束后会自动清理）]:\n")
 		for _, f := range fileItems {
 			promptBody.WriteString(fmt.Sprintf("- %s: %s\n", f.Name, f.Path))
 		}

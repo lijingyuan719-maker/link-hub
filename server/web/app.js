@@ -1945,6 +1945,55 @@
     return true;
   }
 
+  // 渲染用户气泡正文：历史消息中的大段内联【附件: ...】自动折叠，[文件: ...]/[图片: ...] 展示为清爽胶囊
+  function renderUserBubbleBody(rawText) {
+    const src = String(rawText || "");
+    if (!src) return "";
+    const parts = [];
+    const inlineRe = /【附件:\s*([^】\n]+)】\n```[^\n]*\n([\s\S]*?)\n```/g;
+    let lastIdx = 0;
+    let m;
+    while ((m = inlineRe.exec(src)) !== null) {
+      if (m.index > lastIdx) {
+        parts.push({ type: "text", val: src.slice(lastIdx, m.index) });
+      }
+      parts.push({ type: "inline", name: m[1].trim(), content: m[2] });
+      lastIdx = inlineRe.lastIndex;
+    }
+    if (lastIdx < src.length) {
+      parts.push({ type: "text", val: src.slice(lastIdx) });
+    }
+
+    const chips = [];
+    const htmlChunks = [];
+    for (const part of parts) {
+      if (part.type === "inline") {
+        const lineCount = part.content ? part.content.split("\n").length : 0;
+        htmlChunks.push(
+          `<details class="user-inline-attach"><summary>📎 附件：${esc(part.name)}（${lineCount} 行，点击展开）</summary><pre class="user-inline-attach-pre">${esc(part.content)}</pre></details>`
+        );
+        continue;
+      }
+      let txt = part.val;
+      // 抽离 [文件: xxx] 与 [图片: xxx] 标记为底部精致附件胶囊
+      txt = txt.replace(/\[(文件|图片):\s*([^\]]+)\]/g, (_, kind, name) => {
+        chips.push({ kind, name: name.trim() });
+        return "";
+      });
+      const cleaned = txt.replace(/\n{3,}/g, "\n\n").trim();
+      if (cleaned) {
+        htmlChunks.push(`<div class="user-bubble-text">${esc(cleaned)}</div>`);
+      }
+    }
+    if (chips.length) {
+      const chipHtml = chips
+        .map((c) => `<span class="user-att-badge" title="${esc(c.name)}">${c.kind === "文件" ? "📎" : "🖼️"} ${esc(c.name)}</span>`)
+        .join("");
+      htmlChunks.push(`<div class="user-att-row">${chipHtml}</div>`);
+    }
+    return htmlChunks.join("") || `<div class="user-bubble-text">${esc(src)}</div>`;
+  }
+
   function renderMessages(scrollMode = "auto") {
     const sc = $("chat-scroll");
     const shouldKeepAuto = scrollMode === "force" || (scrollMode === "auto" && state.autoScrollLocked);
@@ -1993,7 +2042,7 @@
             className: "msg-row user",
             msgId: uid,
             innerHtml: `
-              <div class="bubble-user">${imgs}<div>${esc(m.text)}</div></div>
+              <div class="bubble-user">${imgs}${renderUserBubbleBody(m.text)}</div>
               <div class="msg-actions">
                 <button class="msg-action-btn" type="button" data-edit-msg="${esc(copyKey)}" title="填入输入框编辑重发">${EDIT_SVG}<span>编辑</span></button>
                 <button class="msg-action-btn" type="button" data-copy-msg="${esc(copyKey)}" title="复制问题">${COPY_SVG}<span>复制</span></button>
@@ -3287,14 +3336,8 @@
     const pendingAtts = [...state.attachments];
     if (!rawText && !pendingAtts.length) return;
 
-    const textAttachments = pendingAtts.filter((a) => a.kind === "text");
     const uploadAttachments = pendingAtts.filter((a) => a.kind === "image" || a.kind === "file");
-
-    let text = rawText;
-    if (textAttachments.length) {
-      const attachTxt = textAttachments.map((a) => `【附件: ${a.name}】\n\`\`\`\n${a.content}\n\`\`\``).join("\n\n");
-      text = text ? `${text}\n\n${attachTxt}` : attachTxt;
-    }
+    const text = rawText;
 
     state.sending = true;
     state.streamStartedAt = Date.now();
@@ -4771,13 +4814,6 @@
   $("send-btn").addEventListener("click", handleSend);
 
   const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
-  const INLINE_TEXT_EXTS = new Set([
-    "txt", "md", "markdown", "json", "yaml", "yml", "xml", "csv", "tsv", "log",
-    "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "rs", "c", "h", "cpp", "hpp",
-    "sh", "zsh", "bash", "ps1", "sql", "html", "htm", "css", "scss",
-    "ini", "conf", "cfg", "toml", "env", "properties", "gitignore", "dockerfile",
-  ]);
-  const MAX_INLINE_TEXT_BYTES = 64 * 1024;
   const MAX_UPLOAD_FILE_BYTES = 25 * 1024 * 1024;
 
   function formatAttachmentSize(bytes) {
@@ -4787,24 +4823,7 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  // 仅对明确白名单扩展名、64KB 以内且前 4KB 不含二进制控制字节的小文本文件直接内联，避免 .xlsx/.docx/.pdf 等二进制文件被读成乱码
-  async function isPlainTextAttachment(file) {
-    if (!file || file.size > MAX_INLINE_TEXT_BYTES) return false;
-    const baseName = (file.name || "").toLowerCase();
-    const dotIdx = baseName.lastIndexOf(".");
-    const ext = dotIdx > 0 ? baseName.slice(dotIdx + 1) : baseName;
-    if (!INLINE_TEXT_EXTS.has(ext)) return false;
-    const sampleBuf = await file.slice(0, 4096).arrayBuffer();
-    const bytes = new Uint8Array(sampleBuf);
-    let ctrlCount = 0;
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i];
-      if (b === 0) return false;
-      if ((b < 9) || (b > 13 && b < 32)) ctrlCount++;
-    }
-    return bytes.length === 0 || (ctrlCount / bytes.length) <= 0.05;
-  }
-
+  // 所有非图片文件（含 .html/.md/.txt/.json/.py/.xlsx/.pdf 等）统一走云端临时文件上传，不再展开到消息正文刷屏
   async function addAttachmentFiles(files) {
     for (const file of files) {
       if (!file) continue;
@@ -4818,9 +4837,6 @@
         const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
         const name = file.name && file.name !== "image.png" ? file.name : `screenshot-${Date.now()}.${ext}`;
         state.attachments.push({ kind: "image", name, mimeType: mime, file, previewUrl });
-      } else if (await isPlainTextAttachment(file)) {
-        const content = await file.text();
-        state.attachments.push({ kind: "text", name: file.name, content });
       } else {
         if (file.size > MAX_UPLOAD_FILE_BYTES) {
           showToast(`附件 ${file.name || ""} 请勿超过 25 MB`, "error");
