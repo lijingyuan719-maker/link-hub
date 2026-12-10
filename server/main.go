@@ -382,6 +382,15 @@ func main() {
 	mux.HandleFunc("GET /hub/api/nodes", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes.ProbeAll(r.Context())})
 	}))
+	mux.HandleFunc("POST /hub/api/nodes/{id}/recover", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		res, err := nodes.RecoverNode(r.Context(), nodeID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
 	mux.HandleFunc("GET /hub/api/nodes/{id}/dirs", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.PathValue("id")
 		reqPath := r.URL.Query().Get("path")

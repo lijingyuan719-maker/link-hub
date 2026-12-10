@@ -10,13 +10,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -59,12 +65,26 @@ type FavoriteProject struct {
 
 // NodeManager 管理所有受控机器、目录浏览、项目规则/Skill 索引和常用项目收藏
 type NodeManager struct {
-	nodes        []NodeConfig
-	favPath      string
-	favMu        sync.Mutex
-	httpCli      *http.Client
-	skillCacheMu sync.Mutex
-	skillCache   map[string]ProjectSkillIndex
+	nodes            []NodeConfig
+	favPath          string
+	favMu            sync.Mutex
+	httpCli          *http.Client
+	skillCacheMu     sync.Mutex
+	skillCache       map[string]ProjectSkillIndex
+	staleMu          sync.Mutex
+	staleTimeouts    map[string]int
+	staleRDPTimeouts map[string]int
+	lastEvictAt      map[string]time.Time
+	evictPortFn      func(port int) ([]int, error)
+}
+
+// NodeRecoverResult 表示节点隧道自愈探测结果
+type NodeRecoverResult struct {
+	Node        NodeStatus `json:"node"`
+	Online      bool       `json:"online"`
+	Evicted     bool       `json:"evicted"`
+	EvictedPIDs []int      `json:"evictedPids,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
 }
 
 func envDefault(key, def string) string {
@@ -109,10 +129,148 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				SupportsRDP: false,
 			},
 		},
-		favPath:    favPath,
-		httpCli:    &http.Client{Timeout: 8 * time.Second},
-		skillCache: make(map[string]ProjectSkillIndex),
+		favPath:          favPath,
+		httpCli:          &http.Client{Timeout: 8 * time.Second},
+		skillCache:       make(map[string]ProjectSkillIndex),
+		staleTimeouts:    make(map[string]int),
+		staleRDPTimeouts: make(map[string]int),
+		lastEvictAt:      make(map[string]time.Time),
+		evictPortFn:      evictListeningSSHDOnLoopbackPort,
 	}
+}
+
+var ssProcEntryRe = regexp.MustCompile(`\("([^"]+)",pid=(\d+)`)
+
+// parseSSListeningSSHD 从 `ss -H -tlnp` 输出中提取正在监听指定端口的 sshd/sshd-session PID
+func parseSSListeningSSHD(out string, targetPort int) []int {
+	portSuffix := ":" + strconv.Itoa(targetPort)
+	seen := make(map[int]struct{})
+	var pids []int
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		localAddr := fields[3]
+		if !strings.HasSuffix(localAddr, portSuffix) {
+			continue
+		}
+		if !strings.HasPrefix(localAddr, "127.0.0.1:") && !strings.HasPrefix(localAddr, "[::1]:") {
+			continue
+		}
+		for _, m := range ssProcEntryRe.FindAllStringSubmatch(line, -1) {
+			procName := strings.ToLower(m[1])
+			if procName != "sshd" && !strings.HasPrefix(procName, "sshd-") {
+				continue
+			}
+			pid, err := strconv.Atoi(m[2])
+			if err != nil || pid <= 1 {
+				continue
+			}
+			if _, ok := seen[pid]; !ok {
+				seen[pid] = struct{}{}
+				pids = append(pids, pid)
+			}
+		}
+	}
+	return pids
+}
+
+// evictListeningSSHDOnLoopbackPort 清理占着 127.0.0.1:<port> 的僵死 sshd-session 进程，释放端口供新隧道秒连
+func evictListeningSSHDOnLoopbackPort(port int) ([]int, error) {
+	if port <= 1024 || port > 65535 {
+		return nil, fmt.Errorf("拒绝清理非隧道端口: %d", port)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ss", "-H", "-tlnp", fmt.Sprintf("sport = :%d", port)).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("查询端口 %d 监听进程失败: %w", port, err)
+	}
+	pids := parseSSListeningSSHD(string(out), port)
+	var killed []int
+	for _, pid := range pids {
+		if kerr := syscall.Kill(pid, syscall.SIGTERM); kerr == nil {
+			killed = append(killed, pid)
+		}
+	}
+	return killed, nil
+}
+
+func loopbackPortFromURL(raw string) int {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return 0
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return 0
+	}
+	p, err := strconv.Atoi(u.Port())
+	if err != nil || p <= 1024 || p > 65535 {
+		return 0
+	}
+	return p
+}
+
+func isProbeTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool) []int {
+	if !evictMCP && !evictRDP {
+		return nil
+	}
+	fn := m.evictPortFn
+	if fn == nil {
+		return nil
+	}
+	var ports []int
+	if evictMCP {
+		if p := loopbackPortFromURL(cfg.BaseURL); p > 0 {
+			ports = append(ports, p)
+		}
+	}
+	if evictRDP {
+		if p := loopbackPortFromURL(cfg.RDPURL); p > 0 {
+			ports = append(ports, p)
+		}
+	}
+	if len(ports) == 0 {
+		return nil
+	}
+	now := time.Now()
+	m.staleMu.Lock()
+	if m.lastEvictAt == nil {
+		m.lastEvictAt = make(map[string]time.Time)
+	}
+	if last, ok := m.lastEvictAt[cfg.ID]; ok && now.Sub(last) < 12*time.Second {
+		m.staleMu.Unlock()
+		return nil
+	}
+	m.lastEvictAt[cfg.ID] = now
+	m.staleMu.Unlock()
+
+	var allKilled []int
+	for _, p := range ports {
+		pids, err := fn(p)
+		if err != nil {
+			log.Printf("清理节点 %s 僵死隧道端口 %d 失败: %v", cfg.ID, p, err)
+			continue
+		}
+		if len(pids) > 0 {
+			log.Printf("检测到节点 %s 隧道端口 %d 被半死 SSH 进程占坑 (pids=%v)，已发送 SIGTERM 释放端口供新隧道重连", cfg.ID, p, pids)
+			allKilled = append(allKilled, pids...)
+		}
+	}
+	return allKilled
 }
 
 // FindNode 按 ID 查找节点配置
@@ -125,7 +283,109 @@ func (m *NodeManager) FindNode(id string) (NodeConfig, bool) {
 	return NodeConfig{}, false
 }
 
-// ProbeAll 并发探测各终端在线状态，不隐瞒故障
+func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict bool) (NodeStatus, bool, bool) {
+	st := NodeStatus{NodeConfig: cfg}
+	if !cfg.HasLocalMCP {
+		st.Online = true
+		st.StatusText = "云端主机在线"
+		return st, false, false
+	}
+	if cfg.Token == "" {
+		st.Online = false
+		st.StatusText = "未配置节点令牌"
+		return st, false, false
+	}
+
+	rdpTimedOut := false
+	// 同步探测远程桌面隧道健康状态（不影响主 MCP 状态判断）
+	if cfg.SupportsRDP && cfg.RDPURL != "" {
+		rdpCtx, rdpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		rreq, _ := http.NewRequestWithContext(rdpCtx, http.MethodGet, cfg.RDPURL+"/_health", nil)
+		rresp, rerr := m.httpCli.Do(rreq)
+		if rerr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(rresp.Body, 512))
+			rresp.Body.Close()
+			st.RDPOnline = (rresp.StatusCode == http.StatusOK)
+		} else if isProbeTimeout(rerr) {
+			rdpTimedOut = true
+		}
+		rdpCancel()
+	}
+
+	start := time.Now()
+	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.BaseURL+"/_readyz", nil)
+	resp, err := m.httpCli.Do(req)
+	mcpTimedOut := false
+	if err != nil {
+		st.Online = false
+		if isProbeTimeout(err) {
+			mcpTimedOut = true
+			st.StatusText = "离线（隧道无响应，正在释放旧连接）"
+		} else {
+			st.StatusText = "离线（隧道未连接）"
+		}
+	} else {
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		st.LatencyMs = time.Since(start).Milliseconds()
+		var r struct {
+			Status      string   `json:"status"`
+			ServerCount int      `json:"serverCount"`
+			Unhealthy   []string `json:"unhealthy"`
+		}
+		_ = json.Unmarshal(body, &r)
+		st.ServerCount = r.ServerCount
+		if resp.StatusCode == http.StatusOK && r.Status == "ok" {
+			st.Online = true
+			st.StatusText = fmt.Sprintf("在线 · %d 个能力", r.ServerCount)
+		} else if resp.StatusCode == http.StatusServiceUnavailable && r.Status == "degraded" {
+			st.Online = true
+			st.StatusText = fmt.Sprintf("部分异常 (%s)", strings.Join(r.Unhealthy, ","))
+		} else {
+			st.Online = false
+			st.StatusText = fmt.Sprintf("异常 HTTP %d", resp.StatusCode)
+		}
+	}
+
+	if autoEvict {
+		evictMCP := false
+		evictRDP := false
+		m.staleMu.Lock()
+		if m.staleTimeouts == nil {
+			m.staleTimeouts = make(map[string]int)
+		}
+		if m.staleRDPTimeouts == nil {
+			m.staleRDPTimeouts = make(map[string]int)
+		}
+		if mcpTimedOut {
+			m.staleTimeouts[cfg.ID]++
+			if m.staleTimeouts[cfg.ID] >= 2 {
+				evictMCP = true
+				m.staleTimeouts[cfg.ID] = 0
+			}
+		} else {
+			m.staleTimeouts[cfg.ID] = 0
+		}
+		if rdpTimedOut {
+			m.staleRDPTimeouts[cfg.ID]++
+			if m.staleRDPTimeouts[cfg.ID] >= 2 {
+				evictRDP = true
+				m.staleRDPTimeouts[cfg.ID] = 0
+			}
+		} else {
+			m.staleRDPTimeouts[cfg.ID] = 0
+		}
+		m.staleMu.Unlock()
+		if evictMCP || evictRDP {
+			go m.tryEvictStalePorts(cfg, evictMCP, evictRDP)
+		}
+	}
+	return st, mcpTimedOut, rdpTimedOut
+}
+
+// ProbeAll 并发探测各终端在线状态，不隐瞒故障；若检测到连续半开僵死隧道则自动释放旧端口
 func (m *NodeManager) ProbeAll(ctx context.Context) []NodeStatus {
 	res := make([]NodeStatus, len(m.nodes))
 	var wg sync.WaitGroup
@@ -133,66 +393,42 @@ func (m *NodeManager) ProbeAll(ctx context.Context) []NodeStatus {
 		wg.Add(1)
 		go func(idx int, cfg NodeConfig) {
 			defer wg.Done()
-			st := NodeStatus{NodeConfig: cfg}
-			if !cfg.HasLocalMCP {
-				st.Online = true
-				st.StatusText = "云端主机在线"
-				res[idx] = st
-				return
-			}
-			if cfg.Token == "" {
-				st.Online = false
-				st.StatusText = "未配置节点令牌"
-				res[idx] = st
-				return
-			}
-			// 同步探测远程桌面隧道健康状态（不影响主 MCP 状态判断）
-			if cfg.SupportsRDP && cfg.RDPURL != "" {
-				rdpCtx, rdpCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-				rreq, _ := http.NewRequestWithContext(rdpCtx, http.MethodGet, cfg.RDPURL+"/_health", nil)
-				if rresp, rerr := m.httpCli.Do(rreq); rerr == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(rresp.Body, 512))
-					rresp.Body.Close()
-					st.RDPOnline = (rresp.StatusCode == http.StatusOK)
-				}
-				rdpCancel()
-			}
-			start := time.Now()
-			reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			defer cancel()
-			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.BaseURL+"/_readyz", nil)
-			resp, err := m.httpCli.Do(req)
-			if err != nil {
-				st.Online = false
-				st.StatusText = "离线（隧道未连接）"
-				res[idx] = st
-				return
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			st.LatencyMs = time.Since(start).Milliseconds()
-			var r struct {
-				Status      string   `json:"status"`
-				ServerCount int      `json:"serverCount"`
-				Unhealthy   []string `json:"unhealthy"`
-			}
-			_ = json.Unmarshal(body, &r)
-			st.ServerCount = r.ServerCount
-			if resp.StatusCode == http.StatusOK && r.Status == "ok" {
-				st.Online = true
-				st.StatusText = fmt.Sprintf("在线 · %d 个能力", r.ServerCount)
-			} else if resp.StatusCode == http.StatusServiceUnavailable && r.Status == "degraded" {
-				st.Online = true
-				st.StatusText = fmt.Sprintf("部分异常 (%s)", strings.Join(r.Unhealthy, ","))
-			} else {
-				st.Online = false
-				st.StatusText = fmt.Sprintf("异常 HTTP %d", resp.StatusCode)
-			}
+			st, _, _ := m.probeNode(ctx, cfg, true)
 			res[idx] = st
 		}(i, n)
 	}
 	wg.Wait()
 	return res
+}
+
+// RecoverNode 主动探测并在检测到僵死半开 SSH 隧道占坑时立刻释放端口，供桌面端隧道快速重连
+func (m *NodeManager) RecoverNode(ctx context.Context, nodeID string) (*NodeRecoverResult, error) {
+	cfg, ok := m.FindNode(nodeID)
+	if !ok {
+		return nil, fmt.Errorf("未知设备: %s", nodeID)
+	}
+	st, mcpTimedOut, rdpTimedOut := m.probeNode(ctx, cfg, false)
+	out := &NodeRecoverResult{
+		Node:   st,
+		Online: st.Online,
+	}
+	if st.Online && !rdpTimedOut {
+		out.Reason = "already_online"
+		return out, nil
+	}
+	if mcpTimedOut || rdpTimedOut {
+		pids := m.tryEvictStalePorts(cfg, mcpTimedOut, rdpTimedOut)
+		out.EvictedPIDs = pids
+		out.Evicted = len(pids) > 0
+		if out.Evicted {
+			out.Reason = "evicted_stale_tunnel"
+		} else {
+			out.Reason = "stale_tunnel_cooldown_or_empty"
+		}
+		return out, nil
+	}
+	out.Reason = "tunnel_not_connected"
+	return out, nil
 }
 
 // isBlockedCloudPath 硬编码拦截云盘按需占位目录，防止触发大体积云端下载

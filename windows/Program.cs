@@ -378,6 +378,10 @@ internal sealed class HubForm : Form
                     try { File.WriteAllText(ThemeFile, dark ? "dark" : "light", Encoding.UTF8); } catch { }
                     BeginInvoke(() => ApplyTitleBarTheme(dark));
                 }
+                else if (msg == "reconnect-node")
+                {
+                    _ = Task.Run(() => TryAutoReconnectAsync("web-request", forceRestart: true));
+                }
                 else if (msg != null && msg.StartsWith("popout:", StringComparison.Ordinal))
                 {
                     var rawUrl = msg.Substring("popout:".Length).Trim();
@@ -727,12 +731,16 @@ internal sealed class HubForm : Form
         }
     }
 
-    private async Task TryAutoReconnectAsync(string reason)
+    private async Task TryAutoReconnectAsync(string reason, bool forceRestart = false)
     {
         if (_restartingNode || string.IsNullOrEmpty(_restartScript)) return;
-        if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds < 60) return;
-        var (mcpOk, _, tunnelOk) = await CheckHealthOnceAsync();
-        if (mcpOk && tunnelOk) return;
+        int cooldownSec = forceRestart ? 20 : 60;
+        if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds < cooldownSec) return;
+        if (!forceRestart)
+        {
+            var (mcpOk, _, tunnelOk) = await CheckHealthOnceAsync();
+            if (mcpOk && tunnelOk) return;
+        }
 
         _lastAutoReconnectUtc = DateTime.UtcNow;
         if (IsHandleCreated && !IsDisposed)
@@ -808,6 +816,10 @@ internal sealed class HubForm : Form
             {
                 _ = TryAutoReconnectAsync("startup");
             }
+        }
+        else if (!mcpOk || !tunnelOk)
+        {
+            _ = TryAutoReconnectAsync("periodic-probe");
         }
     }
 }

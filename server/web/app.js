@@ -1042,6 +1042,130 @@
     return fam.variants[0];
   }
 
+  // 识别当前页面是否运行在本机原生桌面客户端中（用于识别“本机即目标节点”并联动自愈）
+  const LOCAL_CLIENT_NODE_ID = (() => {
+    const ua = navigator.userAgent || "";
+    if (/LinkWindows|MeshPilotWindows|AgentHubWindows/i.test(ua)) return "win";
+    if (/LinkMac|MeshPilotMac|AgentHubMac/i.test(ua)) return "mac";
+    return null;
+  })();
+
+  const nodeRecoverState = {
+    inFlight: new Map(),
+    lastAutoAt: new Map(),
+    pollTimer: null,
+    pollDeadline: 0,
+  };
+
+  function notifyDesktopReconnectNode() {
+    try {
+      if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+        window.chrome.webview.postMessage("reconnect-node");
+      }
+    } catch {}
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.agentHubTheme) {
+        window.webkit.messageHandlers.agentHubTheme.postMessage("reconnect-node");
+      }
+    } catch {}
+  }
+
+  function applySingleNodeStatus(nodeStatus) {
+    if (!nodeStatus || !nodeStatus.id) return;
+    const idx = state.nodes.findIndex((n) => n.id === nodeStatus.id);
+    if (idx >= 0) {
+      state.nodes[idx] = nodeStatus;
+    } else {
+      state.nodes.push(nodeStatus);
+    }
+    renderNodeStatusBar();
+    renderTopContext();
+    renderSessions();
+  }
+
+  function scheduleFastNodePoll(nodeId, durationMs = 12000) {
+    const deadline = Date.now() + durationMs;
+    if (deadline > nodeRecoverState.pollDeadline) {
+      nodeRecoverState.pollDeadline = deadline;
+    }
+    if (nodeRecoverState.pollTimer) return;
+    nodeRecoverState.pollTimer = setInterval(async () => {
+      if (!state.authenticated || Date.now() > nodeRecoverState.pollDeadline) {
+        clearInterval(nodeRecoverState.pollTimer);
+        nodeRecoverState.pollTimer = null;
+        renderTopContext();
+        return;
+      }
+      await loadNodes();
+      const target = findNode(nodeId);
+      if (target && target.online) {
+        clearInterval(nodeRecoverState.pollTimer);
+        nodeRecoverState.pollTimer = null;
+        nodeRecoverState.pollDeadline = 0;
+        renderTopContext();
+      }
+    }, 2000);
+  }
+
+  async function triggerNodeRecover(nodeId, { manual = false, bypassCooldown = false, waitAfterEvictMs = 0 } = {}) {
+    if (!nodeId || !state.authenticated) return null;
+    if (nodeRecoverState.inFlight.has(nodeId)) {
+      return nodeRecoverState.inFlight.get(nodeId);
+    }
+    const now = Date.now();
+    if (!manual && !bypassCooldown) {
+      const last = nodeRecoverState.lastAutoAt.get(nodeId) || 0;
+      if (now - last < 20000) return null;
+      nodeRecoverState.lastAutoAt.set(nodeId, now);
+    }
+    const task = (async () => {
+      if (nodeId === LOCAL_CLIENT_NODE_ID) {
+        notifyDesktopReconnectNode();
+      }
+      renderTopContext();
+      try {
+        const res = await api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/recover`, {
+          method: "POST",
+          timeoutMs: 8000,
+        });
+        if (res && res.node) {
+          applySingleNodeStatus(res.node);
+        }
+        if (res && res.online) {
+          if (manual) showToast(`${res.node?.name || nodeId} 已恢复在线`, "success");
+          return res;
+        }
+        if (waitAfterEvictMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, waitAfterEvictMs));
+          await loadNodes();
+          const fresh = findNode(nodeId);
+          if (fresh && fresh.online) {
+            return { ...res, online: true, node: fresh };
+          }
+        }
+        scheduleFastNodePoll(nodeId, 12000);
+        if (manual) {
+          if (res && res.evicted) {
+            showToast("已释放旧的僵死隧道，正在等待新隧道自动重连…", "info");
+          } else if (nodeId === LOCAL_CLIENT_NODE_ID) {
+            showToast("已通知本机桌面端重连远程控制隧道，请稍候…", "info");
+          } else {
+            showToast(`${res?.node?.name || nodeId} 隧道仍未连接（${res?.node?.statusText || "离线"}）`, "error");
+          }
+        }
+        return res;
+      } catch (err) {
+        if (manual) showToast(err.message || "触发节点重连失败", "error");
+        return null;
+      } finally {
+        nodeRecoverState.inFlight.delete(nodeId);
+        renderTopContext();
+      }
+    })();
+    nodeRecoverState.inFlight.set(nodeId, task);
+    return task;
+  }
+
   function compactNodeLabel(node) {
     if (!node) return "Mac";
     if (node.id === "mac") return "Mac";
@@ -1106,10 +1230,22 @@
 
     const banner = $("banner-notice");
     if (node.hasLocalMcp && !node.online) {
-      banner.textContent = `当前会话绑定的 ${node.name} 已离线（${node.statusText}），对话历史仍完整保留，无法远程执行该电脑本地操作。`;
+      const isSelfLocal = Boolean(LOCAL_CLIENT_NODE_ID && node.id === LOCAL_CLIENT_NODE_ID);
+      const recovering = nodeRecoverState.inFlight.has(node.id) || Boolean(nodeRecoverState.pollTimer && Date.now() <= nodeRecoverState.pollDeadline);
+      if (isSelfLocal && !recovering) {
+        triggerNodeRecover(node.id, { manual: false });
+      }
+      const msgText = isSelfLocal
+        ? (recovering
+          ? `本机 (${node.name}) 桌面客户端在线，远程控制隧道正在自动释放旧连接并重连…`
+          : `本机 (${node.name}) 远程控制隧道暂未接通（${node.statusText}），可点击右侧立即重连。`)
+        : `当前会话绑定的 ${node.name} 已离线（${node.statusText}），对话历史仍完整保留，无法远程执行该电脑本地操作。`;
+      const btnLabel = recovering ? "重连中…" : (isSelfLocal ? "立即重连" : "重试/释放旧隧道");
+      banner.innerHTML = `<span>${esc(msgText)}</span><button type="button" class="banner-action-btn" data-recover-node="${esc(node.id)}"${recovering ? " disabled" : ""}>${esc(btnLabel)}</button>`;
       banner.classList.remove("hidden");
     } else {
       banner.classList.add("hidden");
+      banner.innerHTML = "";
     }
   }
 
@@ -3162,6 +3298,14 @@
 
     state.sending = true;
     state.streamStartedAt = Date.now();
+    const sendNode = findNode(activeNodeId());
+    if (sendNode && sendNode.hasLocalMcp && !sendNode.online && LOCAL_CLIENT_NODE_ID && sendNode.id === LOCAL_CLIENT_NODE_ID) {
+      state.livePhase = `正在确认本机 (${sendNode.name}) 隧道连接…`;
+      startLiveTimer();
+      updateSendButton();
+      // 若只是旧轮询缓存未刷新或云端残留半死隧道占坑，发送前先即时释放并短等重连，避免误将本机报为离线
+      await triggerNodeRecover(sendNode.id, { manual: false, bypassCooldown: true, waitAfterEvictMs: 2600 });
+    }
     if (uploadAttachments.length) {
       state.livePhase = uploadAttachments.some((a) => a.kind === "file") ? "正在上传附件文件…" : "正在上传附件图片…";
       startLiveTimer();
@@ -4746,6 +4890,16 @@
     const files = [...(e.dataTransfer?.files || [])];
     if (files.length) await addAttachmentFiles(files);
   });
+
+  const bannerNoticeEl = $("banner-notice");
+  if (bannerNoticeEl) {
+    bannerNoticeEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-recover-node]");
+      if (!btn || btn.disabled) return;
+      const nodeId = btn.dataset.recoverNode;
+      if (nodeId) triggerNodeRecover(nodeId, { manual: true });
+    });
+  }
 
   $("attachment-bar").addEventListener("click", (e) => {
     const thumb = e.target.closest("[data-lightbox-src]");

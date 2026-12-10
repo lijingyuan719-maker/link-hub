@@ -238,9 +238,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     @objc private func quitApp() { window.saveFrame(usingName: "MeshPilotMainWindow"); NSApp.terminate(nil) }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "agentHubTheme", let theme = message.body as? String else { return }
-        UserDefaults.standard.set(theme, forKey: "MeshPilotTheme")
-        let dark = (theme == "dark")
+        guard message.name == "agentHubTheme", let msg = message.body as? String else { return }
+        if msg == "reconnect-node" {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.restartingNode, Date().timeIntervalSince(self.lastAutoReconnect) >= 20 else { return }
+                self.lastAutoReconnect = Date()
+                self.nodeStatusMenuItem.title = "本机节点：页面触发重连，正在重启隧道..."
+                self.runRestartScript()
+            }
+            return
+        }
+        guard msg == "dark" || msg == "light" else { return }
+        UserDefaults.standard.set(msg, forKey: "MeshPilotTheme")
+        let dark = (msg == "dark")
         DispatchQueue.main.async { [weak self] in
             self?.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             self?.window.backgroundColor = dark ? NSColor(calibratedRed: 0.067, green: 0.071, blue: 0.082, alpha: 1.0) : .white
@@ -412,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     self.nodeStatusMenuItem.title = "本机节点：在线 (\(count) MCP · 隧道正常)"
                     self.statusItem.button?.title = ""
                 }
-                let shouldTry = triggerAutoReconnect || !self.startupAutoChecked
+                let shouldTry = triggerAutoReconnect || !self.startupAutoChecked || !healthy
                 self.startupAutoChecked = true
                 if !healthy && shouldTry && !self.restartingNode && Date().timeIntervalSince(self.lastAutoReconnect) >= 60 {
                     self.lastAutoReconnect = Date()

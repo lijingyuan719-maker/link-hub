@@ -1032,6 +1032,11 @@ body.native-desktop .sidebar-head .new-chat-btn {
 
 /* 轻提示条与新版热更新提示 */
 .banner-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   background: #fffbeb;
   color: #92400e;
   border-bottom: 1px solid #fde68a;
@@ -1043,6 +1048,33 @@ body.native-desktop .sidebar-head .new-chat-btn {
   background: #2b2111;
   color: #fbbf24;
   border-color: #4a3715;
+}
+.banner-action-btn {
+  border: 1px solid rgba(146, 64, 14, 0.35);
+  background: rgba(255, 255, 255, 0.72);
+  color: #92400e;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  line-height: 1.5;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+.banner-action-btn:hover {
+  background: rgba(255, 255, 255, 0.96);
+}
+.banner-action-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+[data-theme="dark"] .banner-action-btn {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fcd34d;
+}
+[data-theme="dark"] .banner-action-btn:hover {
+  background: rgba(251, 191, 36, 0.22);
 }
 .update-notice {
   display: flex;
