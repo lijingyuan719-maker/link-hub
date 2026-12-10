@@ -230,6 +230,7 @@ func main() {
 	winToken := strings.TrimSpace(os.Getenv("WIN_MCP_TOKEN"))
 	favPath := envOr("AGENTHUB_FAVORITES_PATH", "/opt/remote-agent-hub/hub-favorites.json")
 	autoPath := envOr("AGENTHUB_AUTOMATIONS_PATH", filepath.Join(filepath.Dir(favPath), "hub-automations.json"))
+	todoPath := envOr("AGENTHUB_TODOS_PATH", filepath.Join(filepath.Dir(favPath), "hub-todos.json"))
 	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
 	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
 	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
@@ -265,6 +266,10 @@ func main() {
 	automations, err := NewAutomationManager(autoPath, brain, nodes, archive)
 	if err != nil {
 		log.Fatalf("初始化云端自动化调度器失败: %v", err)
+	}
+	todos, err := NewTodoManager(todoPath, brain)
+	if err != nil {
+		log.Fatalf("初始化待办与通知管理器失败: %v", err)
 	}
 	autoCtx, autoCancel := context.WithCancel(context.Background())
 	defer autoCancel()
@@ -528,6 +533,79 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessionId": sessionID, "automation": task})
+	}))
+
+	// 个人待办事项与重要通知管理（云端持久化，支持前端交互与 AI/自动化 CLI 写入）
+	mux.HandleFunc("GET /hub/api/todos", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		unreadOnly := q.Get("unread") == "1" || strings.EqualFold(q.Get("unread"), "true")
+		items, summary := todos.List(q.Get("kind"), q.Get("status"), unreadOnly)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":   items,
+			"summary": summary,
+		})
+	}))
+	mux.HandleFunc("POST /hub/api/todos", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var in TodoInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		item, summary, err := todos.Create(in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": item, "summary": summary})
+	}))
+	mux.HandleFunc("PATCH /hub/api/todos/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 256*1024))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取请求体失败"})
+			return
+		}
+		var in TodoInput
+		if err := json.Unmarshal(rawBody, &in); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		var rawMap map[string]json.RawMessage
+		if json.Unmarshal(rawBody, &rawMap) == nil {
+			_, in.HasTags = rawMap["tags"]
+		}
+		item, summary, err := todos.Update(id, in)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": item, "summary": summary})
+	}))
+	mux.HandleFunc("POST /hub/api/todos/{id}/convert", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		item, summary, err := todos.ConvertNoticeToTodo(id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": item, "summary": summary})
+	}))
+	mux.HandleFunc("POST /hub/api/todos/mark-all-read", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		changed, summary, err := todos.MarkAllNoticesRead()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "changed": changed, "summary": summary})
+	}))
+	mux.HandleFunc("DELETE /hub/api/todos/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		summary, err := todos.Delete(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "summary": summary})
 	}))
 
 	// 模型列表与账户额度

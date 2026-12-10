@@ -337,6 +337,7 @@
     $("app-view").classList.remove("hidden");
     $("app-view").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "init" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "init" } }));
     if (window.MeshPilotRDP?.initDesktopTabs) {
       window.MeshPilotRDP.initDesktopTabs({ standalone: isDetachedWindow, mode: isStandaloneRdp ? "rdp" : "chat" });
     }
@@ -2835,6 +2836,10 @@
       window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: d }));
       return;
     }
+    if (ev.type === "todos.changed") {
+      window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: d }));
+      return;
+    }
     if (ev.type === "session.status") {
       if (d.sessionID && d.sessionID === state.currentSessionId) {
         const busy = Boolean(d.busy);
@@ -3872,6 +3877,7 @@
   $("menu-btn").addEventListener("click", () => {
     openMobileDrawer();
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "drawer" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "drawer" } }));
   });
   $("drawer-backdrop").addEventListener("click", closeMobileDrawer);
   if ($("sidebar-toggle-btn")) {
@@ -5125,6 +5131,7 @@
     }
     loadSessions();
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "resume" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "resume" } }));
     loadModels();
     loadNodes();
     loadQuota(false);
@@ -5176,6 +5183,7 @@
       renderTopContext();
     },
     focusComposer: () => { if (composer) composer.focus(); },
+    closeMobileDrawer: () => closeMobileDrawer(),
     resyncChat: () => resyncOnResume(true),
     fillComposerAndSend: async (text, autoSend) => {
       if (composer && text) {

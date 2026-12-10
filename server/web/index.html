@@ -80,6 +80,14 @@
         <span id="automations-count-badge" class="sidebar-nav-badge hidden">0</span>
       </button>
 
+      <button id="todos-btn" class="sidebar-nav-btn" type="button" title="管理个人待办事项与自动化重要通知">
+        <span class="sidebar-nav-left">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>待办与通知</span>
+        </span>
+        <span id="todos-count-badge" class="sidebar-nav-badge hidden">0</span>
+      </button>
+
       <div class="search-row">
         <div class="search-wrap">
           <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
@@ -343,6 +351,33 @@
         <div class="modal-foot-right">
           <button id="auto-form-cancel" class="btn-ghost" type="button">返回列表</button>
           <button id="auto-form-save" class="btn-primary" type="button">保存自动化</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 个人待办与重要通知弹窗 -->
+  <div id="todo-modal" class="modal-backdrop hidden">
+    <div class="modal-card todo-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-title">待办与通知</span>
+          <span id="todo-count-badge" class="modal-badge">0 条待办</span>
+        </div>
+        <div class="todo-head-actions">
+          <button id="todo-ai-read-btn" class="btn-ghost todo-head-btn" type="button" title="让 AI 读取全部待办与未读通知并梳理优先级">让 AI 梳理</button>
+          <button id="todo-new-btn" class="btn-primary todo-head-btn" type="button">＋ 新建</button>
+          <button id="todo-close-btn" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="todo-body" class="todo-body"></div>
+      <div id="todo-foot" class="modal-foot hidden">
+        <span class="auto-foot-hint">云端持久化 · 对话与自动化可通过 link-todo 实时读写</span>
+        <div class="modal-foot-right">
+          <button id="todo-form-cancel" class="btn-ghost" type="button">返回列表</button>
+          <button id="todo-form-save" class="btn-primary" type="button">确认添加</button>
         </div>
       </div>
     </div>
@@ -659,5 +694,6 @@
   <script src="/rdp.js"></script>
   <script src="/browser-dock.js"></script>
   <script src="/automations.js"></script>
+  <script src="/todos.js"></script>
 </body>
 </html>
