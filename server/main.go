@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -78,6 +79,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 		p := r.URL.Path
 		if p == "/hub/api/ws" || p == "/hub/api/rdp/ws" || p == "/hub/api/events" ||
 			p == "/hub/api/rdp/files/download" || p == "/hub/api/rdp/files/upload" ||
+			strings.HasPrefix(p, "/hub/api/media/") ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -231,6 +233,7 @@ func main() {
 	favPath := envOr("AGENTHUB_FAVORITES_PATH", "/opt/remote-agent-hub/hub-favorites.json")
 	autoPath := envOr("AGENTHUB_AUTOMATIONS_PATH", filepath.Join(filepath.Dir(favPath), "hub-automations.json"))
 	todoPath := envOr("AGENTHUB_TODOS_PATH", filepath.Join(filepath.Dir(favPath), "hub-todos.json"))
+	mediaDir := envOr("AGENTHUB_MEDIA_DIR", filepath.Join(filepath.Dir(favPath), "media"))
 	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
 	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
 	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
@@ -243,6 +246,17 @@ func main() {
 	browserPreview := NewBrowserPreviewProxy(nodes)
 	uploads := NewTempUploadStore("/tmp/agenthub-uploads")
 	go uploads.StartCleaner(context.Background())
+
+	mediaMaxBytes := int64(defaultMediaMaxBytes)
+	if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("AGENTHUB_MEDIA_MAX_BYTES")), 10, 64); err == nil && v > 0 {
+		mediaMaxBytes = v
+	}
+	mediaRateBytes := int64(defaultMediaRateBytesPerSec)
+	if v, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("AGENTHUB_MEDIA_RATE_KBPS")), 10, 64); err == nil && v > 0 {
+		mediaRateBytes = v * 1024
+	}
+	mediaStore := NewMediaStore(mediaDir, mediaMaxBytes, defaultMediaMaxTotalBytes, mediaRateBytes)
+	go mediaStore.StartCleaner(context.Background())
 
 	var brain AgentAdapter
 	switch adapterName {
@@ -606,6 +620,102 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "summary": summary})
+	}))
+
+	// 轻量云端临时对象存储（带单文件限额、过期时间与独立下载限速，供对话内嵌图片预览和手机端文档下载）
+	serveMediaItem := auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		it, f, expired, err := mediaStore.GetOpen(id)
+		if err != nil {
+			if expired {
+				writeJSON(w, http.StatusGone, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "临时文件不存在或已清理"})
+			return
+		}
+		defer f.Close()
+
+		forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		disposition := "attachment"
+		if it.IsImage && !forceDownload {
+			disposition = "inline"
+		}
+		safeASCII := strings.Map(func(r rune) rune {
+			if r >= 0x20 && r <= 0x7e && r != '"' && r != '\\' && r != ';' {
+				return r
+			}
+			return '_'
+		}, it.Name)
+		if strings.TrimSpace(safeASCII) == "" {
+			safeASCII = it.ID + it.Ext
+		}
+
+		w.Header().Set("Content-Type", it.MimeType)
+		w.Header().Set("Content-Length", strconv.FormatInt(it.Size, 10))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Header().Set("Cache-Control", "private, max-age=300")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, disposition, safeASCII, url.PathEscape(it.Name)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = copyWithRateLimit(r.Context(), w, f, mediaStore.rateBytesSec, mediaRateBurstBytes)
+	})
+	mux.HandleFunc("GET /hub/api/media/{id}", serveMediaItem)
+	mux.HandleFunc("GET /hub/api/media/{id}/{filename}", serveMediaItem)
+	mux.HandleFunc("GET /hub/api/media", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		items, total := mediaStore.List()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":         items,
+			"totalBytes":    total,
+			"maxFileBytes":  mediaStore.maxFileBytes,
+			"maxTotalBytes": mediaStore.maxTotalBytes,
+			"rateKBps":      mediaStore.rateBytesSec / 1024,
+		})
+	}))
+	mux.HandleFunc("POST /hub/api/media", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, mediaStore.maxFileBytes+1024*1024)
+		if err := r.ParseMultipartForm(mediaStore.maxFileBytes); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("解析文件失败或超过单文件上限 (%s)", formatMediaBytes(mediaStore.maxFileBytes))})
+			return
+		}
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "缺少 file 字段"})
+			return
+		}
+		defer f.Close()
+		ttl, err := ParseMediaTTL(r.FormValue("ttl"))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		data, rerr := io.ReadAll(io.LimitReader(f, mediaStore.maxFileBytes+1))
+		if rerr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "读取文件流失败"})
+			return
+		}
+		if int64(len(data)) > mediaStore.maxFileBytes {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": fmt.Sprintf("单文件不能超过 %s", formatMediaBytes(mediaStore.maxFileBytes))})
+			return
+		}
+		name := strings.TrimSpace(r.FormValue("name"))
+		if name == "" {
+			name = hdr.Filename
+		}
+		item, err := mediaStore.Save(name, hdr.Header.Get("Content-Type"), data, ttl)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"item": item})
+	}))
+	mux.HandleFunc("DELETE /hub/api/media/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := mediaStore.Delete(id); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
 
 	// 模型列表与账户额度

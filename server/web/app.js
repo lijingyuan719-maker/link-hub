@@ -623,8 +623,38 @@
 
     s = esc(s);
 
+    function fileBadgeIconByHref(href) {
+      const clean = String(href || "").split("?")[0].toLowerCase();
+      if (/\.(docx?|rtf)$/.test(clean)) return "📘";
+      if (/\.(xlsx?|csv|tsv)$/.test(clean)) return "📗";
+      if (/\.pdf$/.test(clean)) return "📕";
+      if (/\.pptx?$/.test(clean)) return "📙";
+      if (/\.(zip|tar|gz|tgz|7z|rar)$/.test(clean)) return "🗜️";
+      if (/\.(png|jpe?g|webp|gif|svg)$/.test(clean)) return "🖼️";
+      return "📄";
+    }
+
+    // 1. 主动内嵌图片：![说明](/hub/api/media/...) 或 https://...
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, alt, rawHref) => {
+      const href = decodeEscapedAttr(rawHref).trim();
+      const safeLocalMedia = /^\/hub\/api\/media\/med_[0-9]+_[0-9a-f]{12}(?:\/[^?\s#]*)?(?:\?[^#\s]*)?$/i.test(href);
+      const safeHttps = /^https:\/\/[^\s]+$/i.test(href);
+      if (!safeLocalMedia && !safeHttps) {
+        return alt || "";
+      }
+      const dlHref = safeLocalMedia ? (href.includes("?") ? `${href}&download=1` : `${href}?download=1`) : href;
+      const capText = alt || "内嵌图片";
+      return `<figure class="md-img-card"><img src="${esc(href)}" alt="${capText}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(href)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${capText}</span><a class="md-img-dl" href="${esc(dlHref)}" download title="保存原图">下载原图</a></figcaption><div class="md-img-broken-tip">临时图片已过期或无法加载</div></figure>`;
+    });
+
+    // 2. 普通链接与 /hub/api/media/ 临时文件下载卡片
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, rawHref) => {
       const href = decodeEscapedAttr(rawHref).trim();
+      if (/^\/hub\/api\/media\/med_[0-9]+_[0-9a-f]{12}(?:\/[^?\s#]*)?(?:\?[^#\s]*)?$/i.test(href)) {
+        const dlHref = href.includes("download=") ? href : (href.includes("?") ? `${href}&download=1` : `${href}?download=1`);
+        const icon = fileBadgeIconByHref(href);
+        return `<a class="md-file-dl-card" href="${esc(dlHref)}" download><span class="md-file-dl-icon">${icon}</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${label}</span><span class="md-file-dl-sub">点击下载 · 限速保护 · 过期自动清理</span></span><span class="md-file-dl-arrow">↓</span></a>`;
+      }
       if (/^(https?:\/\/|mailto:)/i.test(href)) {
         return `<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
       }
@@ -1852,13 +1882,52 @@
       return `<div class="md-body${showCursor ? " streaming" : ""}">${renderMarkdown(b.text)}</div>`;
     }).join("");
 
+    // 被动发现亮点：若工具执行产物包含 /hub/api/media/... 链接且模型未主动嵌入正文，自动在底部补充去重预览/下载条
+    let passiveMediaHtml = "";
+    if (!isLiveTurn && blocks.length > 0) {
+      const bodyTextJoined = textBlocks.map((b) => b.text).join("\n");
+      const seenMediaIds = new Set();
+      const mediaRe = /\/hub\/api\/media\/(med_[0-9]+_[0-9a-f]{12})(?:\/([^\s"'`<>?)\]]+))?/gi;
+      let bm;
+      while ((bm = mediaRe.exec(bodyTextJoined)) !== null) {
+        seenMediaIds.add(bm[1]);
+      }
+      const discovered = [];
+      for (const p of (m.parts || [])) {
+        if (p.type !== "tool" || !p.output) continue;
+        const outStr = String(p.output);
+        let tm;
+        mediaRe.lastIndex = 0;
+        while ((tm = mediaRe.exec(outStr)) !== null) {
+          const mid = tm[1];
+          if (seenMediaIds.has(mid)) continue;
+          seenMediaIds.add(mid);
+          const rawUrl = tm[0];
+          let fname = tm[2] || mid;
+          try { fname = decodeURIComponent(fname); } catch {}
+          const isImg = /\.(png|jpe?g|webp|gif)$/i.test(fname);
+          discovered.push({ id: mid, url: rawUrl, name: fname, isImg });
+        }
+      }
+      if (discovered.length > 0) {
+        const itemsHtml = discovered.map((it) => {
+          const dlUrl = `${it.url}?download=1`;
+          if (it.isImg) {
+            return `<figure class="md-img-card compact"><img src="${esc(it.url)}" alt="${esc(it.name)}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(it.url)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${esc(it.name)}</span><a class="md-img-dl" href="${esc(dlUrl)}" download>下载</a></figcaption><div class="md-img-broken-tip">临时图片已过期</div></figure>`;
+          }
+          return `<a class="md-file-dl-card" href="${esc(dlUrl)}" download><span class="md-file-dl-icon">📄</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${esc(it.name)}</span><span class="md-file-dl-sub">工具产物 · 点击下载</span></span><span class="md-file-dl-arrow">↓</span></a>`;
+        }).join("");
+        passiveMediaHtml = `<div class="passive-media-strip">${itemsHtml}</div>`;
+      }
+    }
+
     // 本轮仍在运行中且最后一段是文字时，在文字正下方紧跟一个 Thinking 状态条，一眼可知仍在继续工作而非已结束
     const tailLiveHtml = (isLiveTurn && blocks.length > 0 && blocks[blocks.length - 1].kind === "text")
       ? buildTailLiveIndicatorHtml(state.livePhase || "正在继续思考与执行…")
       : "";
 
     const pendingPhase = state.livePhase || "云端正在运行中，等待回复…";
-    const body = (timelineHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
+    const body = (timelineHtml + passiveMediaHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
 
     let actionsHtml = "";
     if (!isLiveTurn && textBlocks.length > 0) {
