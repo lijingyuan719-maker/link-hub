@@ -907,6 +907,7 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, sessionID, nodeID, p
 	}
 
 	var b strings.Builder
+	b.WriteString("[个人助手]: 以用户的目标和明确约束为准，在已授权范围内自主选择 Skill、接口、浏览器或本机工具；简单任务直接做，复杂任务拆成可验证的步骤，根据实际结果推进。用回执或状态核验结果，不把尝试当作完成。只有缺少关键信息、需要本人验证或将超出授权范围时才请用户介入。\n")
 	b.WriteString("[上下文目标电脑]: ")
 	b.WriteString(nodeDesc)
 	b.WriteString("\n[目标工作目录]: ")
@@ -988,7 +989,7 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, sessionID, nodeID, p
 			}
 			curSkillsKey := fmt.Sprintf("%s|%s|%s", nodeID, strings.TrimSpace(projectDir), skillIdx.Hash)
 			if forceFullRefresh || curSkillsKey != prev.skillsKey || prev.skillsTurns >= 6 {
-				b.WriteString(fmt.Sprintf("\n[目标电脑可用 Skill 索引（渐进式按需加载；仅当任务相关时通过 %s 读取对应 SKILL.md 全文并在目标电脑执行其脚本，禁止绕过已有 Skill 手动点网页登录）]:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", toolHint, nodeID, len(skillIdx.Skills)))
+				b.WriteString(fmt.Sprintf("\n[目标电脑可用 Skill 索引（选用某项 Skill 时，通过 %s 读取其 SKILL.md 并按说明执行）]:\n<REMOTE_SKILLS node=%q count=\"%d\">\n", toolHint, nodeID, len(skillIdx.Skills)))
 				for _, sk := range skillIdx.Skills {
 					tag := "全局"
 					if sk.Scope == "project" {
@@ -1005,9 +1006,9 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, sessionID, nodeID, p
 				for _, sk := range skillIdx.Skills {
 					names = append(names, sk.Name)
 				}
-				b.WriteString(fmt.Sprintf("[目标电脑可用 Skill 速览（共 %d 个；涉及对应系统/流程时请优先通过 %s 读取对应 SKILL.md 走接口，勿绕过 Skill 手点网页登录）]: %s\n", len(skillIdx.Skills), toolHint, strings.Join(names, ", ")))
+				b.WriteString(fmt.Sprintf("[目标电脑可用 Skill 速览（共 %d 个；选用时通过 %s 读取其 SKILL.md）]: %s\n", len(skillIdx.Skills), toolHint, strings.Join(names, ", ")))
 				if matched := matchSkillsForPrompt(skillIdx.Skills, userText); len(matched) > 0 {
-					b.WriteString(fmt.Sprintf("<MATCHED_SKILLS node=%q hint=\"本轮提问命中以下 Skill，优先读取对应 SKILL.md 执行\">\n", nodeID))
+					b.WriteString(fmt.Sprintf("<MATCHED_SKILLS node=%q hint=\"以下 Skill 与本轮提问可能相关，按需选用\">\n", nodeID))
 					for _, sk := range matched {
 						tag := "全局"
 						if sk.Scope == "project" {

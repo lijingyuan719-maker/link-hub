@@ -8,6 +8,47 @@ import (
 	"testing"
 )
 
+func TestAGYAutonomousPromptWithAndWithoutSkills(t *testing.T) {
+	root := t.TempDir()
+	nodes := NewNodeManager("", "", "")
+	nodes.nodes = []NodeConfig{{ID: "cloud", OS: "linux", DefaultDir: root}}
+	a := &AGYAdapter{workspaceDir: root, nodes: nodes}
+	ctx := context.Background()
+	check := func(prompt, marker string) {
+		t.Helper()
+		if strings.Count(prompt, "[个人助手]") != 1 || !strings.Contains(prompt, "自主选择") || !strings.Contains(prompt, marker) {
+			t.Fatalf("未得到预期的个人助手提示或索引分支 %q", marker)
+		}
+		for _, old := range []string{"禁止绕过已有 Skill", "勿绕过 Skill 手点网页登录", "优先读取对应 SKILL.md 执行"} {
+			if strings.Contains(prompt, old) {
+				t.Errorf("提示词仍含旧的工具优先级：%s", old)
+			}
+		}
+	}
+	// 在临时目录下隔离项目及全局索引，覆盖没有 Skill 的普通会话。
+	t.Setenv("HOME", root)
+	empty, _ := a.buildPromptPrefix(ctx, "", "cloud", root, "", promptInjectState{}, false)
+	check(empty, "[用户请求]")
+	if strings.Contains(empty, "<REMOTE_SKILLS") {
+		t.Fatal("空项目不应包含完整索引")
+	}
+	project := filepath.Join(root, "project")
+	skill := filepath.Join(project, ".agents", "skills", "kt-oa")
+	if err := os.MkdirAll(skill, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: kt-oa\ndescription: 办理 OA 审批\n---\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	full, next := a.buildPromptPrefix(ctx, "", "cloud", project, "OA", promptInjectState{}, false)
+	check(full, "<REMOTE_SKILLS")
+	brief, _ := a.buildPromptPrefix(ctx, "", "cloud", project, "OA", next, false)
+	check(brief, "可用 Skill 速览")
+	if !strings.Contains(brief, "<MATCHED_SKILLS") {
+		t.Fatal("简略分支应保留相关能力建议")
+	}
+}
+
 func TestCleanGeneratedTitle(t *testing.T) {
 	cases := map[string]string{
 		"「远程桌面首帧卡死修复」":           "远程桌面首帧卡死修复",
