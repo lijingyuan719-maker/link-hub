@@ -203,3 +203,44 @@ func TestAGYAdapter_BusySessionsAndHealthz(t *testing.T) {
 		t.Fatalf("空闲后 BusySessions 数量 = %d, want 0", got)
 	}
 }
+
+func TestAGYAdapter_HiddenSessionPersistence(t *testing.T) {
+	dir := t.TempDir()
+	nm := NewNodeManager(dir+"/nodes.json", dir+"/favs.json", dir)
+	a := NewAGYAdapter("/bin/false", dir, "", dir, nm)
+
+	vis, err := a.CreateSession(context.Background(), "用户可见会话", "cloud", "/tmp/w", nil)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if vis.Hidden {
+		t.Fatalf("普通会话不应默认隐藏")
+	}
+
+	hid, err := a.CreateHiddenSession(context.Background(), "后台观察会话", "cloud", "/tmp/w", nil)
+	if err != nil {
+		t.Fatalf("CreateHiddenSession failed: %v", err)
+	}
+	if !hid.Hidden {
+		t.Fatalf("CreateHiddenSession 应设置 Hidden=true")
+	}
+
+	// 模拟重启重新加载磁盘数据，确认 Hidden 标记持久化保留
+	a2 := NewAGYAdapter("/bin/false", dir, "", dir, nm)
+	gotHid, err := a2.GetSession(context.Background(), hid.ID)
+	if err != nil {
+		t.Fatalf("重启后 GetSession 失败: %v", err)
+	}
+	if !gotHid.Hidden {
+		t.Fatalf("重启后 Hidden 标记丢失")
+	}
+
+	// 支持切换回可见
+	if err := a2.SetSessionHidden(context.Background(), hid.ID, false); err != nil {
+		t.Fatalf("SetSessionHidden(false) failed: %v", err)
+	}
+	gotVis, _ := a2.GetSession(context.Background(), hid.ID)
+	if gotVis.Hidden {
+		t.Fatalf("SetSessionHidden(false) 未生效")
+	}
+}

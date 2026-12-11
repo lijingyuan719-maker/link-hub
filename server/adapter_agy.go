@@ -325,6 +325,15 @@ func (a *AGYAdapter) ListSessions(ctx context.Context) ([]HubSession, error) {
 }
 
 func (a *AGYAdapter) CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, false)
+}
+
+// CreateHiddenSession 创建不展示在用户左侧对话栏的后台内部会话（用于自动化巡检、子任务等）
+func (a *AGYAdapter) CreateHiddenSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, true)
+}
+
+func (a *AGYAdapter) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool) (*HubSession, error) {
 	if nodeID == "" {
 		nodeID = "mac"
 	}
@@ -339,6 +348,7 @@ func (a *AGYAdapter) CreateSession(ctx context.Context, title, nodeID, projectDi
 			Title:      title,
 			CreatedAt:  now,
 			UpdatedAt:  now,
+			Hidden:     hidden,
 			NodeID:     nodeID,
 			ProjectDir: projectDir,
 			Model:      model,
@@ -355,8 +365,31 @@ func (a *AGYAdapter) CreateSession(ctx context.Context, title, nodeID, projectDi
 	}
 	hs := rec.HubSession
 	a.mu.Unlock()
-	a.publishSSE("session.list.changed", map[string]any{"sessionID": hs.ID, "action": "created"})
+	if !hidden {
+		a.publishSSE("session.list.changed", map[string]any{"sessionID": hs.ID, "action": "created"})
+	}
 	return &hs, nil
+}
+
+// SetSessionHidden 切换会话的后台隐藏状态（隐藏后不在用户左侧会话栏展示，仍可通过会话 ID 读取与溯源）
+func (a *AGYAdapter) SetSessionHidden(ctx context.Context, id string, hidden bool) error {
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	rec.Hidden = hidden
+	err := a.saveLocked(rec)
+	a.mu.Unlock()
+	if err == nil {
+		act := "unhidden"
+		if hidden {
+			act = "hidden"
+		}
+		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": act})
+	}
+	return err
 }
 
 func (a *AGYAdapter) GetSession(ctx context.Context, id string) (*HubSession, error) {

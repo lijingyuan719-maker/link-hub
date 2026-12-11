@@ -909,7 +909,15 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		if snap.SessionMode != "reuse_session" {
 			title = fmt.Sprintf("%s · %s", snap.Name, now.Format("01-02 15:04"))
 		}
-		sess, err := m.brain.CreateSession(runCtx, title, snap.NodeID, snap.ProjectDir, snap.Model)
+		// 自动化自动新建的后台子会话默认标记为 hidden，避免污染用户左侧会话列表
+		// （若任务复用了用户显式绑定的会话，则保持该原会话可见性不变）
+		var sess *HubSession
+		var err error
+		if hiddenBrain, ok := m.brain.(HiddenSessionAdapter); ok {
+			sess, err = hiddenBrain.CreateHiddenSession(runCtx, title, snap.NodeID, snap.ProjectDir, snap.Model)
+		} else {
+			sess, err = m.brain.CreateSession(runCtx, title, snap.NodeID, snap.ProjectDir, snap.Model)
+		}
 		if err != nil {
 			runErr = fmt.Errorf("创建自动化会话失败: %w", err)
 		} else {

@@ -749,6 +749,16 @@ func main() {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
 		}
+		// 默认隐藏自动化/后台内部子会话，仅在显式传 include_hidden=1 时返回
+		if r.URL.Query().Get("include_hidden") != "1" {
+			visible := make([]HubSession, 0, len(list))
+			for _, s := range list {
+				if !s.Hidden {
+					visible = append(visible, s)
+				}
+			}
+			list = visible
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 	}))
 	mux.HandleFunc("POST /hub/api/sessions", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -757,12 +767,24 @@ func main() {
 			NodeID     string    `json:"nodeId"`
 			ProjectDir string    `json:"projectDir"`
 			Model      *ModelRef `json:"model"`
+			Hidden     bool      `json:"hidden"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
 			return
 		}
-		s, err := brain.CreateSession(r.Context(), req.Title, req.NodeID, req.ProjectDir, req.Model)
+		var s *HubSession
+		var err error
+		if req.Hidden {
+			ha, ok := brain.(HiddenSessionAdapter)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "当前大脑适配器不支持创建后台隐藏会话"})
+				return
+			}
+			s, err = ha.CreateHiddenSession(r.Context(), req.Title, req.NodeID, req.ProjectDir, req.Model)
+		} else {
+			s, err = brain.CreateSession(r.Context(), req.Title, req.NodeID, req.ProjectDir, req.Model)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 			return
@@ -782,10 +804,22 @@ func main() {
 			ProjectDir *string   `json:"projectDir"`
 			Model      *ModelRef `json:"model"`
 			Archived   *bool     `json:"archived"`
+			Hidden     *bool     `json:"hidden"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
 			return
+		}
+		if req.Hidden != nil {
+			ha, ok := brain.(HiddenSessionAdapter)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "当前大脑适配器不支持隐藏会话设置"})
+				return
+			}
+			if err := ha.SetSessionHidden(r.Context(), id, *req.Hidden); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		if req.Archived != nil {
 			if err := brain.SetSessionArchived(r.Context(), id, *req.Archived); err != nil {
@@ -887,7 +921,7 @@ func main() {
 			}
 			cutoff := time.Now().Add(-time.Duration(req.OlderThanDays) * 24 * time.Hour).UnixMilli()
 			for _, s := range list {
-				if s.Archived || s.Busy {
+				if s.Archived || s.Busy || s.Hidden {
 					continue
 				}
 				match := false
@@ -943,6 +977,7 @@ func main() {
 			"hasMore":       hasMore,
 			"busy":          busy,
 			"busyStartedAt": busyStartedAt,
+			"session":       sess,
 		})
 	}))
 	mux.HandleFunc("GET /hub/api/sessions/{id}/tools/{toolId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {

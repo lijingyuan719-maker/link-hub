@@ -15,6 +15,7 @@ type HubSession struct {
 	BusyStartedAt int64          `json:"busyStartedAt,omitempty"`
 	Archived      bool           `json:"archived,omitempty"`
 	ArchivedAt    int64          `json:"archivedAt,omitempty"`
+	Hidden        bool           `json:"hidden,omitempty"` // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
 	ForkedFrom    string         `json:"forkedFrom,omitempty"`
 	Outcome       string         `json:"outcome,omitempty"`
 	NodeID     string         `json:"nodeId"`
@@ -146,4 +147,10 @@ type BusySessionInfo struct {
 // BusyStatusProvider 可选接口：支持实时查询正在运行中的活跃会话
 type BusyStatusProvider interface {
 	BusySessions() []BusySessionInfo
+}
+
+// HiddenSessionAdapter 可选接口：支持创建或切换不展示在左侧对话栏的后台内部会话
+type HiddenSessionAdapter interface {
+	CreateHiddenSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error)
+	SetSessionHidden(ctx context.Context, id string, hidden bool) error
 }

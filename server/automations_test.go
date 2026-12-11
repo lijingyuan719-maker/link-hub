@@ -55,6 +55,22 @@ func (f *fakeAutoBrain) CreateSession(ctx context.Context, title, nodeID, projec
 	f.sessions[id] = s
 	return s, nil
 }
+func (f *fakeAutoBrain) CreateHiddenSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	s, err := f.CreateSession(ctx, title, nodeID, projectDir, model)
+	if err != nil {
+		return nil, err
+	}
+	s.Hidden = true
+	return s, nil
+}
+func (f *fakeAutoBrain) SetSessionHidden(ctx context.Context, id string, hidden bool) error {
+	s, ok := f.sessions[id]
+	if !ok {
+		return context.DeadlineExceeded
+	}
+	s.Hidden = hidden
+	return nil
+}
 func (f *fakeAutoBrain) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
 	f.sent = append(f.sent, struct {
 		id   string
@@ -297,5 +313,70 @@ func TestAutomationManager_ReloadPreservesIntervalNextRun(t *testing.T) {
 	list := mgr2.List()
 	if len(list) != 1 || list[0].NextRunAt != wantNext {
 		t.Fatalf("重启后 NextRunAt 被篡改: got %d, want %d", list[0].NextRunAt, wantNext)
+	}
+}
+
+func TestAutomationManager_NewSessionCreatesHiddenSession(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{sessions: map[string]*HubSession{}}
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+
+	// 1. new_session 模式自动创建的会话应为后台隐藏会话，不污染左侧对话栏
+	name := "后台习惯观察"
+	prompt := "只读扫描增量聊天记录"
+	kind := "daily"
+	tod := "09:30"
+	mode := "new_session"
+	task, err := mgr.Create(AutomationInput{
+		Name:         &name,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		TimeOfDay:    &tod,
+		SessionMode:  &mode,
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	sid1, _, err := mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil {
+		t.Fatalf("RunNow failed: %v", err)
+	}
+	created, ok := brain.sessions[sid1]
+	if !ok {
+		t.Fatalf("未找到自动化新建会话 %s", sid1)
+	}
+	if !created.Hidden {
+		t.Fatalf("new_session 自动化创建的会话应标记 Hidden=true，实际为 false")
+	}
+
+	// 2. reuse_session 复用用户已存在的可见会话时，应保持原会话可见（Hidden=false）
+	userSess, _ := brain.CreateSession(context.Background(), "我的主会话", "cloud", "/tmp", nil)
+	name2 := "复用主会话汇报"
+	mode2 := "reuse_session"
+	sid2 := userSess.ID
+	task2, err := mgr.Create(AutomationInput{
+		Name:         &name2,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		TimeOfDay:    &tod,
+		SessionMode:  &mode2,
+		SessionID:    &sid2,
+	})
+	if err != nil {
+		t.Fatalf("Create task2 failed: %v", err)
+	}
+	gotSID2, _, err := mgr.RunNow(context.Background(), task2.ID, "schedule")
+	if err != nil {
+		t.Fatalf("RunNow task2 failed: %v", err)
+	}
+	if gotSID2 != userSess.ID {
+		t.Fatalf("应复用原会话 %s，实际为 %s", userSess.ID, gotSID2)
+	}
+	if userSess.Hidden {
+		t.Fatalf("复用用户已有可见会话不应改为 Hidden=true")
 	}
 }

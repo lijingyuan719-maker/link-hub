@@ -12,6 +12,7 @@
     quota: null,
     quotaLoading: false,
     currentSessionId: null,
+    detachedSession: null, // 查看后台隐藏子会话时的元数据兜底（不写入左侧列表）
     messages: [],
     hasMoreHistory: false,
     totalMessages: 0,
@@ -944,7 +945,12 @@
   const WORK_CHEV_SVG = `<svg class="work-chev-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>`;
 
   function currentSession() {
-    return state.sessions.find((s) => s.id === state.currentSessionId) || null;
+    const found = state.sessions.find((s) => s.id === state.currentSessionId);
+    if (found) return found;
+    if (state.detachedSession && state.detachedSession.id === state.currentSessionId) {
+      return state.detachedSession;
+    }
+    return null;
   }
 
   function activeNodeId() {
@@ -2620,6 +2626,11 @@
       state.totalMessages = total;
       state.hasMoreHistory = hasMore;
       writeSessionCache(id, freshMsgs, total, hasMore);
+      if (res.session && !state.sessions.some((s) => s.id === id)) {
+        state.detachedSession = res.session;
+      } else {
+        state.detachedSession = null;
+      }
       const sess = currentSession();
       const isBusy = typeof res.busy === "boolean" ? res.busy : Boolean(sess && sess.busy);
       if (sess) {
@@ -2634,6 +2645,7 @@
         stopLiveTimer();
       }
       renderSessions();
+      renderTopContext();
       const nextSig = calcLocalLastContentSig();
       const needRender = !cached ||
         freshLastId !== prevMeta.lastMessageID ||
@@ -2663,6 +2675,7 @@
       state.draftProjectDir = projectDir;
     }
     state.currentSessionId = null;
+    state.detachedSession = null;
     try { sessionStorage.removeItem("agenthub_last_session"); } catch {}
     state.messages = [];
     state.streaming = false;
