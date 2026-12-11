@@ -923,7 +923,7 @@ func (a *AGYAdapter) buildPromptPrefix(ctx context.Context, sessionID, nodeID, p
 	} else if nodeInfo.HasLocalMCP {
 		b.WriteString("在线 (" + nodeInfo.StatusText + ")\n")
 		if nodeID == "mac" {
-			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 MacBook Air。操作 Mac 文件/命令行/桌面 GUI/Chrome 浏览器必须通过 call_mcp_tool 调用 mac_desktop（文件与命令行）、mac_peekaboo（Mac 桌面 GUI 与截图）、mac_chrome（Mac Chrome 浏览器），严禁调用云端本机 run_command/view_file/list_dir 冒充 Mac 本机（老会话路径在云端也不存在）；严禁扫描 ~/Library/CloudStorage、OneDrive 或 iCloud。\n")
+			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 MacBook Air。操作 Mac 时使用目标机工具 mac_desktop、mac_peekaboo、mac_chrome 或已授权的 Link 远程桌面。已授权任务内的普通确认可在核对弹窗后直接代点并核验结果；需要本人认证或新增权限时不得视作已获同意。不要用云端本机文件或命令冒充 Mac；严禁扫描 ~/Library/CloudStorage、OneDrive 或 iCloud。\n")
 		} else if nodeID == "win" {
 			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 Windows。操作 Windows 文件/PowerShell/手机 ADB/桌面 GUI/Chrome 浏览器必须通过 call_mcp_tool 调用 win_desktop（文件与 PowerShell，含手机 C:\\remote-agent-hub\\bin\\adb.cmd）、win_gui（Windows 桌面 GUI agent-desktop）、win_chrome（Windows Chrome 浏览器），严禁调用云端本机 run_command/view_file/list_dir 冒充 Windows 本机。\n")
 		}
