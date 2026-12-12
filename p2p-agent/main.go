@@ -131,6 +131,30 @@ func sendBinaryChunked(dc *webrtc.DataChannel, data []byte) error {
 	return nil
 }
 
+// 有序数据通道逐条调用消息回调。等待本机处理完成再读下一条，避免松开先于按下、回车先于文本。
+func forwardInput(ctx context.Context, client *http.Client, baseURL, token string, raw []byte) error {
+	c, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(c, http.MethodPost, baseURL+"/rdp/input", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("本机远控服务返回 HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func main() {
 	token := loadAuthToken()
 	if token == "" {
@@ -171,6 +195,16 @@ func main() {
 		}},
 	}
 
+	mux := p2pHandler(token, rdpBaseURL, httpCli, func() (*webrtc.PeerConnection, error) {
+		return webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+	})
+	log.Printf("MeshPilot WebRTC P2P 打洞伴生进程监听在 http://%s (本机 RDP: %s)", listenAddr, rdpBaseURL)
+	if err := http.ListenAndServe(listenAddr, mux); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (*webrtc.PeerConnection, error)) http.Handler {
 	checkAuth := func(r *http.Request) bool {
 		auth := r.Header.Get("Authorization")
 		if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -203,7 +237,7 @@ func main() {
 			return
 		}
 
-		pc, err := webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
+		pc, err := newPeer()
 		if err != nil {
 			http.Error(w, `{"error":"pc_create_failed"}`, http.StatusInternalServerError)
 			return
@@ -327,17 +361,9 @@ func main() {
 						}
 					}()
 				case "mouse", "key", "text", "combo", "system":
-					go func(raw []byte) {
-						c, cancel := context.WithTimeout(sessCtx, 3*time.Second)
-						defer cancel()
-						req, _ := http.NewRequestWithContext(c, http.MethodPost, rdpBaseURL+"/rdp/input", bytes.NewReader(raw))
-						req.Header.Set("Authorization", "Bearer "+token)
-						req.Header.Set("Content-Type", "application/json")
-						if resp, err := httpCli.Do(req); err == nil {
-							_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-							resp.Body.Close()
-						}
-					}(append([]byte(nil), msg.Data...))
+					if err := forwardInput(sessCtx, httpCli, rdpBaseURL, token, msg.Data); err != nil && sessCtx.Err() == nil {
+						log.Printf("直连输入转发失败（%s）：%v", head.Type, err)
+					}
 				}
 			})
 
@@ -513,8 +539,5 @@ func main() {
 		})
 	})
 
-	log.Printf("MeshPilot WebRTC P2P 打洞伴生进程监听在 http://%s (本机 RDP: %s)", listenAddr, rdpBaseURL)
-	if err := http.ListenAndServe(listenAddr, mux); err != nil {
-		log.Fatal(err)
-	}
+	return mux
 }
