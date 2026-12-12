@@ -353,10 +353,17 @@ func (c *codexRuntime) drive(ctx context.Context, s *codexStream) error {
 					return err
 				}
 				method := "thread/start"
-				params := map[string]any{"model": c.model, "cwd": c.workspace, "approvalPolicy": "never", "sandbox": "workspace-write"}
+				// 远程终端等 MCP 工具需要审批；never 会直接拒绝，而不是自动评估。
+				// 新建和恢复线程都显式设置，避免旧线程沿用之前的拒绝策略。
+				params := map[string]any{
+					"model": c.model, "cwd": c.workspace, "sandbox": "workspace-write",
+					"approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+				}
 				if title {
 					params["ephemeral"] = true
 					params["sandbox"] = "read-only"
+					params["approvalPolicy"] = "never"
+					delete(params, "approvalsReviewer")
 				} else if t.threadID != "" {
 					method = "thread/resume"
 					params["threadId"] = t.threadID

@@ -223,6 +223,7 @@ echo '{"id":1,"result":{}}'
 read -r initialized
 read -r thread
 case "$thread" in *thread/resume*thread-a*) ;; *) exit 2;; esac
+case "$thread" in *on-request*auto_review*) ;; *) exit 4;; esac
 if [ "MODE" = "resumeFailure" ]; then
  echo '{"id":2,"error":{"message":"无法恢复"}}'
  exit 0
