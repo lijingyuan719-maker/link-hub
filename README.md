@@ -66,7 +66,7 @@ flowchart LR
 
   subgraph Cloud["Linux Cloud Hub (Single Go Binary)"]
     Hub["Link Server (:4100)<br/>WebSocket + H.264/JPEG RDP + CDP Preview + Cross-File + P2P Signal"]
-    Brain["Agent Runtime Adapter<br/>(Antigravity agy CLI / OpenCode API)"]
+    Brain["Agent Runtime Adapter<br/>(Antigravity agy CLI / Codex CLI / OpenCode API)"]
   end
 
   subgraph Nodes["Controlled Devices (SSH Reverse Tunnel + MCP / RDP / P2P)"]
@@ -119,7 +119,7 @@ link-hub/
 │   ├── rdp_files.go       # Zero-disk streaming file transfer (Device ↔ Browser / Mac ↔ Win)
 │   ├── browser_preview.go # Extensionless Chrome CDP floating preview & DevTools API
 │   ├── nodes.go           # Multi-device node registry, health checks & env config
-│   ├── adapter*.go        # Agent runtime adapters (Antigravity agy CLI / OpenCode)
+│   ├── adapter*.go        # Agent runtime adapters (Antigravity agy CLI / Codex / OpenCode)
 │   └── web/               # Vanilla HTML/CSS/JS PWA (index.html, style.css, app.js, rdp.js, browser-dock.js)
 ├── p2p-agent/             # Cross-platform WebRTC P2P sidecar (Go + pion/webrtc/v4)
 ├── windows/               # Windows native wrapper (.NET WinForms + WebView2)

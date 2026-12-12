@@ -260,18 +260,36 @@ func main() {
 
 	var brain AgentAdapter
 	switch adapterName {
-	case "agy":
-		agy := NewAGYAdapter(
-			envOr("AGY_BIN", "/root/.local/bin/agy"),
-			envOr("AGY_WORKSPACE", "/opt/remote-agent-hub/workspace"),
-			envOr("AGY_PROXY_URL", "http://127.0.0.1:17890"),
-			chatsDir,
-			nodes,
-		)
-		agy.SetUploadStore(uploads)
-		brain = agy
-	default:
+	case "agy", "codex":
+		workspace := envOr("AGY_WORKSPACE", "/opt/remote-agent-hub/workspace")
+		var hub *CLIHub
+		if adapterName == "agy" {
+			hub = NewAGYAdapter(envOr("AGY_BIN", "/root/.local/bin/agy"), workspace,
+				envOr("AGY_PROXY_URL", "http://127.0.0.1:17890"), chatsDir, nodes)
+		}
+		model := strings.TrimSpace(os.Getenv("LINK_CODEX_MODEL"))
+		if adapterName == "codex" && model == "" {
+			log.Fatal("Codex 引擎需要指定 LINK_CODEX_MODEL")
+		}
+		if model != "" {
+			codex := &codexRuntime{
+				bin: envOr("LINK_CODEX_BIN", "codex"), workspace: workspace, nodes: nodes,
+				home: os.Getenv("LINK_CODEX_HOME"), proxy: os.Getenv("LINK_CODEX_PROXY_URL"),
+				model: model, effort: envOr("LINK_CODEX_EFFORT", "medium"),
+				efforts: strings.Split(os.Getenv("LINK_CODEX_EFFORTS"), ","),
+			}
+			if hub == nil {
+				hub = newCLIHub("codex", codex, workspace, chatsDir, nodes)
+			} else {
+				hub.engines["codex"] = codex
+			}
+		}
+		hub.SetUploadStore(uploads)
+		brain = hub
+	case "opencode":
 		brain = NewOpenCodeAdapter(opencodeURL, opencodeUser, opencodePass, nodes)
+	default:
+		log.Fatalf("未识别的 AGENTHUB_ADAPTER: %s", adapterName)
 	}
 	archive, err := NewChatArchive(chatsDir)
 	if err != nil {
@@ -1122,36 +1140,43 @@ func main() {
 			}
 			validImages = append(validImages, PromptImage{Name: img.Name, Path: cleanPath, Kind: kind})
 		}
-		if req.Interrupt {
-			if _, ok := brain.(*AGYAdapter); !ok {
-				_ = brain.Interrupt(r.Context(), id)
+		resp := map[string]any{"ok": true}
+		if starter, ok := brain.(turnStarter); ok {
+			receipt, err := starter.startTurn(r.Context(), id, turnRequest{
+				text: req.Text, images: validImages, model: req.Model, interrupt: req.Interrupt,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
 			}
-		}
-		if len(validImages) > 0 {
-			if ia, ok := brain.(ImagePromptAdapter); ok {
-				if err := ia.SendPromptWithImages(r.Context(), id, req.Text, validImages, req.Model); err != nil {
+			resp["userMessageId"] = receipt.userMessageID
+		} else {
+			if req.Interrupt {
+				if err := brain.Interrupt(r.Context(), id); err != nil {
 					writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 					return
 				}
-			} else {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器暂不支持附件输入"})
+			}
+			if len(validImages) > 0 {
+				if ia, ok := brain.(ImagePromptAdapter); ok {
+					if err := ia.SendPromptWithImages(r.Context(), id, req.Text, validImages, req.Model); err != nil {
+						writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+						return
+					}
+				} else {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器暂不支持附件输入"})
+					return
+				}
+			} else if err := brain.SendPrompt(r.Context(), id, req.Text, req.Model); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 				return
 			}
-		} else if err := brain.SendPrompt(r.Context(), id, req.Text, req.Model); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-			return
 		}
 		go func(sid string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = archive.SyncSession(ctx, brain, sid)
 		}(id)
-		resp := map[string]any{"ok": true}
-		if agy, ok := brain.(*AGYAdapter); ok {
-			if uid := agy.LastUserMessageID(id); uid != "" {
-				resp["userMessageId"] = uid
-			}
-		}
 		writeJSON(w, http.StatusOK, resp)
 	}))
 	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -1234,7 +1259,7 @@ func main() {
 		Addr:    listenAddr,
 		Handler: gzipMiddleware(mux),
 	}
-	log.Printf("AgentHub 薄中枢启动在 http://%s (大脑适配器: %s -> %s)", listenAddr, brain.Name(), opencodeURL)
+	log.Printf("Link 中枢启动在 %s (默认引擎: %s)", listenAddr, brain.Name())
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -1247,8 +1272,8 @@ func main() {
 	<-sigCtx.Done()
 
 	log.Printf("收到退出信号，正在将进行中的会话记录落盘并优雅关闭服务...")
-	if agy, ok := brain.(*AGYAdapter); ok {
-		agy.FlushActiveTurnsOnShutdown()
+	if hub, ok := brain.(interface{ FlushActiveTurnsOnShutdown() }); ok {
+		hub.FlushActiveTurnsOnShutdown()
 	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()

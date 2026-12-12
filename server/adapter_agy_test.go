@@ -12,7 +12,7 @@ func TestAGYAutonomousPromptWithAndWithoutSkills(t *testing.T) {
 	root := t.TempDir()
 	nodes := NewNodeManager("", "", "")
 	nodes.nodes = []NodeConfig{{ID: "cloud", OS: "linux", DefaultDir: root}}
-	a := &AGYAdapter{workspaceDir: root, nodes: nodes}
+	a := &CLIHub{workspaceDir: root, nodes: nodes}
 	ctx := context.Background()
 	check := func(prompt, marker string) {
 		t.Helper()

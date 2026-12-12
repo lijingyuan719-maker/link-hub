@@ -972,7 +972,8 @@ body.native-desktop .sidebar-head .new-chat-btn {
   align-items: center;
   justify-content: space-between;
 }
-.effort-seg { display: flex; gap: 4px; }
+.effort-seg { display: flex; flex-wrap: wrap; gap: 4px; }
+.effort-seg:has(> :nth-child(6)) .effort-seg-btn { flex: 1 0 21%; }
 .effort-seg-btn {
   flex: 1;
   border: 1px solid var(--border);

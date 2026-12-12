@@ -268,7 +268,7 @@
           <div class="auto-run-row">
             <span class="auto-run-dot ${r.status === "ok" ? "ok" : (r.status === "error" ? "err" : "run")}"></span>
             <span class="auto-run-time">${esc(formatTs(r.startedAt))}</span>
-            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.status === "error" ? esc(r.error || "执行异常") : (r.trigger === "manual" ? "手动运行" : "定时触发")}</span>
+            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.status === "error" ? esc(r.error || "执行异常") : (r.status === "running" ? "执行中" : (r.status === "dispatched" ? "已派发，未跟踪结果" : (r.trigger === "manual" ? "手动运行" : "定时触发")))}</span>
             ${r.sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(r.sessionId)}">查看会话</button>` : ""}
           </div>
         `).join("")
@@ -300,7 +300,7 @@
             </div>
             <div class="auto-detail-ops">
               <div class="auto-detail-ops-left">
-                <button type="button" class="auto-act-btn primary" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "派发中…" : "立即运行"}</button>
+                <button type="button" class="auto-act-btn primary" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "执行中…" : "立即运行"}</button>
                 ${t.lastSessionId ? `<button type="button" class="auto-act-btn" data-auto-open-sess="${esc(t.lastSessionId)}">最近会话</button>` : ""}
               </div>
               <div class="auto-detail-ops-right">
@@ -532,7 +532,11 @@
     };
     if (d.modelId) {
       const m = (bridge()?.getModels?.() || []).find((x) => x.id === d.modelId);
-      payload.model = { providerID: (m && m.providerID) || "agy", id: d.modelId };
+      if (!m) {
+        toast("所选模型已不可用，请重新选择", "error");
+        return;
+      }
+      payload.model = { providerID: m.providerID, id: d.modelId };
     } else if (ui.editingId) {
       payload.clearModel = true;
     }

@@ -37,7 +37,7 @@ flowchart LR
 
   subgraph Cloud["Linux 云端中枢 (Go Single Binary)"]
     Hub["Link Server (:4100)<br/>WebSocket + H.264/JPEG RDP + Chrome CDP 预览 + 跨机直传 + P2P 信令"]
-    Brain["Agent Runtime Adapter<br/>(Antigravity agy CLI / OpenCode API)"]
+    Brain["Agent Runtime Adapter<br/>(Antigravity agy CLI / Codex CLI / OpenCode API)"]
   end
 
   subgraph Nodes["受控设备节点 (SSH Reverse Tunnel + MCP / RDP / P2P)"]
@@ -90,7 +90,8 @@ link-hub/
 │   ├── rdp_files.go       # 双向与 Mac ↔ Win 零落盘流式文件传输
 │   ├── browser_preview.go # 零插件真实 Chrome CDP 悬浮预览与 DevTools 接口
 │   ├── nodes.go           # 多节点注册、健康探测与环境变量配置
-│   ├── adapter*.go        # Agent 运行时适配器（Antigravity agy / OpenCode）
+│   ├── cli_*.go           # CLI 共享会话、执行回执、设备与技能上下文
+│   ├── adapter*.go        # Agent 运行时适配器（Antigravity agy / Codex / OpenCode）
 │   └── web/               # 原生 PWA 前端 (index.html / style.css / app.js / rdp.js / browser-dock.js)
 ├── p2p-agent/             # 跨平台 WebRTC P2P 打洞伴生进程 (Go + pion/webrtc/v4)
 ├── windows/               # Windows 原生桌面壳 (.NET WinForms + WebView2)
@@ -136,6 +137,16 @@ ssh -N -R 127.0.0.1:18102:127.0.0.1:18080 -R 127.0.0.1:18202:127.0.0.1:18092 use
 - **macOS / Windows / Android**：按需构建 [`macos/`](./macos)、[`windows/`](./windows) 或 [`android/`](./android) 轻量原生外壳。
 
 ---
+
+## 可选的 Codex CLI 引擎
+
+保留 `AGENTHUB_ADAPTER=agy`，按 [配置模板](deploy/.env.example) 指定 `LINK_CODEX_MODEL` 即可并列使用两个引擎。仅部署 Codex 时使用 `AGENTHUB_ADAPTER=codex`。更换前不要移除仍有历史会话或定时任务依赖的引擎。
+
+1. 在服务账号下安装完整 Codex CLI，使用独立的登录和会话目录。用同一运行身份核对登录、模型权限、工作目录和工具依赖。Linux 单文件可执行程序不等同于完整包：缺少代码执行宿主时，文字问答可能成功而工具调用失败。
+2. 设置服务端实际可用的模型与推理档位，默认档为 `medium`。在顶部模型列表选择 Codex 后可单独切换思考档位。自动化使用模型列表中的完整 ID，如 `link-auto once --provider codex --model gpt-6.3-astra@low ...`。额度栏标注的是 AGY 账户。
+3. Link 通过本机标准输入输出驱动 [Codex app-server](https://learn.chatgpt.com/docs/app-server)，以云端工作区为运行目录，通过已有 MCP 隧道操作目标设备。不要把登录缓存、节点令牌或聊天内容提交到仓库。
+
+同一 Link 会话中，每个引擎有独立的原生线程。跨引擎时仅交接最近可见文本（合计约 24000 字符，单条最多 4000 字符），不复制原始工具输出、历史附件和内部推理。恢复线程失败会显示错误，不会换引擎重试。新自动化的执行状态来自对应轮次的结束回执；这表示模型执行结束，实际业务操作仍需核对结果。
 
 ## 安全与隐私设计
 

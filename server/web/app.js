@@ -973,7 +973,11 @@
   }
 
   function activeModel() {
-    return currentSession()?.model || state.draftModel;
+    const session = currentSession();
+    if (!session) return state.draftModel;
+    if (session.model?.id) return session.model;
+    // 历史未选模型的会话属于原默认引擎，不继承另一份新对话草稿的选择。
+    return { providerID: "", id: "" };
   }
 
   function findNode(id) {
@@ -1011,12 +1015,13 @@
     return `${Math.floor(days / 365)}y`;
   }
 
-  const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
-  const EFFORT_LABELS = { low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
+  const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+  const EFFORT_LABELS = { low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高", ultra: "Ultra", persistent: "持续" };
 
   function parseModelVariant(m) {
     const id = String(m?.id || "");
     const name = String(m?.name || id);
+    if (m.effort) return { key: id, baseName: name.replace(/\s*\([^()]+\)$/, ""), effort: m.effort };
     const idMatch = id.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
     if (idMatch) {
       const effort = idMatch[2].toLowerCase();
@@ -1053,6 +1058,7 @@
         name: m.name,
         free: Boolean(m.free),
         effort: parsed.effort,
+        isDefault: !!m.defaultEffort,
       });
     }
     for (const fam of order) {
@@ -1074,13 +1080,16 @@
       const v = fam.variants.find((x) => x.id === mid && (!pid || x.providerID === pid));
       if (v) return { family: fam, variant: v, effort: v.effort || "" };
     }
+    if (mid) return { family: null, variant: null, effort: "" };
     const firstFam = families[0];
-    const firstVar = firstFam.variants[0] || null;
+    const firstVar = firstFam.variants.find((v) => v.isDefault || v.id === state.models[0].id);
     return { family: firstFam, variant: firstVar, effort: firstVar?.effort || "" };
   }
 
   function pickVariantForFamily(fam, preferredEffort) {
     if (!fam || !fam.variants.length) return null;
+    const configured = fam.variants.find((v) => v.isDefault);
+    if (configured) return configured;
     if (preferredEffort) {
       const exact = fam.variants.find((v) => v.effort === preferredEffort);
       if (exact) return exact;
@@ -2376,7 +2385,7 @@
       if (!b5) return "";
       return `${shortGroupName(g.name)} ${b5.remainingPercent}%`;
     }).filter(Boolean);
-    const summary = parts.join(" · ") || "点击查看";
+    const summary = "AGY · " + (parts.join(" · ") || "点击查看");
     if (pillText) pillText.textContent = summary;
     if (menuBar) {
       menuBar.innerHTML = `<span>当前可用额度：${esc(summary)}</span><span>详情 ›</span>`;
@@ -3181,6 +3190,7 @@
       const tp = m.parts.find((p) => p.type === "tool" && p.toolId === d.id);
       if (tp && d.metadata && Array.isArray(d.metadata.toolCalls)) {
         tp.subTools = d.metadata.toolCalls.map((t) => t.tool).filter(Boolean);
+          if (tp.subTools.length === 1) tp.toolName = tp.subTools[0];
       }
     } else if (ev.type === "session.tool.success" || ev.type === "session.tool.error") {
       const tp = m.parts.find((p) => p.type === "tool" && p.toolId === d.id);
@@ -3684,7 +3694,7 @@
     $("model-list").innerHTML = families.map((f) => {
       const act = activeFam && activeFam.key === f.key ? "active" : "";
       const hasEfforts = f.variants.some((v) => Boolean(v.effort));
-      const badge = hasEfforts ? `${f.variants.length} 档思考` : "协同固定";
+      const badge = f.providerID === "codex" ? "CLI 试用" : (hasEfforts ? `${f.variants.length} 档思考` : "协同固定");
       return `
         <div class="menu-item ${act}" data-pick-family="${esc(f.key)}">
           <span>${esc(f.name)}</span>
@@ -4729,8 +4739,9 @@
     if (!famItem) return;
     const fam = getModelFamilies().find((f) => f.key === famItem.dataset.pickFamily);
     if (!fam) return;
-    const { effort: curEffort } = findModelFamilyAndEffort(activeModel());
-    const chosen = pickVariantForFamily(fam, curEffort);
+    const current = findModelFamilyAndEffort(activeModel());
+    const chosen = fam && fam.key === current.family?.key
+      ? current.variant : pickVariantForFamily(fam, current.effort);
     if (!chosen) return;
     closeMenus();
     await updateContextBinding({ model: { providerID: chosen.providerID, id: chosen.id } });

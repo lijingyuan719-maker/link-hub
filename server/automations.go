@@ -23,7 +23,7 @@ import (
 type AutomationRun struct {
 	ID         string `json:"id"`
 	Trigger    string `json:"trigger"` // schedule | manual
-	Status     string `json:"status"`  // running | ok | error
+	Status     string `json:"status"`  // running | ok | error | dispatched
 	SessionID  string `json:"sessionId,omitempty"`
 	StartedAt  int64  `json:"startedAt"`
 	FinishedAt int64  `json:"finishedAt,omitempty"`
@@ -179,7 +179,13 @@ func (m *AutomationManager) load() error {
 		// 服务重启时，若存在遗留的 running 标记，恢复为明确状态
 		if t.LastStatus == "running" {
 			t.LastStatus = "error"
-			t.LastError = "服务重启中断了上次派发"
+			t.LastError = "服务重启前未收到本轮终态，请核对会话结果"
+			for i := range t.RecentRuns {
+				r := &t.RecentRuns[i]
+				if r.Status == "running" {
+					r.Status, r.Error, r.FinishedAt = "error", t.LastError, now.UnixMilli()
+				}
+			}
 			dirty = true
 		}
 		if t.Enabled {
@@ -924,7 +930,12 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	}
 	m.mu.Unlock()
 
+	var completion <-chan error
 	defer func() {
+		if completion != nil {
+			go m.awaitRun(id, runID, completion)
+			return
+		}
 		m.mu.Lock()
 		delete(m.running, id)
 		m.mu.Unlock()
@@ -1042,11 +1053,13 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 
 	// 1. 准备或复用目标会话
 	if snap.SessionMode == "reuse_session" && snap.SessionID != "" {
-		if _, err := m.brain.GetSession(runCtx, snap.SessionID); err == nil {
+		if _, err := m.brain.GetSession(runCtx, snap.SessionID); err != nil {
+			runErr = fmt.Errorf("复用指定会话失败: %w", err)
+		} else {
 			targetSessionID = snap.SessionID
 		}
 	}
-	if targetSessionID == "" {
+	if targetSessionID == "" && runErr == nil {
 		// 激活中的自动化由前端侧边栏实时展示时钟状态图标，不再向会话标题硬编码「⏰ 」前缀
 		title := snap.Name
 		if snap.SessionMode != "reuse_session" {
@@ -1082,7 +1095,16 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 			"[云端自动化任务：%s (ID: %s) | %s | %s]\n%s\n\n%s%s",
 			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), metaLine, precheckPrefix, snap.Prompt,
 		)
-		if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
+		if starter, ok := m.brain.(turnStarter); ok {
+			receipt, err := starter.startTurn(runCtx, targetSessionID, turnRequest{
+				text: wrappedPrompt, model: snap.Model, background: true,
+			})
+			if err != nil {
+				runErr = fmt.Errorf("派发自动化指令失败: %w", err)
+			} else {
+				completion = receipt.done
+			}
+		} else if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
 			runErr = fmt.Errorf("派发自动化指令失败: %w", err)
 		}
 	}
@@ -1091,7 +1113,7 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	runRec := AutomationRun{
 		ID:         runID,
 		Trigger:    trigger,
-		Status:     "ok",
+		Status:     "dispatched",
 		SessionID:  targetSessionID,
 		StartedAt:  now.UnixMilli(),
 		FinishedAt: finishedAt,
@@ -1099,6 +1121,8 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	if runErr != nil {
 		runRec.Status = "error"
 		runRec.Error = runErr.Error()
+	} else if completion != nil {
+		runRec.Status, runRec.FinishedAt = "running", 0
 	}
 
 	// 3. 回写状态与最近 10 条执行历史
@@ -1150,6 +1174,36 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	}
 	log.Printf("云端自动化任务已触发: %s (%s) -> 会话 %s", snap.Name, trigger, targetSessionID)
 	return targetSessionID, outTask, nil
+}
+
+// awaitRun 仅接受本次派发对应的执行回执，避免主会话后续消息或并发任务串单。
+func (m *AutomationManager) awaitRun(id, runID string, completion <-chan error) {
+	err, ok := <-completion
+	if !ok {
+		err = errors.New("执行通道关闭，未收到本轮终态")
+	}
+	m.mu.Lock()
+	delete(m.running, id)
+	t := m.tasks[id]
+	if t == nil || len(t.RecentRuns) == 0 || t.RecentRuns[0].ID != runID {
+		m.mu.Unlock()
+		return
+	}
+	r := &t.RecentRuns[0]
+	r.FinishedAt = m.nowFn().UnixMilli()
+	r.Status = "ok"
+	if err != nil {
+		r.Status, r.Error = "error", err.Error()
+		if errors.Is(err, context.Canceled) {
+			r.Error = "本轮执行已中断"
+		}
+	}
+	t.LastStatus, t.LastError, t.UpdatedAt = r.Status, r.Error, r.FinishedAt
+	if err := m.saveLocked(); err != nil {
+		log.Printf("自动化 %s 执行终态保存失败: %v", id, err)
+	}
+	m.mu.Unlock()
+	m.notifyChanged("finished", id)
 }
 
 // ResolveOriginSessionID 根据某次自动化执行产生的子会话 ID，反查派发该自动化任务的主会话 ID

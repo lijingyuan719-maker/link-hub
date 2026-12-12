@@ -5,25 +5,25 @@ import (
 	"io"
 )
 
-// HubSession 表示前端展示的统一会话对象（实际历史仍保存在底层大脑中，不存副本）
+// HubSession 表示前端展示的统一会话，CLI 的原生线程与这一层的 ID 分开维护。
 type HubSession struct {
-	ID         string         `json:"id"`
-	Title      string         `json:"title"`
-	CreatedAt     int64          `json:"createdAt"`
-	UpdatedAt     int64          `json:"updatedAt"`
-	Busy          bool           `json:"busy"`
-	BusyStartedAt int64          `json:"busyStartedAt,omitempty"`
-	Archived      bool           `json:"archived,omitempty"`
-	ArchivedAt    int64          `json:"archivedAt,omitempty"`
-	Hidden        bool           `json:"hidden,omitempty"` // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
-	ForkedFrom    string         `json:"forkedFrom,omitempty"`
-	Outcome       string         `json:"outcome,omitempty"`
+	ID             string         `json:"id"`
+	Title          string         `json:"title"`
+	CreatedAt      int64          `json:"createdAt"`
+	UpdatedAt      int64          `json:"updatedAt"`
+	Busy           bool           `json:"busy"`
+	BusyStartedAt  int64          `json:"busyStartedAt,omitempty"`
+	Archived       bool           `json:"archived,omitempty"`
+	ArchivedAt     int64          `json:"archivedAt,omitempty"`
+	Hidden         bool           `json:"hidden,omitempty"` // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
+	ForkedFrom     string         `json:"forkedFrom,omitempty"`
+	Outcome        string         `json:"outcome,omitempty"`
 	NodeID         string         `json:"nodeId"`
 	ProjectDir     string         `json:"projectDir"`
 	HomeNodeID     string         `json:"homeNodeId,omitempty"`     // 左侧目录树固定归属机器（切换工作机器时保持不变）
 	HomeProjectDir string         `json:"homeProjectDir,omitempty"` // 左侧目录树固定归属项目目录（切换工作目录时保持不变）
 	Model          *ModelRef      `json:"model,omitempty"`
-	Metadata   map[string]any `json:"metadata,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
 }
 
 // ModelRef 表示模型标识
@@ -57,10 +57,12 @@ type HubMessage struct {
 
 // HubModel 表示可供用户选择的模型
 type HubModel struct {
-	ProviderID string `json:"providerID"`
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Free       bool   `json:"free"`
+	ProviderID    string `json:"providerID"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Free          bool   `json:"free"`
+	Effort        string `json:"effort,omitempty"`
+	DefaultEffort bool   `json:"defaultEffort,omitempty"`
 }
 
 // AgentAdapter 定义云端大脑适配器接口；未来更换 Codex / Antigravity 时仅替换此接口实现

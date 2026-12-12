@@ -156,8 +156,10 @@ def build_common_payload(args) -> dict:
         payload["precheckCmd"] = args.precheck.strip()
     if args.precheck_timeout:
         payload["precheckTimeoutSec"] = args.precheck_timeout
+    if args.provider and not args.model.strip():
+        raise ValueError("指定 --provider 时请同时指定 --model")
     if args.model:
-        payload["model"] = {"providerID": "agy", "id": args.model.strip()}
+        payload["model"] = {"providerID": args.provider or "agy", "id": args.model.strip()}
     return payload
 
 
@@ -176,7 +178,8 @@ def add_common_create_args(p: argparse.ArgumentParser):
         choices=["new_session", "reuse_session"],
         help="未传 --session 时的会话策略，默认 new_session",
     )
-    p.add_argument("--model", default="", help="可选指定模型 ID")
+    p.add_argument("--provider", choices=["agy", "codex"], help="指定模型所属引擎，旧命令默认 agy")
+    p.add_argument("--model", default="", help="指定 Link 模型 ID，例如 --provider codex --model gpt-6.3-astra@low")
     p.add_argument("--json", action="store_true", help="以原始 JSON 输出结果")
 
 
