@@ -156,6 +156,7 @@ def cmd_add(args, cli: HubClient):
         "tags": parse_tags(args.tags or ""),
         "source": args.source or "AI 对话",
         "sessionId": args.session or "",
+        "originSessionId": args.origin_session or "",
     }
     res = cli._req("POST", "/hub/api/todos", payload)
     if args.json:
@@ -174,6 +175,7 @@ def cmd_notify(args, cli: HubClient):
         "tags": parse_tags(args.tags or ""),
         "source": args.source or "自动化通知",
         "sessionId": args.session or "",
+        "originSessionId": args.origin_session or "",
     }
     res = cli._req("POST", "/hub/api/todos", payload)
     if args.json:
@@ -276,6 +278,7 @@ def main() -> int:
     p_add.add_argument("--tags", default="", help="标签（逗号分隔）")
     p_add.add_argument("--source", default="AI 对话", help="来源描述")
     p_add.add_argument("--session", default="", help="关联会话 ID")
+    p_add.add_argument("--origin-session", default="", help="派发来源会话 ID（自动化场景使用）")
     p_add.add_argument("--json", action="store_true")
 
     p_notify = sub.add_parser("notify", help="写入一条重要通知提醒（默认未读并点亮角标）")
@@ -285,6 +288,7 @@ def main() -> int:
     p_notify.add_argument("--tags", default="", help="标签（逗号分隔）")
     p_notify.add_argument("--source", default="自动化通知", help="来源描述")
     p_notify.add_argument("--session", default="", help="关联会话 ID")
+    p_notify.add_argument("--origin-session", default="", help="派发来源会话 ID（自动化场景使用）")
     p_notify.add_argument("--json", action="store_true")
 
     p_start = sub.add_parser("start", help="将待办标为处理中")

@@ -89,3 +89,30 @@ func TestTodoManager_CRUDNoticeConvertAndPersistence(t *testing.T) {
 		t.Fatalf("删除不存在事项应返回错误")
 	}
 }
+
+func TestTodoManager_OriginSessionInheritance(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "hub-todos.json")
+	mgr, err := NewTodoManager(storePath, nil)
+	if err != nil {
+		t.Fatalf("NewTodoManager failed: %v", err)
+	}
+	nt, _, err := mgr.Create(TodoInput{
+		Kind:            strPtr("notice"),
+		Title:           strPtr("巡检告警"),
+		SessionID:       strPtr("agy_auto_run_1"),
+		OriginSessionID: strPtr("agy_main_hq"),
+	})
+	if err != nil {
+		t.Fatalf("Create notice failed: %v", err)
+	}
+	if nt.SessionID != "agy_auto_run_1" || nt.OriginSessionID != "agy_main_hq" {
+		t.Fatalf("会话关联字段未保存: %+v", nt)
+	}
+	conv, _, err := mgr.ConvertNoticeToTodo(nt.ID)
+	if err != nil {
+		t.Fatalf("ConvertNoticeToTodo failed: %v", err)
+	}
+	if conv.SessionID != "agy_auto_run_1" || conv.OriginSessionID != "agy_main_hq" {
+		t.Fatalf("通知转待办未继承会话关联: %+v", conv)
+	}
+}

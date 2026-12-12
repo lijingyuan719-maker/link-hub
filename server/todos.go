@@ -25,9 +25,10 @@ type TodoItem struct {
 	Read        bool     `json:"read"`               // 通知是否已读（todo 默认 true）
 	DueAt       string   `json:"dueAt,omitempty"`    // 可选截止时间描述
 	Tags        []string `json:"tags,omitempty"`     // 标签列表
-	Source      string   `json:"source,omitempty"`   // 来源：手动添加 / AI 对话 / 自动化任务名
-	SessionID   string   `json:"sessionId,omitempty"` // 关联来源会话 ID（便于前端一键跳转回原对话）
-	Note        string   `json:"note,omitempty"`     // 处理进展或结单备注
+	Source          string   `json:"source,omitempty"`          // 来源：手动添加 / AI 对话 / 自动化任务名
+	SessionID       string   `json:"sessionId,omitempty"`       // 关联执行/产出会话 ID（便于前端一键跳转回原对话继续）
+	OriginSessionID string   `json:"originSessionId,omitempty"` // 派发该自动化任务的父会话 ID（便于跳回派发上下文）
+	Note            string   `json:"note,omitempty"`            // 处理进展或结单备注
 	CreatedAt   int64    `json:"createdAt"`
 	UpdatedAt   int64    `json:"updatedAt"`
 	CompletedAt int64    `json:"completedAt,omitempty"`
@@ -44,9 +45,10 @@ type TodoInput struct {
 	DueAt     *string  `json:"dueAt,omitempty"`
 	Tags      []string `json:"tags,omitempty"`
 	HasTags   bool     `json:"-"`
-	Source    *string  `json:"source,omitempty"`
-	SessionID *string  `json:"sessionId,omitempty"`
-	Note      *string  `json:"note,omitempty"`
+	Source          *string  `json:"source,omitempty"`
+	SessionID       *string  `json:"sessionId,omitempty"`
+	OriginSessionID *string  `json:"originSessionId,omitempty"`
+	Note            *string  `json:"note,omitempty"`
 }
 
 // TodoSummary 汇总当前待办与未读通知数量，用于侧边栏实时角标
@@ -413,6 +415,9 @@ func (m *TodoManager) Create(in TodoInput) (*TodoItem, TodoSummary, error) {
 	if in.SessionID != nil {
 		item.SessionID = strings.TrimSpace(*in.SessionID)
 	}
+	if in.OriginSessionID != nil {
+		item.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
+	}
 	if in.Note != nil {
 		item.Note = strings.TrimSpace(*in.Note)
 	}
@@ -496,6 +501,9 @@ func (m *TodoManager) Update(id string, in TodoInput) (*TodoItem, TodoSummary, e
 	if in.SessionID != nil {
 		it.SessionID = strings.TrimSpace(*in.SessionID)
 	}
+	if in.OriginSessionID != nil {
+		it.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
+	}
 	if in.Note != nil {
 		it.Note = strings.TrimSpace(*in.Note)
 	}
@@ -539,8 +547,9 @@ func (m *TodoManager) ConvertNoticeToTodo(id string) (*TodoItem, TodoSummary, er
 		Status:    "open",
 		Read:      true,
 		Tags:      append([]string(nil), src.Tags...),
-		Source:    src.Source,
-		SessionID: src.SessionID,
+		Source:          src.Source,
+		SessionID:       src.SessionID,
+		OriginSessionID: src.OriginSessionID,
 		CreatedAt: now,
 		UpdatedAt: now,
 	}

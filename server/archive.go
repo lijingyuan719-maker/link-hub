@@ -223,7 +223,13 @@ func (a *ChatArchive) SyncSession(ctx context.Context, brain AgentAdapter, sessi
 		return err
 	}
 	content := formatSessionMarkdown(sess, msgs)
-	target := a.archivePath(sess.NodeID, sess.ProjectDir, sess.ID)
+	archNode := sess.HomeNodeID
+	archDir := sess.HomeProjectDir
+	if archNode == "" {
+		archNode = sess.NodeID
+		archDir = sess.ProjectDir
+	}
+	target := a.archivePath(archNode, archDir, sess.ID)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()

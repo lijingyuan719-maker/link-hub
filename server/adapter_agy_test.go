@@ -285,3 +285,49 @@ func TestAGYAdapter_HiddenSessionPersistence(t *testing.T) {
 		t.Fatalf("SetSessionHidden(false) 未生效")
 	}
 }
+
+func TestAGYAdapter_HomeLocationPinnedWhenSwitchingMachine(t *testing.T) {
+	dir := t.TempDir()
+	nm := NewNodeManager(dir+"/nodes.json", dir+"/favs.json", dir)
+	a := NewAGYAdapter("/bin/false", dir, "", dir, nm)
+
+	// 1. 新建会话自动锚定 HomeNodeID / HomeProjectDir
+	s, err := a.CreateSession(context.Background(), "总控主会话", "cloud", "/opt/remote-agent-hub/workspace", nil)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	if s.HomeNodeID != "cloud" || s.HomeProjectDir != "/opt/remote-agent-hub/workspace" {
+		t.Fatalf("新建会话未初始化 Home 归属: %+v", s)
+	}
+
+	// 2. 切换工作机器到 mac 及不同项目目录，左侧 Home 归属必须纹丝不动
+	newNode := "mac"
+	newDir := "/Users/lijingyuan/project/misc"
+	if err := a.UpdateSession(context.Background(), s.ID, nil, &newNode, &newDir, nil); err != nil {
+		t.Fatalf("UpdateSession failed: %v", err)
+	}
+	got, _ := a.GetSession(context.Background(), s.ID)
+	if got.NodeID != "mac" || got.ProjectDir != newDir {
+		t.Fatalf("当前工作上下文未更新: %+v", got)
+	}
+	if got.HomeNodeID != "cloud" || got.HomeProjectDir != "/opt/remote-agent-hub/workspace" {
+		t.Fatalf("切换工作机器后 Home 归属被篡改: %+v", got)
+	}
+
+	// 3. 兼容老会话（磁盘上没有 HomeNodeID）：首次切换机器时应自动冻结原位置
+	a.mu.Lock()
+	a.sessions[s.ID].HomeNodeID = ""
+	a.sessions[s.ID].HomeProjectDir = ""
+	a.sessions[s.ID].NodeID = "cloud"
+	a.sessions[s.ID].ProjectDir = "/opt/old"
+	a.mu.Unlock()
+	winNode := "win"
+	winDir := `C:\work`
+	if err := a.UpdateSession(context.Background(), s.ID, nil, &winNode, &winDir, nil); err != nil {
+		t.Fatalf("UpdateSession legacy failed: %v", err)
+	}
+	got2, _ := a.GetSession(context.Background(), s.ID)
+	if got2.HomeNodeID != "cloud" || got2.HomeProjectDir != "/opt/old" {
+		t.Fatalf("老会话首次切换机器未冻结原 Home 归属: %+v", got2)
+	}
+}

@@ -220,8 +220,13 @@
       const dueHtml = it.dueAt ? `<span class="todo-meta-chip due">截止 ${esc(it.dueAt)}</span>` : "";
       const srcHtml = it.source ? `<span class="todo-meta-chip">${esc(it.source)}</span>` : "";
       const timeHtml = `<span class="todo-time">${esc(formatTs(it.status === "done" && it.completedAt ? it.completedAt : (it.updatedAt || it.createdAt)))}</span>`;
-      const jumpBtn = it.sessionId
-        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(it.sessionId)}">原对话</button>`
+      const primarySid = it.sessionId || it.originSessionId || "";
+      const originSid = (it.originSessionId && it.originSessionId !== it.sessionId) ? it.originSessionId : "";
+      const jumpBtn = primarySid
+        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}" title="切回产生该条目的对话上下文继续">${it.sessionId ? "原对话" : "派发对话"}</button>`
+        : "";
+      const originBtn = originSid
+        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(originSid)}" title="切回派出该自动化任务的来源对话">派发对话</button>`
         : "";
 
       if (it.kind === "notice") {
@@ -242,6 +247,7 @@
               <button type="button" class="todo-op-btn" data-todo-action="convert">转待办</button>
               <button type="button" class="todo-op-btn" data-todo-action="ask-ai">让 AI 处理</button>
               ${jumpBtn}
+              ${originBtn}
               <button type="button" class="todo-op-btn danger" data-todo-action="delete">删除</button>
             </div>
           </div>
@@ -269,6 +275,7 @@
             ${!isDone ? `<button type="button" class="todo-op-btn primary" data-todo-action="ask-ai">交给 AI</button>` : ""}
             ${!isDone && !isDoing ? `<button type="button" class="todo-op-btn" data-todo-action="start">开始</button>` : ""}
             ${jumpBtn}
+            ${originBtn}
             <button type="button" class="todo-op-btn" data-todo-action="edit">编辑</button>
             <button type="button" class="todo-op-btn danger" data-todo-action="delete">删除</button>
           </div>
@@ -445,9 +452,15 @@
     }
     if (action === "jump") {
       const sid = btnEl?.dataset?.sessionId;
-      if (sid && bridge()?.selectSession) {
+      const openFn = bridge()?.openSessionById || bridge()?.selectSession;
+      if (sid && openFn) {
         closeModal();
-        await bridge().selectSession(sid);
+        try {
+          await openFn(sid);
+          bridge()?.focusComposer?.();
+        } catch (err) {
+          toast(err?.message || "无法打开该对话（可能已被删除）", "error");
+        }
       }
       return;
     }
@@ -503,9 +516,26 @@
           : `处理过程中可先用 link-todo start ${item.id} 标为处理中，完成后用 link-todo done ${item.id} --note "<结果摘要>" 结单。`;
         const prompt = `请帮我处理${prefix}《${item.title}》${duePart}${detailPart}。${finishHint}`;
         closeModal();
+        // 优先切回该条目关联的原对话（或派发该自动化的来源对话），让 AI 沿着已有上下文继续处理
+        const targetSid = item.sessionId || item.originSessionId || "";
+        const openFn = bridge()?.openSessionById || bridge()?.selectSession;
+        let switchedToOrigin = false;
+        if (targetSid && openFn && bridge()?.getCurrentSessionId?.() !== targetSid) {
+          try {
+            await openFn(targetSid);
+            switchedToOrigin = true;
+          } catch {
+            // 原会话已不存在时留在当前对话继续，不阻断用户操作
+          }
+        }
         if (bridge()?.fillComposerAndSend) {
           await bridge().fillComposerAndSend(prompt, false);
-          toast("已将处理指令填入输入框，按回车即可让 AI 开始处理", "info");
+          toast(
+            switchedToOrigin
+              ? "已切回原对话并填入指令，按回车即可沿原上下文继续处理"
+              : "已将处理指令填入输入框，按回车即可让 AI 开始处理",
+            "info"
+          );
         }
       }
     } catch (err) {

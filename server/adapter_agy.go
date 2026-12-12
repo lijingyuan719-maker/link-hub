@@ -344,14 +344,16 @@ func (a *AGYAdapter) createSessionInternal(ctx context.Context, title, nodeID, p
 	now := time.Now().UnixMilli()
 	rec := &agySessionRecord{
 		HubSession: HubSession{
-			ID:         newSessionID(),
-			Title:      title,
-			CreatedAt:  now,
-			UpdatedAt:  now,
-			Hidden:     hidden,
-			NodeID:     nodeID,
-			ProjectDir: projectDir,
-			Model:      model,
+			ID:             newSessionID(),
+			Title:          title,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Hidden:         hidden,
+			NodeID:         nodeID,
+			ProjectDir:     projectDir,
+			HomeNodeID:     nodeID,
+			HomeProjectDir: projectDir,
+			Model:          model,
 		},
 		Messages: []HubMessage{},
 	}
@@ -412,6 +414,16 @@ func (a *AGYAdapter) UpdateSession(ctx context.Context, id string, title *string
 	}
 	if title != nil && strings.TrimSpace(*title) != "" {
 		rec.Title = strings.TrimSpace(*title)
+	}
+	// 切换运行机器或工作目录前，若历史会话尚未记录左侧固定归属，则先冻结原归属位置，避免对话在左侧目录树跳槽
+	if (nodeID != nil && *nodeID != "") || projectDir != nil {
+		if rec.HomeNodeID == "" {
+			rec.HomeNodeID = rec.NodeID
+			if rec.HomeNodeID == "" {
+				rec.HomeNodeID = "mac"
+			}
+			rec.HomeProjectDir = rec.ProjectDir
+		}
 	}
 	if nodeID != nil && *nodeID != "" {
 		rec.NodeID = *nodeID
@@ -755,14 +767,22 @@ func (a *AGYAdapter) ForkSession(ctx context.Context, srcID, upToMessageID strin
 		baseTitle = "分叉对话"
 	}
 	now := time.Now().UnixMilli()
+	homeNode := src.HomeNodeID
+	homeDir := src.HomeProjectDir
+	if homeNode == "" {
+		homeNode = src.NodeID
+		homeDir = src.ProjectDir
+	}
 	newRec := &agySessionRecord{
 		HubSession: HubSession{
-			ID:         newSessionID(),
-			Title:      "⑂ " + baseTitle,
-			CreatedAt:  now,
-			UpdatedAt:  now,
-			NodeID:     src.NodeID,
-			ProjectDir: src.ProjectDir,
+			ID:             newSessionID(),
+			Title:          "⑂ " + baseTitle,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			NodeID:         src.NodeID,
+			ProjectDir:     src.ProjectDir,
+			HomeNodeID:     homeNode,
+			HomeProjectDir: homeDir,
 			Model:      modelCopy,
 			ForkedFrom: src.ID,
 		},

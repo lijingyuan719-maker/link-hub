@@ -962,6 +962,16 @@
     return s ? (s.projectDir || "") : state.draftProjectDir;
   }
 
+  // 会话在左侧目录树里的固定归属位置（切换顶部工作机器/目录时保持不变）
+  function sessionHomeNode(s) {
+    return (s && (s.homeNodeId || s.nodeId)) || "mac";
+  }
+
+  function sessionHomeDir(s) {
+    if (!s) return "";
+    return s.homeNodeId ? (s.homeProjectDir || "") : (s.projectDir || "");
+  }
+
   function activeModel() {
     return currentSession()?.model || state.draftModel;
   }
@@ -1313,8 +1323,8 @@
       state.showArchived = true;
       return;
     }
-    const nodeId = s.nodeId || "mac";
-    const projKey = `proj:${nodeId}|${s.projectDir || ""}`;
+    const nodeId = sessionHomeNode(s);
+    const projKey = `proj:${nodeId}|${sessionHomeDir(s)}`;
     state.collapsedNodes.delete(`node:${nodeId}`);
     state.expandedProjs.keys.add(projKey);
     state.expandedProjs.init = true;
@@ -1386,14 +1396,14 @@
 
     const baseOrder = ["mac", "win", "cloud"];
     const nodeSet = new Set(baseOrder);
-    activeSessions.forEach((s) => nodeSet.add(s.nodeId || "mac"));
+    activeSessions.forEach((s) => nodeSet.add(sessionHomeNode(s)));
     state.favorites.forEach((f) => nodeSet.add(f.nodeId || "mac"));
     const nodeIds = [...baseOrder, ...[...nodeSet].filter((id) => !baseOrder.includes(id))];
 
     const sections = [];
     let autoExpandedAny = false;
     for (const nodeId of nodeIds) {
-      const nodeSessions = activeSessions.filter((s) => (s.nodeId || "mac") === nodeId);
+      const nodeSessions = activeSessions.filter((s) => sessionHomeNode(s) === nodeId);
       const nodeFavs = state.favorites.filter((f) => (f.nodeId || "mac") === nodeId);
       if (!kw && nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
         continue;
@@ -1421,7 +1431,7 @@
         g.isFav = true;
       }
       for (const s of nodeSessions) {
-        const g = ensureProj(s.projectDir || "", "");
+        const g = ensureProj(sessionHomeDir(s), "");
         g.sessions.push(s);
         if ((s.updatedAt || 0) > g.latestAt) {
           g.latestAt = s.updatedAt || 0;
@@ -3709,6 +3719,11 @@
       });
       const sess = currentSession();
       if (sess) {
+        // 切换顶部工作机器或目录前先冻结原左侧归属位置，避免对话在左侧目录树发生漂移
+        if ((patch.nodeId !== undefined || patch.projectDir !== undefined) && !sess.homeNodeId) {
+          sess.homeNodeId = sess.nodeId || "mac";
+          sess.homeProjectDir = sess.projectDir || "";
+        }
         if (patch.nodeId !== undefined) sess.nodeId = patch.nodeId;
         if (patch.projectDir !== undefined) sess.projectDir = patch.projectDir;
         if (patch.model !== undefined) sess.model = patch.model;
@@ -4023,7 +4038,7 @@
       const targetDir = delProjBtn.dataset.delProjDir ?? "";
       const label = delProjBtn.dataset.delProjLabel || shortDir(targetDir) || "该项目";
       const matchingSessions = state.sessions.filter(
-        (s) => !s.archived && (s.nodeId || "mac") === targetNode && (s.projectDir || "") === targetDir
+        (s) => !s.archived && sessionHomeNode(s) === targetNode && sessionHomeDir(s) === targetDir
       );
       const matchingFavs = state.favorites.filter(
         (f) => (f.nodeId || "mac") === targetNode && (f.projectDir || "") === targetDir
@@ -5253,11 +5268,20 @@
     attachFiles: (files) => addAttachmentFiles(files),
     showToast: (msg, type) => showToast(msg, type),
     confirmDialog: (opts) => openDialogModal(opts),
+    getCurrentSessionId: () => state.currentSessionId,
     openSessionById: async (sessionId) => {
-      if (!sessionId) return;
-      closeDrawer();
+      if (!sessionId) return false;
+      closeMobileDrawer();
       await loadSessions();
       await selectSession(sessionId);
+      return state.currentSessionId === sessionId;
+    },
+    selectSession: async (sessionId) => {
+      if (!sessionId) return false;
+      closeMobileDrawer();
+      await loadSessions();
+      await selectSession(sessionId);
+      return state.currentSessionId === sessionId;
     },
     setActiveAutomationSessions: (map) => {
       state.activeAutomationBySession = map instanceof Map ? map : new Map();

@@ -926,7 +926,13 @@ func main() {
 				}
 				match := false
 				if req.ProjectDir != nil {
-					match = (req.NodeID == "" || s.NodeID == req.NodeID) && s.ProjectDir == *req.ProjectDir
+					homeNode := s.HomeNodeID
+					homeDir := s.HomeProjectDir
+					if homeNode == "" {
+						homeNode = s.NodeID
+						homeDir = s.ProjectDir
+					}
+					match = (req.NodeID == "" || homeNode == req.NodeID) && homeDir == *req.ProjectDir
 				} else if req.OlderThanDays > 0 {
 					match = s.UpdatedAt > 0 && s.UpdatedAt < cutoff
 				}

@@ -43,9 +43,10 @@ type AutomationTask struct {
 	IntervalMins  int             `json:"intervalMins,omitempty"` // >= 5 分钟
 	RunAt         int64           `json:"runAt,omitempty"`        // 单次触发 Unix 毫秒
 	CronExpr      string          `json:"cronExpr,omitempty"`     // 标准 5 段 Cron：分 时 日 月 周
-	SessionMode   string          `json:"sessionMode"`            // new_session | reuse_session
-	SessionID     string          `json:"sessionId,omitempty"`    // reuse_session 绑定的固定会话 ID
-	LastSessionID string          `json:"lastSessionId,omitempty"`
+	SessionMode     string          `json:"sessionMode"`               // new_session | reuse_session
+	SessionID       string          `json:"sessionId,omitempty"`       // reuse_session 绑定的固定会话 ID
+	OriginSessionID string          `json:"originSessionId,omitempty"` // 派发/创建该自动化的来源会话 ID（用于待办与通知一键回到派发上下文）
+	LastSessionID   string          `json:"lastSessionId,omitempty"`
 	LastRunAt     int64           `json:"lastRunAt,omitempty"`
 	LastStatus    string          `json:"lastStatus,omitempty"` // running | ok | error
 	LastError     string          `json:"lastError,omitempty"`
@@ -72,8 +73,9 @@ type AutomationInput struct {
 	IntervalMins *int      `json:"intervalMins"`
 	RunAt        *int64    `json:"runAt"`
 	CronExpr     *string   `json:"cronExpr"`
-	SessionMode  *string   `json:"sessionMode"`
-	SessionID    *string   `json:"sessionId"`
+	SessionMode     *string   `json:"sessionMode"`
+	SessionID       *string   `json:"sessionId"`
+	OriginSessionID *string   `json:"originSessionId"`
 }
 
 type automationFileStore struct {
@@ -605,6 +607,9 @@ func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) 
 			t.SessionMode = "reuse_session"
 		}
 	}
+	if in.OriginSessionID != nil {
+		t.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
+	}
 	if t.SessionMode == "new_session" {
 		t.SessionID = ""
 	}
@@ -688,6 +693,9 @@ func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTa
 		if cand.SessionID != "" && in.SessionMode == nil {
 			cand.SessionMode = "reuse_session"
 		}
+	}
+	if in.OriginSessionID != nil {
+		cand.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
 	}
 	if cand.SessionMode == "new_session" {
 		cand.SessionID = ""
@@ -931,9 +939,13 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		if trigger == "manual" {
 			triggerLabel = "手动立即运行"
 		}
+		metaLine := fmt.Sprintf("[执行会话 ID: %s]", targetSessionID)
+		if snap.OriginSessionID != "" {
+			metaLine = fmt.Sprintf("[执行会话 ID: %s | 派发来源会话 ID: %s]", targetSessionID, snap.OriginSessionID)
+		}
 		wrappedPrompt := fmt.Sprintf(
-			"[云端自动化任务：%s (ID: %s) | %s | %s]\n\n%s",
-			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), snap.Prompt,
+			"[云端自动化任务：%s (ID: %s) | %s | %s]\n%s\n\n%s",
+			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), metaLine, snap.Prompt,
 		)
 		if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
 			runErr = fmt.Errorf("派发自动化指令失败: %w", err)
