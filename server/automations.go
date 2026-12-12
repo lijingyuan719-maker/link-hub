@@ -1016,3 +1016,27 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	log.Printf("云端自动化任务已触发: %s (%s) -> 会话 %s", snap.Name, trigger, targetSessionID)
 	return targetSessionID, outTask, nil
 }
+
+// ResolveOriginSessionID 根据某次自动化执行产生的子会话 ID，反查派发该自动化任务的主会话 ID
+func (m *AutomationManager) ResolveOriginSessionID(runSessionID string) string {
+	sid := strings.TrimSpace(runSessionID)
+	if sid == "" {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tasks {
+		if t.OriginSessionID == "" {
+			continue
+		}
+		if t.LastSessionID == sid || t.SessionID == sid {
+			return t.OriginSessionID
+		}
+		for _, r := range t.RecentRuns {
+			if r.SessionID == sid {
+				return t.OriginSessionID
+			}
+		}
+	}
+	return ""
+}

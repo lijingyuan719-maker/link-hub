@@ -353,6 +353,15 @@ func TestAutomationManager_NewSessionCreatesHiddenSession(t *testing.T) {
 		t.Fatalf("new_session 自动化创建的会话应标记 Hidden=true，实际为 false")
 	}
 
+	// 验证可通过自动化子会话 ID 反查回派发主会话 ID
+	mainHQ := "agy_main_hq_001"
+	if _, err := mgr.Update(task.ID, AutomationInput{OriginSessionID: &mainHQ}); err != nil {
+		t.Fatalf("Update OriginSessionID failed: %v", err)
+	}
+	if gotOrigin := mgr.ResolveOriginSessionID(sid1); gotOrigin != mainHQ {
+		t.Fatalf("ResolveOriginSessionID(%s) = %q, want %q", sid1, gotOrigin, mainHQ)
+	}
+
 	// 2. reuse_session 复用用户已存在的可见会话时，应保持原会话可见（Hidden=false）
 	userSess, _ := brain.CreateSession(context.Background(), "我的主会话", "cloud", "/tmp", nil)
 	name2 := "复用主会话汇报"

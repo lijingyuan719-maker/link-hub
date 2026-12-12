@@ -554,6 +554,16 @@ func main() {
 		q := r.URL.Query()
 		unreadOnly := q.Get("unread") == "1" || strings.EqualFold(q.Get("unread"), "true")
 		items, summary := todos.List(q.Get("kind"), q.Get("status"), unreadOnly)
+		// 对由后台自动化子会话产出的条目，若尚未显式记录派发主会话，动态反查并补齐 OriginSessionID
+		if automations != nil {
+			for i := range items {
+				if items[i].OriginSessionID == "" && items[i].SessionID != "" {
+					if origin := automations.ResolveOriginSessionID(items[i].SessionID); origin != "" {
+						items[i].OriginSessionID = origin
+					}
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items":   items,
 			"summary": summary,
@@ -564,6 +574,13 @@ func main() {
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
 			return
+		}
+		// 若后台子会话写入待办/通知时未显式传 originSessionId，服务端自动反查其所属自动化的派发主会话
+		if automations != nil && (in.OriginSessionID == nil || strings.TrimSpace(*in.OriginSessionID) == "") &&
+			in.SessionID != nil && strings.TrimSpace(*in.SessionID) != "" {
+			if origin := automations.ResolveOriginSessionID(*in.SessionID); origin != "" {
+				in.OriginSessionID = &origin
+			}
 		}
 		item, summary, err := todos.Create(in)
 		if err != nil {

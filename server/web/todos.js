@@ -220,13 +220,14 @@
       const dueHtml = it.dueAt ? `<span class="todo-meta-chip due">截止 ${esc(it.dueAt)}</span>` : "";
       const srcHtml = it.source ? `<span class="todo-meta-chip">${esc(it.source)}</span>` : "";
       const timeHtml = `<span class="todo-time">${esc(formatTs(it.status === "done" && it.completedAt ? it.completedAt : (it.updatedAt || it.createdAt)))}</span>`;
-      const primarySid = it.sessionId || it.originSessionId || "";
-      const originSid = (it.originSessionId && it.originSessionId !== it.sessionId) ? it.originSessionId : "";
+      // 若该条目由后台自动化子会话产出且存在派发主会话，默认优先导向主会话，避免跳进左侧不可见的临时子会话
+      const primarySid = it.originSessionId || it.sessionId || "";
+      const subRunSid = (it.originSessionId && it.sessionId && it.sessionId !== it.originSessionId) ? it.sessionId : "";
       const jumpBtn = primarySid
-        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}" title="切回产生该条目的对话上下文继续">${it.sessionId ? "原对话" : "派发对话"}</button>`
+        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}" title="${it.originSessionId ? "切回派发该任务的主对话继续处理" : "切回产生该条目的原对话继续"}">${it.originSessionId ? "主对话" : "原对话"}</button>`
         : "";
-      const originBtn = originSid
-        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(originSid)}" title="切回派出该自动化任务的来源对话">派发对话</button>`
+      const originBtn = subRunSid
+        ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(subRunSid)}" title="查看本次后台自动化巡检的原始子会话记录">巡检记录</button>`
         : "";
 
       if (it.kind === "notice") {
@@ -516,8 +517,8 @@
           : `处理过程中可先用 link-todo start ${item.id} 标为处理中，完成后用 link-todo done ${item.id} --note "<结果摘要>" 结单。`;
         const prompt = `请帮我处理${prefix}《${item.title}》${duePart}${detailPart}。${finishHint}`;
         closeModal();
-        // 优先切回该条目关联的原对话（或派发该自动化的来源对话），让 AI 沿着已有上下文继续处理
-        const targetSid = item.sessionId || item.originSessionId || "";
+        // 若存在派发主会话则默认切回主会话处理，避免落入左侧看不见的临时巡检子会话；否则切回原对话
+        const targetSid = item.originSessionId || item.sessionId || "";
         const openFn = bridge()?.openSessionById || bridge()?.selectSession;
         let switchedToOrigin = false;
         if (targetSid && openFn && bridge()?.getCurrentSessionId?.() !== targetSid) {
@@ -532,7 +533,9 @@
           await bridge().fillComposerAndSend(prompt, false);
           toast(
             switchedToOrigin
-              ? "已切回原对话并填入指令，按回车即可沿原上下文继续处理"
+              ? (item.originSessionId
+                ? "已切回主对话并填入指令，按回车即可继续处理"
+                : "已切回原对话并填入指令，按回车即可沿原上下文继续处理")
               : "已将处理指令填入输入框，按回车即可让 AI 开始处理",
             "info"
           );
