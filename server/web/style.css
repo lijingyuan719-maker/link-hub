@@ -1104,6 +1104,7 @@ body.native-desktop .sidebar-head .new-chat-btn {
 .chat-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 24px 20px 28px;
 }
 .welcome-view {

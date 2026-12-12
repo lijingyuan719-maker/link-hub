@@ -1708,9 +1708,19 @@
     return { verb: rawName, target: "", dim: false };
   }
 
+  // 贴底判定阈值收紧到 24px，避免用户刚往上轻滚就被下一帧流式输出拉回底部
+  let lastChatScrollTop = 0;
+  let programmaticScroll = false;
+  let chatScrollTouchStartY = 0;
+
+  function distanceFromBottom(sc) {
+    if (!sc) return 0;
+    return sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+  }
+
   function isNearBottom(sc) {
     if (!sc) return true;
-    return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 96;
+    return distanceFromBottom(sc) <= 24;
   }
 
   function updateScrollBottomBtn() {
@@ -1718,7 +1728,7 @@
     const btn = $("scroll-bottom-btn");
     if (!sc || !btn) return;
     const hasChat = Boolean(state.currentSessionId && state.messages.length);
-    const farFromBottom = (sc.scrollHeight - sc.scrollTop - sc.clientHeight) > 160;
+    const farFromBottom = distanceFromBottom(sc) > 120;
     const show = hasChat && farFromBottom;
     btn.classList.toggle("visible", show);
     btn.setAttribute("aria-hidden", show ? "false" : "true");
@@ -1727,9 +1737,14 @@
   function scrollChatToBottom() {
     const sc = $("chat-scroll");
     if (!sc) return;
+    programmaticScroll = true;
     sc.scrollTop = sc.scrollHeight;
+    lastChatScrollTop = sc.scrollTop;
     state.autoScrollLocked = true;
     updateScrollBottomBtn();
+    requestAnimationFrame(() => {
+      programmaticScroll = false;
+    });
   }
 
   function scheduleRenderMessages(scrollMode = "auto", patchMsgId = null) {
@@ -2018,6 +2033,8 @@
     const bubble = lastRow.querySelector(".bubble-assistant");
     if (!bubble) return false;
 
+    const sc = $("chat-scroll");
+    const prevScrollTop = sc ? sc.scrollTop : 0;
     const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs, mIdx - 1, mIdx);
     const hScrolls = captureHorizontalScrolls(bubble);
     bubble.innerHTML = body;
@@ -2028,6 +2045,14 @@
     if (scrollMode === "force" || (scrollMode === "auto" && state.autoScrollLocked)) {
       scrollChatToBottom();
     } else {
+      if (sc && Math.abs(sc.scrollTop - prevScrollTop) > 1) {
+        programmaticScroll = true;
+        sc.scrollTop = prevScrollTop;
+        lastChatScrollTop = sc.scrollTop;
+        requestAnimationFrame(() => {
+          programmaticScroll = false;
+        });
+      }
       updateScrollBottomBtn();
     }
     updateSendButton();
@@ -2224,8 +2249,15 @@
 
     if (shouldKeepAuto) {
       scrollChatToBottom();
-    } else if (sc && scrollMode === "none") {
-      sc.scrollTop = prevScrollTop;
+    } else if (sc) {
+      if (Math.abs(sc.scrollTop - prevScrollTop) > 1) {
+        programmaticScroll = true;
+        sc.scrollTop = prevScrollTop;
+        lastChatScrollTop = sc.scrollTop;
+        requestAnimationFrame(() => {
+          programmaticScroll = false;
+        });
+      }
       updateScrollBottomBtn();
     } else {
       updateScrollBottomBtn();
@@ -3986,8 +4018,40 @@
 
   const chatScrollEl = $("chat-scroll");
   if (chatScrollEl) {
+    // 用户主动向上滚轮（看上文）立即解除自动贴底，绝不与高频流式帧抢滚轮
+    chatScrollEl.addEventListener("wheel", (e) => {
+      if (e.deltaY < 0) {
+        state.autoScrollLocked = false;
+        updateScrollBottomBtn();
+      }
+    }, { passive: true });
+    // 触屏设备手指下滑查看上文时同样立即解除自动贴底
+    chatScrollEl.addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length) {
+        chatScrollTouchStartY = e.touches[0].clientY;
+      }
+    }, { passive: true });
+    chatScrollEl.addEventListener("touchmove", (e) => {
+      if (e.touches && e.touches.length && (e.touches[0].clientY - chatScrollTouchStartY) > 6) {
+        state.autoScrollLocked = false;
+        updateScrollBottomBtn();
+      }
+    }, { passive: true });
     chatScrollEl.addEventListener("scroll", () => {
-      state.autoScrollLocked = isNearBottom(chatScrollEl);
+      const curTop = chatScrollEl.scrollTop;
+      if (programmaticScroll) {
+        lastChatScrollTop = curTop;
+        return;
+      }
+      // 拖动滚动条或按键向上移动时立刻解除锁定；只有滚回紧贴底部（<=24px）才重新跟随
+      if (curTop < lastChatScrollTop - 2) {
+        state.autoScrollLocked = false;
+      } else if (isNearBottom(chatScrollEl)) {
+        state.autoScrollLocked = true;
+      } else {
+        state.autoScrollLocked = false;
+      }
+      lastChatScrollTop = curTop;
       updateScrollBottomBtn();
     }, { passive: true });
   }
