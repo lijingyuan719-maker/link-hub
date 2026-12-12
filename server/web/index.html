@@ -91,12 +91,13 @@
       <div class="search-row">
         <div class="search-wrap">
           <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="session-search" type="search" class="search-input" placeholder="搜索历史对话" />
+          <input id="session-search" type="search" class="search-input" placeholder="搜索会话或项目" aria-label="搜索会话，空格组合关键词，上下键选择，回车打开" autocomplete="off" />
           <kbd id="search-kbd" class="search-kbd">⌘K</kbd>
         </div>
         <button id="batch-organize-btn" class="sidebar-tool-btn" type="button" title="批量 AI 重命名与一键归档整理">整理</button>
       </div>
 
+      <div id="session-views" class="session-views" role="group" aria-label="会话视图"></div>
       <div id="session-list" class="session-list"></div>
 
       <button id="quota-pill" class="quota-pill" type="button" title="查看 Antigravity 模型额度">
@@ -345,6 +346,11 @@
           </button>
         </div>
       </div>
+      <div class="task-search" id="auto-tools">
+        <input id="auto-search" class="search-input" type="search" placeholder="查找名称、指令、设备或项目" aria-label="查找自动化任务" />
+        <button type="button" id="auto-refresh" class="btn-ghost">刷新</button>
+      </div>
+      <div id="auto-error" class="task-error hidden" role="status"></div>
       <div id="auto-body" class="auto-body"></div>
       <div id="auto-foot" class="modal-foot hidden">
         <span id="auto-foot-hint" class="auto-foot-hint">北京时间 · 云端调度</span>
@@ -372,6 +378,11 @@
           </button>
         </div>
       </div>
+      <div class="task-search" id="todo-tools">
+        <input id="todo-search" class="search-input" type="search" placeholder="查找标题、内容、备注或标签" aria-label="查找当前分类中的事项" />
+        <button type="button" id="todo-refresh" class="btn-ghost">刷新</button>
+      </div>
+      <div id="todo-error" class="task-error hidden" role="status"></div>
       <div id="todo-body" class="todo-body"></div>
       <div id="todo-foot" class="modal-foot hidden">
         <span class="auto-foot-hint">通知新建后将自动同步发送邮件提醒</span>
@@ -472,7 +483,9 @@
       </div>
 
       <!-- 连接状态 / 权限引导卡片 -->
-      <div id="rdp-status-card" class="rdp-status-card">
+      <button id="rdp-resume" class="rdp-state-chip hidden" type="button">画面已暂停　▶ 恢复控制</button>
+      <div id="rdp-view-only" class="rdp-state-chip hidden" role="status">仅观看 · 目标电脑未授权辅助功能</div>
+      <div id="rdp-status-card" class="rdp-status-card" role="status" aria-live="polite">
         <div id="rdp-status-spinner" class="rdp-spinner"></div>
         <div id="rdp-status-title" class="rdp-status-title">正在建立远程桌面...</div>
         <div id="rdp-status-desc" class="rdp-status-desc">优先启用 DXGI + H.264 硬件流并尝试 P2P 直连</div>
@@ -530,6 +543,7 @@
 
         <span class="rdp-divider rdp-hide-xs"></span>
 
+        <button id="rdp-more-mobile" type="button" class="rdp-icon-btn" aria-label="更多远控操作" aria-expanded="false">•••</button>
         <div class="rdp-icon-group">
           <button id="rdp-audio-btn" class="rdp-icon-btn" type="button" title="开启/静音远端电脑声音回传" aria-label="远端音频">
             <svg class="rdp-ico-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>

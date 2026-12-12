@@ -40,8 +40,6 @@
     posY: null,
     nextSeq: 1,
     pollTimer: null,
-    wheelTimer: null,
-    wheelAccY: 0,
   };
 
   // 创建全局悬浮挂载层
@@ -82,6 +80,14 @@
   }
 
   function revokeBlob(w) {
+    // 标签或设备变更：失效旧截图、日志和已合并但尚未发出的滚轮操作。
+    clearTimeout(w.wheelTimer);
+    w.wheelTimer = null;
+    w.wheelAccY = 0;
+    if (bdTouchScroll?.w === w) bdTouchScroll = null;
+    w.inFlight = w.logRequest = w.pageRequest = null;
+    w.loading = false;
+    w.consoleText = w.networkText = w.error = "";
     if (w && w.blobUrl) {
       try { URL.revokeObjectURL(w.blobUrl); } catch {}
       w.blobUrl = "";
@@ -89,12 +95,14 @@
   }
 
   async function refreshPages(w, keepSelection = true) {
-    if (!w) return;
+    if (!dock.windows.includes(w)) return;
+    const request = w.pageRequest = Symbol();
     w.loading = true;
     w.error = "";
     renderDock();
     try {
       const r = await apiJson(`/hub/api/browser/pages?node=${encodeURIComponent(w.nodeId)}`);
+      if (request !== w.pageRequest) return;
       w.pages = Array.isArray(r.pages) ? r.pages : [];
       let chosen = null;
       if (keepSelection && w.pageId) {
@@ -109,6 +117,7 @@
           || w.pages[0]
           || null;
       }
+      if (w.pageId !== (chosen?.id || 0)) revokeBlob(w);
       if (chosen) {
         w.pageId = chosen.id;
         w.title = chosen.title || chosen.url || `标签 #${chosen.id}`;
@@ -125,6 +134,7 @@
         if (w.showDevTools) refreshDevTools(w);
       }
     } catch (err) {
+      if (request !== w.pageRequest) return;
       w.loading = false;
       w.error = err.message || "无法连接桌面 Chrome";
       renderDock();
@@ -132,8 +142,8 @@
   }
 
   async function refreshFrame(w) {
-    if (!w || !w.pageId || w.inFlight) return;
-    w.inFlight = true;
+    if (!dock.windows.includes(w) || !w.pageId || w.inFlight) return;
+    const request = w.inFlight = Symbol();
     try {
       const q = w.expanded ? 78 : 66;
       const res = await fetch(
@@ -145,7 +155,7 @@
         throw new Error(errData.error || `截图失败 (HTTP ${res.status})`);
       }
       const blob = await res.blob();
-      if (!dock.windows.includes(w)) return;
+      if (request !== w.inFlight) return;
       const nextUrl = URL.createObjectURL(blob);
       const prevUrl = w.blobUrl;
       w.blobUrl = nextUrl;
@@ -164,6 +174,7 @@
         setTimeout(() => { try { URL.revokeObjectURL(prevUrl); } catch {} }, 120);
       }
     } catch (err) {
+      if (request !== w.inFlight) return;
       w.error = err.message || "抓屏失败";
       const errBox = root.querySelector(`.bdock-card[data-wid="${w.id}"] .bdock-viewport-msg`);
       if (errBox) {
@@ -171,14 +182,16 @@
         errBox.classList.remove("hidden");
       }
     } finally {
-      w.inFlight = false;
+      if (request === w.inFlight) w.inFlight = null;
     }
   }
 
   async function refreshDevTools(w) {
-    if (!w || !w.pageId) return;
+    if (!dock.windows.includes(w) || !w.pageId) return;
+    const request = w.logRequest = Symbol();
     try {
       const r = await apiJson(`/hub/api/browser/devtools?node=${encodeURIComponent(w.nodeId)}&pageId=${w.pageId}`);
+      if (request !== w.logRequest) return;
       w.consoleText = r.consoleText || "(暂无 Console 日志)";
       w.networkText = r.networkText || "(暂无 Network 请求)";
       const pre = root.querySelector(`.bdock-card[data-wid="${w.id}"] .bdock-devtools-body`);
@@ -186,6 +199,7 @@
         pre.textContent = w.devTab === "network" ? w.networkText : w.consoleText;
       }
     } catch (err) {
+      if (request !== w.logRequest) return;
       const pre = root.querySelector(`.bdock-card[data-wid="${w.id}"] .bdock-devtools-body`);
       if (pre) pre.textContent = `加载调试日志失败：${err.message}`;
     }
@@ -198,7 +212,7 @@
     }
     if (!dock.windows.length) return;
     dock.pollTimer = setInterval(() => {
-      if (document.visibilityState === "hidden" || dock.minimized || !dock.windows.length) return;
+      if (document.hidden || dock.minimized || !dock.windows.length || document.body.classList.contains("rdp-active")) return;
       if (dock.stacked) {
         const w = activeWin();
         if (w && w.live && w.pageId && !w.inFlight) refreshFrame(w);
@@ -234,6 +248,8 @@
       error: "",
       blobUrl: "",
       inFlight: false,
+      wheelTimer: null,
+      wheelAccY: 0,
     };
     dock.windows.push(w);
     dock.activeId = w.id;
@@ -450,6 +466,9 @@
       if (act === "switch-node") {
         w.nodeId = w.nodeId === "mac" ? "win" : "mac";
         w.pageId = 0;
+        w.pages = [];
+        w.url = "";
+        w.title = "正在连接 Chrome…";
         revokeBlob(w);
         refreshPages(w, false);
         return;
@@ -542,7 +561,7 @@
     if (stageEl && w && w.pageId) {
       if (Date.now() - bdTouchLastScrollAt < 350) return;
       const img = stageEl.querySelector(".bdock-viewport-img");
-      if (!img || img.classList.contains("hidden")) {
+      if (w.error || !img || img.classList.contains("hidden")) {
         refreshFrame(w);
         return;
       }
@@ -592,7 +611,7 @@
 
   // 地址栏与文字输入栏 Enter 提交
   root.addEventListener("keydown", async (e) => {
-    if (e.key !== "Enter") return;
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
     const cardEl = e.target.closest("[data-wid]");
     if (!cardEl) return;
     const w = getWin(cardEl.dataset.wid);
@@ -642,12 +661,13 @@
   let bdTouchLastScrollAt = 0;
 
   function queueBrowserScroll(w, nx, ny, dy) {
-    dock.wheelAccY += dy;
-    if (dock.wheelTimer) return;
-    dock.wheelTimer = setTimeout(async () => {
-      const totalDy = dock.wheelAccY;
-      dock.wheelAccY = 0;
-      dock.wheelTimer = null;
+    if (!w.blobUrl || w.error) return;
+    w.wheelAccY += dy;
+    if (w.wheelTimer) return;
+    w.wheelTimer = setTimeout(async () => {
+      const totalDy = w.wheelAccY;
+      w.wheelAccY = 0;
+      w.wheelTimer = null;
       if (!totalDy || !w.pageId) return;
       try {
         await apiJson("/hub/api/browser/interact", {

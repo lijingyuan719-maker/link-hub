@@ -127,7 +127,7 @@
 
   const supportsWebCodecs = typeof window.VideoDecoder === "function" && typeof window.EncodedVideoChunk === "function";
   const isClientMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
-  const isDesktopViewport = () => window.innerWidth > 768;
+  const isDesktopViewport = () => window.innerWidth > 768 && !matchMedia("(pointer: coarse) and (max-height: 540px)").matches;
   const pageUrlParams = new URLSearchParams(location.search);
   const isDetachedPage = pageUrlParams.get("detached") === "1" || pageUrlParams.get("mode") === "rdp";
   const winId = `rdp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -175,6 +175,8 @@
     pipMode: false,
     scaleNative: false,
     hasFrame: false,
+    frameEpoch: 0,
+    readOnly: false,
     streamW: 0,
     streamH: 0,
     // 键鼠交互增强
@@ -266,17 +268,28 @@
 
   function pickDefaultNodeId(preferred) {
     const nodes = getRdpCapableNodes();
-    if (preferred && nodes.some((n) => n.id === preferred)) return preferred;
+    if (preferred) return nodes.some((n) => n.id === preferred) ? preferred : "";
     const active = bridge()?.getActiveNodeId?.() || "";
     if (active && nodes.some((n) => n.id === active)) return active;
     const rdpReady = nodes.find((n) => n.rdpOnline);
     if (rdpReady) return rdpReady.id;
     const online = nodes.find((n) => n.online);
     if (online) return online.id;
-    return nodes[0] ? nodes[0].id : "win";
+    return nodes[0]?.id || "";
   }
 
+  const moreMobile = $("rdp-more-mobile");
+  function setMoreOpen(show) {
+    moreMobile.closest(".rdp-top-pill").classList.toggle("more-open", show);
+    moreMobile.setAttribute("aria-expanded", String(show));
+  }
+  moreMobile.addEventListener("click", () => {
+    const expand = moreMobile.getAttribute("aria-expanded") !== "true";
+    closePopovers();
+    setMoreOpen(expand);
+  });
   function closePopovers() {
+    setMoreOpen(false);
     devicePopover.classList.add("hidden");
     clipPopover.classList.add("hidden");
     filesPopover.classList.add("hidden");
@@ -284,7 +297,7 @@
 
   function syncTransportBadge() {
     const codecLabel = state.activeCodec === "h264" ? "H.264" : "JPEG";
-    if (state.p2pActive) {
+    if (state.p2pActive && state.p2pGotFrame) {
       transportBadge.textContent = `⚡ ${codecLabel} · P2P直连`;
       transportBadge.classList.add("p2p");
       transportBadge.title = "当前已通过 WebRTC UDP 直连（0 云端流量）";
@@ -422,7 +435,7 @@
 
   function openDetachedWindow(nodeId, displayIdx = 0, multiView = false, dropPos = null, customSize = null) {
     const targetNode = nodeId || state.nodeId;
-    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}`;
+    const url = `${location.origin}/?mode=rdp&node=${encodeURIComponent(targetNode)}&display=${displayIdx}${multiView ? "&view=all" : ""}`;
     const name = `link_rdp_${targetNode}_${displayIdx}_${Date.now().toString(36)}`;
     return launchNativeOrBrowserPopup(url, name, dropPos, customSize);
   }
@@ -558,7 +571,7 @@
               const dec = new VideoDecoder({
                 output: (frame) => {
                   try {
-                    if (!state.open || !state.multiView) return;
+                    if (!state.open || !state.multiView || !state.multiPanes.includes(pane) || pane.decoder !== dec || pane.failed) return;
                     const fw = frame.displayWidth || frame.codedWidth || w;
                     const fh = frame.displayHeight || frame.codedHeight || h;
                     if (pane.canvas.width !== fw || pane.canvas.height !== fh) {
@@ -566,6 +579,7 @@
                       pane.canvas.height = fh;
                     }
                     pane.ctx.drawImage(frame, 0, 0, fw, fh);
+                    pane.ready = true;
                     markFirstFrameReady();
                     state.windowFrames += 1;
                   } finally {
@@ -619,7 +633,7 @@
           }
           try {
             const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
-            if (!state.open || !state.multiView) { bitmaps.forEach((b) => b.close()); return; }
+            if (!state.open || !state.multiView || !state.multiPanes.includes(pane) || pane.failed || !bitmaps.length) { bitmaps.forEach((b) => b.close()); return; }
             if (pane.canvas.width !== width || pane.canvas.height !== height) {
               pane.canvas.width = width;
               pane.canvas.height = height;
@@ -628,6 +642,7 @@
               pane.ctx.drawImage(bitmaps[i], tiles[i].x, tiles[i].y, tiles[i].w, tiles[i].h);
               bitmaps[i].close();
             }
+            pane.ready = true;
             markFirstFrameReady();
             state.totalBytes += arrayBuf.byteLength;
             state.windowBytes += arrayBuf.byteLength;
@@ -643,6 +658,7 @@
 
   function enterMultiView() {
     if (!isDesktopViewport() || !state.displays || state.displays.length < 2) return;
+    invalidateFrame();
     teardownMultiPanes();
     state.multiView = true;
     state.zoom = 1; state.panX = 0; state.panY = 0;
@@ -684,14 +700,33 @@
       const u = `${proto}//${location.host}/hub/api/rdp/ws?node=${encodeURIComponent(state.nodeId)}&preset=${encodeURIComponent(panePreset)}&display=${d.id}&codec=${state.activeCodec}`;
       const pws = new WebSocket(u);
       pws.binaryType = "arraybuffer";
-      pws.onmessage = (ev) => {
-        if (ev.data instanceof ArrayBuffer) pane.handleBinary(ev.data);
+      const failPane = (message) => {
+        if (pane.failed || !state.multiPanes.includes(pane)) return;
+        pane.failed = true;
+        pane.ready = false;
+        releaseAllInputs();
+        pane.ctx.clearRect(0, 0, c.width, c.height);
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "rdp-state-chip";
+        retry.textContent = `${label} 已断开 · 重连双屏`;
+        retry.title = message;
+        retry.addEventListener("click", () => enterMultiView());
+        pane.el.appendChild(retry);
       };
+      pws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          if (!pane.failed) pane.handleBinary(ev.data);
+        } else {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "rdp.error") failPane(msg.message || "画面中断");
+        }
+      };
+      pws.onclose = () => failPane("画面通道已断开");
       pane.ws = pws;
       state.multiPanes.push(pane);
     }
     syncDeviceUI();
-    toast("已进入双屏并排模式：可直接按住 Mac 窗口跨屏拖动！", "success");
   }
 
   function exitMultiView(targetDisplay = state.display) {
@@ -699,11 +734,21 @@
     state.multiView = false;
     state.display = targetDisplay;
     teardownMultiPanes();
-    resetH264Decoder();
-    if (!state.paused) {
-      sendWS({ type: "config", paused: false, display: state.display, preset: state.preset, codec: state.activeCodec, requestKeyframe: true });
-    }
+    requestDisplay(targetDisplay);
+  }
+
+  function requestDisplay(display) {
+    invalidateFrame();
+    if (!state.p2pActive && state.pc) closeP2P();
+    state.display = display;
+    state.paused = false;
+    state.autoPausedByHide = false;
+    setStreamLabel("切换中", "");
+    showStatus("正在切换显示器", "等待新画面，期间不会接收键鼠输入", { loading: true });
+    startConnectWatchdog(state.ws, "display");
+    sendControl({ type: "config", paused: false, display, preset: state.preset, codec: state.activeCodec, requestKeyframe: true });
     syncDeviceUI();
+    if (!state.standalone) syncDesktopTabsOnOpen();
   }
 
   function syncPresetButtons() {
@@ -716,6 +761,11 @@
   }
 
   function syncPauseUI() {
+    const showPause = state.paused && !overlay.classList.contains("hidden") && state.hasFrame;
+    $("rdp-resume").classList.toggle("hidden", !showPause);
+    $("rdp-view-only").classList.toggle("hidden", !state.readOnly || !state.hasFrame || showPause);
+    overlay.classList.toggle("input-locked", state.paused || state.readOnly || !state.hasFrame);
+    if (showPause) setStreamLabel("已暂停", "paused");
     pauseBtn.classList.toggle("active", state.paused);
     pauseBtn.querySelector(".rdp-ico-pause")?.classList.toggle("hidden", state.paused);
     pauseBtn.querySelector(".rdp-ico-play")?.classList.toggle("hidden", !state.paused);
@@ -737,6 +787,7 @@
   }
 
   function setPipMode(enable) {
+    if (enable) releaseAllInputs();
     state.pipMode = enable;
     overlay.classList.toggle("pip-mode", enable);
     pipBar.classList.toggle("hidden", !enable);
@@ -886,7 +937,7 @@
       try {
         const dec = new VideoDecoder({
           output: (frame) => {
-            if (!state.open) { frame.close(); return; }
+            if (!state.open || state.decoder !== dec) { frame.close(); return; }
             const fw = frame.displayWidth || width;
             const fh = frame.displayHeight || height;
             if (canvas.width !== fw || canvas.height !== fh) {
@@ -902,6 +953,7 @@
             state.windowFrames += 1;
           },
           error: () => {
+            if (state.decoder !== dec) return;
             resetH264Decoder();
             // 硬件解码异常时透明切回 JPEG 脏瓦片
             if (state.open && state.activeCodec === "h264") {
@@ -958,8 +1010,8 @@
   }
 
   // ==================== JPEG 脏瓦片解码器 (MP 包) ====================
-  async function handleJpegPacket(arrayBuf) {
-    if (arrayBuf.byteLength < 16) return;
+  async function handleJpegPacket(arrayBuf, epoch) {
+    if (epoch !== state.frameEpoch || arrayBuf.byteLength < 16) return;
     const view = new DataView(arrayBuf);
     const seq = view.getUint32(4, false);
     const width = view.getUint16(8, false);
@@ -987,7 +1039,7 @@
     }
     try {
       const bitmaps = await Promise.all(tiles.map((t) => createImageBitmap(t.blob)));
-      if (!state.open) {
+      if (!state.open || epoch !== state.frameEpoch) {
         bitmaps.forEach((b) => b.close());
         return;
       }
@@ -1006,9 +1058,10 @@
       state.totalBytes += arrayBuf.byteLength;
       state.windowBytes += arrayBuf.byteLength;
       state.windowFrames += 1;
-      sendWS({ type: "ack", seq });
     } catch {
-      sendWS({ type: "ack", seq });
+      // 解码失败不能标记首帧就绪；仍允许同一视频流发送后续帧。
+    } finally {
+      if (epoch === state.frameEpoch) sendWS({ type: "ack", seq });
     }
   }
 
@@ -1049,7 +1102,8 @@
     if (m0 === 0x4D && m1 === 0x56) { // MV: H.264 Video
       handleH264Packet(arrayBuf);
     } else if (m0 === 0x4D && m1 === 0x50) { // MP: Dirty-Tile JPEG
-      state.decodeChain = state.decodeChain.then(() => handleJpegPacket(arrayBuf));
+      const epoch = state.frameEpoch;
+      state.decodeChain = state.decodeChain.then(() => handleJpegPacket(arrayBuf, epoch));
     } else if (m0 === 0x4D && m1 === 0x41) { // MA: IMA-ADPCM Audio
       playAdpcmPacket(arrayBuf);
     }
@@ -1069,27 +1123,37 @@
       try { state.pc.oniceconnectionstatechange = null; state.pc.close(); } catch {}
       state.pc = null;
     }
-    const wasP2P = state.p2pActive;
     state.p2pActive = false;
     state.p2pStatus = "relay";
     state.mcChunks.clear();
-    if (wasP2P && state.open && !state.paused) {
-      // P2P 断开时立即无感恢复云端中转流
-      sendWS({ type: "config", paused: false, codec: state.activeCodec, preset: state.preset, display: state.display, requestKeyframe: true });
-      if (state.audioEnabled) sendWS({ type: "audio", enabled: true });
-    }
     syncTransportBadge();
   }
 
+  function onDirectLost() {
+    const active = state.p2pActive;
+    if (active) releaseAllInputs();
+    closeP2P();
+    if (!active || !state.open) return;
+    if (!hasControlChannel()) return onTransportLost();
+    if (state.paused || !inForeground()) return;
+    invalidateFrame();
+    setStreamLabel("恢复中", "paused");
+    showStatus("直连中断", "正在恢复云端中转画面", { loading: true });
+    startConnectWatchdog(state.ws);
+    sendWS({ type: "config", paused: false, codec: state.activeCodec, preset: state.preset, display: state.display, requestKeyframe: true });
+    if (state.audioEnabled) sendWS({ type: "audio", enabled: true });
+  }
+
   async function attemptP2PDirect(manual = false) {
-    if (!state.open || typeof window.RTCPeerConnection !== "function") return;
+    if (!inForeground() || !state.hasFrame || state.paused || state.multiView || state.p2pActive || typeof window.RTCPeerConnection !== "function") return;
     closeP2P();
     state.p2pStatus = "trying";
     syncTransportBadge();
     if (manual) toast("正在尝试 WebRTC STUN/ICE 打洞直连...", "info");
 
+    let pc;
     try {
-      const pc = new RTCPeerConnection({
+      pc = new RTCPeerConnection({
         iceServers: [
           { urls: "stun:stun.miwifi.com:3478" },
           { urls: "stun:stun.qq.com:3478" },
@@ -1103,9 +1167,13 @@
 
       dc.onopen = () => {
         if (!state.open || dc !== state.dc) return;
+        if (!inForeground() || state.paused || state.multiView || state.heldKeys.size || state.activeButtons || touchState) {
+          closeP2P();
+          return;
+        }
+        resetFrameDecoders();
         if (state.p2pTimer) { clearTimeout(state.p2pTimer); state.p2pTimer = null; }
         state.p2pActive = true;
-        state.p2pStatus = "connected";
         state.p2pGotFrame = false;
         // P2P 打通！立刻暂停云端中转（云端带宽降为 0 KB/s），由 P2P DataChannel 接管画面/音频/键鼠
         sendWS({ type: "config", paused: true });
@@ -1117,38 +1185,27 @@
         state.p2pFrameWatchdog = setTimeout(() => {
           state.p2pFrameWatchdog = null;
           if (state.open && dc === state.dc && state.p2pActive && !state.p2pGotFrame) {
-            closeP2P();
-            toast("P2P 通道 4.5 秒未收到画面帧，已切回云端中转", "warn");
+            onDirectLost();
           }
         }, 4500);
         syncTransportBadge();
-        toast("⚡ WebRTC P2P 打洞成功！已切换为点对点直连（0 云端流量）", "success");
       };
 
       dc.onmessage = (ev) => {
         if (dc !== state.dc || !state.open) return;
         if (ev.data instanceof ArrayBuffer) {
-          if (!state.p2pGotFrame) {
-            state.p2pGotFrame = true;
-            if (state.p2pFrameWatchdog) { clearTimeout(state.p2pFrameWatchdog); state.p2pFrameWatchdog = null; }
-          }
           dispatchBinaryPacket(ev.data);
         }
       };
 
       dc.onclose = () => {
-        if (dc === state.dc && state.p2pActive) {
-          closeP2P();
-          toast("P2P 直连中断，已无感切回云端中转", "info");
-        }
+        if (dc === state.dc) onDirectLost();
       };
 
       pc.oniceconnectionstatechange = () => {
         if (pc !== state.pc) return;
         if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
-          const had = state.p2pActive;
-          closeP2P();
-          if (had) toast("P2P 直连断开，已自动切回云端中转", "info");
+          onDirectLost();
         }
       };
 
@@ -1181,6 +1238,7 @@
       if (!resp.ok || !ans.sdp) throw new Error(ans.error || "P2P 信令不可用");
       if (!state.open || pc !== state.pc) return;
       await pc.setRemoteDescription({ type: ans.type || "answer", sdp: ans.sdp });
+      if (pc !== state.pc) return;
 
       // 6 秒内未打通则干净释放，保持云端中转不受任何影响
       state.p2pTimer = setTimeout(() => {
@@ -1190,6 +1248,7 @@
         }
       }, 6000);
     } catch (err) {
+      if (pc && state.pc !== pc) return;
       closeP2P();
       if (manual) toast(`P2P 尝试未成功：${err.message || "保持云端中转"}`, "info");
     }
@@ -1197,15 +1256,35 @@
 
   // ==================== 通道发送封装（自动优先走 P2P，否则走云端 WSS） ====================
   function sendWS(obj) {
-    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-    try { state.ws.send(JSON.stringify(obj)); } catch {}
+    if (state.ws?.readyState !== WebSocket.OPEN) return false;
+    try { state.ws.send(JSON.stringify(obj)); return true; } catch { return false; }
+  }
+
+  function hasControlChannel() {
+    return state.p2pActive ? state.dc?.readyState === "open" : state.ws?.readyState === WebSocket.OPEN;
+  }
+
+  function inForeground() {
+    return state.open && !overlay.classList.contains("hidden") && !document.hidden && !state.autoPausedByHide;
+  }
+
+  function canControl() {
+    return inForeground() && !state.pipMode && !state.paused && !state.readOnly && state.hasFrame &&
+      !state.hasExplicitError && hasControlChannel() && annotateLayer.classList.contains("hidden");
+  }
+
+  function writeControl(obj) {
+    if (state.p2pActive) {
+      if (state.dc?.readyState !== "open") return false;
+      try { state.dc.send(JSON.stringify(obj)); return true; } catch { return false; }
+    }
+    return sendWS(obj);
   }
 
   function sendControl(obj) {
-    if (state.p2pActive && state.dc && state.dc.readyState === "open") {
-      try { state.dc.send(JSON.stringify(obj)); return; } catch {}
-    }
-    sendWS(obj);
+    // 暂停、后台、断线和只读画面均不可向远端注入操作；流配置和松键单独处理。
+    if (obj.type !== "config" && obj.type !== "audio" && !canControl()) return false;
+    return writeControl(obj);
   }
 
   function extractMouseMods(e) {
@@ -1287,13 +1366,28 @@
   }
 
   function releaseAllInputs() {
-    flushPendingMouseMove();
-    if (state.activeButtons !== 0 || state.heldKeys.size > 0) {
-      state.activeButtons = 0;
-      state.heldKeys.clear();
-      state.rightCtrlHeld = false;
-      sendControl({ type: "mouse", action: "release_all" });
+    cancelPendingMouseMove();
+    cancelScrollMomentum();
+    clearLongPress();
+    clearTimeout(state.wheelTimer);
+    clearTimeout(state.touchWheelTimer);
+    state.wheelTimer = state.touchWheelTimer = null;
+    state.wheelAccX = state.wheelAccY = state.touchWheelAccX = state.touchWheelAccY = 0;
+    // Windows 的 release_all 只松鼠标，修饰键需要沿原通道显式抬起。
+    for (const key of Array.from(state.heldKeys.values()).reverse()) {
+      writeControl({ ...key, action: "up", ctrl: false, shift: false, alt: false, meta: false });
     }
+    if (state.activeButtons || touchState?.draggingRemote) writeControl({ type: "mouse", action: "release_all" });
+    state.activeButtons = 0;
+    state.heldKeys.clear();
+    state.rightCtrlHeld = state.rightClickArmed = false;
+    state.lastPeerDrop = state.remoteHandoff = touchState = null;
+    lastTapTime = 0;
+    virtualCursor.classList.remove("dragging");
+    hideGestureBadge();
+    state.vkMods = { ctrl: 0, alt: 0, shift: 0, meta: 0 };
+    syncVkModUI();
+    syncTouchModeUI();
   }
 
   // 多独立窗口同设备状态广播、全局屏幕坐标校准与无缝跨窗拖窗路由
@@ -1459,6 +1553,29 @@
   }
   function hideStatus() { statusCard.classList.add("hidden"); }
 
+  function setStreamLabel(label, signal) {
+    for (const el of [statsEl, miniText, barStatsEl]) if (el) el.textContent = label;
+    detailStats.textContent = label;
+    setSignalState(signal);
+  }
+
+  // 切流后还在排队的 JPEG、分片和异步硬解回调不能让旧桌面重新变成可操作状态。
+  function resetFrameDecoders() {
+    state.frameEpoch++;
+    state.decodeChain = Promise.resolve();
+    state.mcChunks.clear();
+    resetH264Decoder();
+  }
+
+  function invalidateFrame() {
+    releaseAllInputs();
+    resetFrameDecoders();
+    state.hasFrame = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    syncPauseUI();
+    syncTouchModeUI();
+  }
+
   function startStatsTimer() {
     stopStatsTimer();
     state.windowBytes = 0;
@@ -1490,7 +1607,7 @@
         detailStats.textContent = `${resStr} · ${encInfo} · ${pathInfo} · 静止零流量 · 累计 ${totalStr}`;
         setSignalState("idle");
       } else if (state.hasFrame) {
-        statsEl.textContent = `${state.windowFrames}fps · ${kbps}KB/s`;
+        statsEl.textContent = isDesktopViewport() ? `${state.windowFrames}fps · ${kbps}KB/s` : `${state.windowFrames} fps`;
         miniText.textContent = `${state.windowFrames} fps`;
         if (barStatsEl) barStatsEl.textContent = `${state.windowFrames}fps · ${kbps}KB/s`;
         detailStats.textContent = `${resStr} · ${encInfo} · ${pathInfo} · ${state.windowFrames} fps · ${kbps} KB/s · 累计 ${totalStr}`;
@@ -1518,13 +1635,22 @@
   }
 
   function markFirstFrameReady() {
+    if (state.hasExplicitError) return;
+    if (state.p2pActive && !state.p2pGotFrame) {
+      state.p2pGotFrame = true;
+      state.p2pStatus = "connected";
+      clearTimeout(state.p2pFrameWatchdog);
+      state.p2pFrameWatchdog = null;
+      syncTransportBadge();
+    }
     clearConnectWatchdog();
     clearReconnectTimer();
     state.autoReconnectTries = 0;
     if (!state.hasFrame) {
       state.hasFrame = true;
       hideStatus();
-      setSignalState("live");
+      setStreamLabel(state.readOnly ? "仅观看" : "已连接", "live");
+      syncPauseUI();
       syncTouchModeUI();
       // 首帧成功渲染后再启动后台 P2P 打洞，避免连接期争抢 DXGI 会话或过早暂停云端流
       if (state.p2pPendingAuto && state.open && !state.multiView && !state.p2pActive) {
@@ -1578,14 +1704,13 @@
       state.connectStage2Timer = null;
       if (!state.open || state.hasFrame || (wsRef && wsRef !== state.ws)) return;
       disconnectWS();
+      stopStatsTimer();
+      setStreamLabel("超时", "error");
       showStatus(
         "远程桌面连接超时",
         "超过 10 秒未收到目标电脑首帧画面，请确认目标电脑未锁屏且网络畅通后重试",
         { loading: false, retry: true }
       );
-      statsEl.textContent = "超时";
-      miniText.textContent = "超时";
-      setSignalState("error");
     }, 10500);
   }
 
@@ -1604,10 +1729,17 @@
     if (!isAutoRetry) {
       state.autoReconnectTries = 0;
     }
+    invalidateFrame();
+    stopStatsTimer();
     closeP2P();
     disconnectWS();
-    resetH264Decoder();
-    state.hasFrame = false;
+    if (state.multiView) {
+      state.pendingMultiView = true;
+      state.multiView = false;
+      teardownMultiPanes();
+    }
+    state.displays = [];
+    state.readOnly = false;
     state.hasExplicitError = false;
     state.p2pPendingAuto = false;
     state.paused = false;
@@ -1626,8 +1758,7 @@
       "优先启用 DXGI + H.264 硬件流并自动尝试 P2P 直连",
       { loading: true, retry: isAutoRetry }
     );
-    statsEl.textContent = "连接中";
-    miniText.textContent = "连接中";
+    setStreamLabel("连接中", "");
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${proto}//${location.host}/hub/api/rdp/ws?node=${encodeURIComponent(state.nodeId)}&preset=${encodeURIComponent(state.preset)}&display=${state.display}&codec=${state.activeCodec}`;
@@ -1637,12 +1768,14 @@
     startConnectWatchdog(ws, "connect");
 
     ws.onopen = () => {
+      if (state.ws !== ws) return;
       startStatsTimer();
     };
 
     ws.onmessage = (ev) => {
       if (ws !== state.ws) return;
       if (ev.data instanceof ArrayBuffer) {
+        if (state.p2pActive || state.hasExplicitError || (state.multiView && new DataView(ev.data).getUint16(0) !== 0x4d41)) return;
         dispatchBinaryPacket(ev.data);
         return;
       }
@@ -1654,6 +1787,7 @@
           state.displays = Array.isArray(msg.displays) ? msg.displays : [];
           state.display = typeof msg.display === "number" ? msg.display : 0;
           state.capabilities = msg.capabilities || {};
+          state.readOnly = msg.permissions?.accessibility === false;
           state.activeCodec = msg.activeCodec || "jpeg";
           state.privacyActive = Boolean(msg.privacyActive);
           syncDeviceUI();
@@ -1684,6 +1818,7 @@
           if (state.activeCodec !== "h264") resetH264Decoder();
           syncTransportBadge();
         } else if (msg.type === "rdp.audio_state") {
+          if (state.p2pActive) return;
           state.audioEnabled = Boolean(msg.enabled);
           syncAudioUI();
         } else if (msg.type === "rdp.privacy_state") {
@@ -1692,6 +1827,9 @@
           toast(state.privacyActive ? "🛡️ 隐私黑屏已开启（远端物理显示器纯黑，本机画面正常）" : "已关闭隐私黑屏，远端显示器恢复显示", "info");
         } else if (msg.type === "rdp.error") {
           state.hasExplicitError = true;
+          invalidateFrame();
+          stopStatsTimer();
+          setStreamLabel("未连接", "error");
           clearConnectWatchdog();
           clearReconnectTimer();
           const title = msg.code === "permission_denied" ? "需要系统授权" : "无法连接远程桌面";
@@ -1706,48 +1844,60 @@
     };
 
     ws.onerror = () => {
-      if (ws !== state.ws) return;
-      clearConnectWatchdog();
-      state.hasExplicitError = true;
-      showStatus("远程桌面连接异常", "请确认目标电脑在线且网络通畅后重试", { loading: false, retry: true });
-      statsEl.textContent = "异常";
-      miniText.textContent = "异常";
-      setSignalState("error");
+      // 网络错误后浏览器会派发 close，在同一处决定是否重连；权限错误单独提示。
+      if (ws === state.ws && !state.hasExplicitError && !state.p2pActive) setStreamLabel("连接异常", "error");
     };
 
     ws.onclose = () => {
-      if (ws !== state.ws) return;
-      clearConnectWatchdog();
-      if (!state.open || state.p2pActive || state.hasExplicitError) return;
-      // 建连首帧前若遭遇云端重启/网络闪断，自动快速重连最多 2 次，绝不把加载框永久卡死
-      if (!state.hasFrame && state.autoReconnectTries < 2) {
-        state.autoReconnectTries += 1;
-        showStatus(
-          "远程桌面通道中断，正在自动重连...",
-          `正在进行第 ${state.autoReconnectTries}/2 次重连（或点击下方手动重试）`,
-          { loading: true, retry: true }
-        );
-        statsEl.textContent = "重连中";
-        miniText.textContent = "重连中";
-        setSignalState("paused");
-        clearReconnectTimer();
-        state.reconnectTimer = setTimeout(() => {
-          state.reconnectTimer = null;
-          if (state.open && !state.hasFrame && !state.p2pActive) {
-            connect(true);
-          }
-        }, 1200);
-        return;
-      }
-      showStatus("远程桌面通道已断开", "点击下方按钮可重新建立连接", { loading: false, retry: true });
-      statsEl.textContent = "已断开";
-      miniText.textContent = "已断开";
-      setSignalState("error");
+      if (ws !== state.ws || !state.open || state.p2pActive || state.hasExplicitError) return;
+      onTransportLost();
     };
   }
 
+  function onTransportLost() {
+    clearConnectWatchdog();
+    clearP2PAutoTimer();
+    stopStatsTimer();
+    invalidateFrame();
+    if (state.pc) closeP2P();
+    if (state.multiView) {
+      state.pendingMultiView = true;
+      state.multiView = false;
+      teardownMultiPanes();
+    }
+    if (inForeground() && !state.paused && state.autoReconnectTries < 2) {
+      const attempt = ++state.autoReconnectTries;
+      setStreamLabel("重连中", "paused");
+      showStatus("正在恢复远程桌面", `连接中断，正在第 ${attempt}/2 次重连。不会重发键鼠操作。`, { loading: true, retry: true });
+      clearReconnectTimer();
+      state.reconnectTimer = setTimeout(() => {
+        state.reconnectTimer = null;
+        if (inForeground() && !state.paused) connect(true);
+        else if (state.open) showDisconnected();
+      }, 1200 * attempt);
+      return;
+    }
+    showDisconnected();
+  }
+
+  function showDisconnected() {
+    setStreamLabel("已断开", "error");
+    showStatus("远程桌面已断开", "确认设备在线后重新连接。未发送的文字仍在输入框中。", { retry: true });
+  }
+
   function open(nodeId, opts = {}) {
-    state.nodeId = pickDefaultNodeId(nodeId);
+    const target = pickDefaultNodeId(nodeId);
+    if (!target) return toast("目标设备的远控信息不可用，请刷新设备列表后重试", "warn");
+    if (state.open) releaseAllInputs();
+    if (state.nodeId !== target) {
+      textInput.value = "";
+      clipTextarea.value = "";
+      state.filesRequest = null;
+      state.filesNodeId = state.filesPath = state.filesParent = "";
+      state.nodeName = "";
+      state.displays = [];
+    }
+    state.nodeId = target;
     state.standalone = Boolean(opts && opts.standalone);
     state.display = (opts && typeof opts.display === "number" && opts.display >= 0) ? opts.display : 0;
     state.multiView = false;
@@ -1785,7 +1935,7 @@
     syncDesktopTabsOnOpen();
     broadcastPeer({ type: "hello" });
     connect();
-    setTimeout(() => stage.focus(), 60);
+    stage.focus({ preventScroll: true });
   }
 
   function close() {
@@ -1804,6 +1954,7 @@
       state.privacyActive = false;
     }
     state.open = false;
+    invalidateFrame();
     state.multiView = false;
     state.pendingMultiView = false;
     teardownMultiPanes();
@@ -1900,6 +2051,7 @@
       toast("尚未收到远程桌面画面", "warn");
       return;
     }
+    releaseAllInputs();
     closePopovers();
     annItems = [];
     annDrawing = null;
@@ -2003,25 +2155,31 @@
   });
 
   function submitAnnotation(autoSend) {
+    const epoch = state.frameEpoch;
+    const sid = bridge()?.getCurrentSessionId?.();
+    const userPrompt = annotateInput.value.trim();
+    if (annotateSendBtn.disabled) return;
+    annotateSendBtn.disabled = annotateAttachBtn.disabled = true;
     annotateCanvas.toBlob(async (blob) => {
-      if (!blob) return;
+      annotateSendBtn.disabled = annotateAttachBtn.disabled = false;
+      if (!blob) return toast("标注截图生成失败，请重试", "error");
       const b = bridge();
-      if (!b?.attachFiles) return;
+      if (annotateLayer.classList.contains("hidden")) return;
+      if (epoch !== state.frameEpoch || sid !== b?.getCurrentSessionId?.()) return toast("会话或画面已切换，标注未发送", "warn");
       const file = new File([blob], `remote-annotated-${state.nodeId}-${Date.now()}.png`, { type: "image/png" });
-      const userPrompt = annotateInput.value.trim();
+      const hasDraft = b.hasDraft();
+      if (!await b.attachFiles([file])) return;
       annotateLayer.classList.add("hidden");
       if (state.desktopTabsReady && state.desktopTabs.some((t) => t.kind === "chat")) {
         activateWorkspaceTab("chat");
       } else {
         setPipMode(true);
       }
-      await b.attachFiles([file]);
-      if (userPrompt) {
-        await b.fillComposerAndSend?.(userPrompt, autoSend);
-      } else {
-        b.focusComposer?.();
-      }
-      toast(autoSend ? "已将标注截图发给 AI（可随时点顶部标签切回远控）" : "已将标注截图附到对话框", "success");
+      const sendNow = autoSend && !hasDraft;
+      const sent = await b.fillComposerAndSend(userPrompt, sendNow);
+      if (sent) toast("标注截图已发送", "success");
+      else if (autoSend && hasDraft) toast("已有未发草稿，标注已附到输入框，请核对后发送", "info");
+      else if (!autoSend) toast("标注截图已附到输入框", "success");
     }, "image/png");
   }
 
@@ -2037,6 +2195,11 @@
 
   // ==================== 文件传输与 Windows ↔ Mac 跨机直传 ====================
   async function loadFilesList(nodeId, targetPath = "") {
+    const request = Symbol();
+    state.filesRequest = request;
+    filesUploadInput.disabled = true;
+    filesUpBtn.disabled = true;
+    filesPathEl.textContent = targetPath || "正在加载…";
     state.filesNodeId = nodeId;
     const nodes = getRdpCapableNodes();
     filesNodeTabs.innerHTML = nodes.map((n) =>
@@ -2048,9 +2211,12 @@
       const u = `/hub/api/rdp/files/list?node=${encodeURIComponent(nodeId)}&path=${encodeURIComponent(targetPath)}`;
       const res = await fetch(u, { credentials: "same-origin" });
       const data = await res.json();
+      if (request !== state.filesRequest) return;
       if (!res.ok) throw new Error(data.error || "读取失败");
       state.filesPath = data.path || "";
       state.filesParent = data.parent || "";
+      filesUpBtn.disabled = !state.filesParent;
+      filesUploadInput.disabled = false;
       filesPathEl.textContent = state.filesPath;
 
       const otherNodes = nodes.filter((n) => n.id !== nodeId && n.rdpOnline);
@@ -2084,6 +2250,8 @@
         `;
       }).join("");
     } catch (err) {
+      if (request !== state.filesRequest) return;
+      filesPathEl.textContent = "读取失败";
       filesListEl.innerHTML = `<div style="padding:16px;text-align:center;color:#fca5a5;font-size:12px;">${esc(err.message || "目录读取失败")}</div>`;
     }
   }
@@ -2108,21 +2276,22 @@
   filesRefreshBtn.addEventListener("click", () => loadFilesList(state.filesNodeId, state.filesPath));
 
   filesUploadInput.addEventListener("change", async (e) => {
+    const { filesNodeId, filesPath, filesRequest } = state;
     const files = [...(e.target.files || [])];
     e.target.value = "";
     for (const f of files) {
       toast(`正在上传 ${f.name} (${formatBytes(f.size)})...`, "info");
       try {
-        const u = `/hub/api/rdp/files/upload?node=${encodeURIComponent(state.filesNodeId)}&dir=${encodeURIComponent(state.filesPath)}&name=${encodeURIComponent(f.name)}`;
+        const u = `/hub/api/rdp/files/upload?node=${encodeURIComponent(filesNodeId)}&dir=${encodeURIComponent(filesPath)}&name=${encodeURIComponent(f.name)}`;
         const res = await fetch(u, { method: "POST", credentials: "same-origin", body: f });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "上传失败");
-        toast(`已上传 ${f.name} 到目标电脑`, "success");
+        toast(`已上传 ${f.name} 到 ${shortNodeTitle(filesNodeId)} · ${filesPath}`, "success");
       } catch (err) {
         toast(`上传 ${f.name} 失败: ${err.message}`, "error");
       }
     }
-    loadFilesList(state.filesNodeId, state.filesPath);
+    if (state.filesRequest === filesRequest) loadFilesList(filesNodeId, filesPath);
   });
 
   filesListEl.addEventListener("click", async (e) => {
@@ -2401,14 +2570,7 @@
       const nextId = nb.dataset.rdpPickNode;
       closePopovers();
       if (nextId && nextId !== state.nodeId) {
-        state.nodeId = nextId;
-        state.display = 0;
-        state.multiView = false;
-        teardownMultiPanes();
-        state.zoom = 1; state.panX = 0; state.panY = 0;
-        applyViewportTransform();
-        broadcastPeer({ type: "hello" });
-        connect();
+        open(nextId, { standalone: state.standalone });
       }
       return;
     }
@@ -2419,10 +2581,7 @@
       if (state.multiView) {
         exitMultiView(nextDisp);
       } else if (nextDisp !== state.display) {
-        state.display = nextDisp;
-        resetH264Decoder();
-        syncDeviceUI();
-        sendControl({ type: "config", display: state.display, requestKeyframe: true });
+        requestDisplay(nextDisp);
       }
     }
   });
@@ -2479,10 +2638,7 @@
         if (state.multiView) {
           exitMultiView(nextDisp);
         } else if (nextDisp !== state.display) {
-          state.display = nextDisp;
-          resetH264Decoder();
-          syncDeviceUI();
-          sendControl({ type: "config", display: state.display, requestKeyframe: true });
+          requestDisplay(nextDisp);
         }
       }
     });
@@ -2540,16 +2696,28 @@
   });
   clipClose.addEventListener("click", () => clipPopover.classList.add("hidden"));
   clipPullBtn.addEventListener("click", async () => {
+    const epoch = state.frameEpoch;
+    const initial = clipTextarea.value;
+    clipPullBtn.disabled = true;
     try {
       const res = await fetch(`/hub/api/rdp/clipboard?node=${encodeURIComponent(state.nodeId)}`, { credentials: "same-origin" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "读取失败");
+      if (epoch !== state.frameEpoch || clipPopover.classList.contains("hidden") || initial !== clipTextarea.value) return;
       clipTextarea.value = data.text || "";
-      if (data.text && navigator.clipboard?.writeText) { try { await navigator.clipboard.writeText(data.text); } catch {} }
-      toast(data.text ? "已读取远端剪贴板并同步到本机" : "远端剪贴板为空", "success");
+      if (!data.text) return toast("远端剪贴板为空", "info");
+      try {
+        await navigator.clipboard.writeText(data.text);
+        toast("已同步到本机剪贴板", "success");
+      } catch { toast("已读取，但本机未允许写入，请手动复制", "warn"); }
     } catch (err) { toast(err.message || "读取失败", "error"); }
+    finally { clipPullBtn.disabled = false; }
   });
   async function pushRemoteClipboard(alsoPaste) {
+    const epoch = state.frameEpoch;
+    const label = shortNodeTitle(state.nodeId);
+    if (alsoPaste && !canControl()) return toast("当前无法控制，未写入或粘贴", "warn");
+    clipPushBtn.disabled = clipPasteBtn.disabled = true;
     try {
       const res = await fetch(`/hub/api/rdp/clipboard?node=${encodeURIComponent(state.nodeId)}`, {
         method: "POST", credentials: "same-origin",
@@ -2559,13 +2727,17 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "写入失败");
       if (alsoPaste) {
-        sendControl({ type: "combo", keys: [state.targetOs === "macos" ? "cmd" : "ctrl", "v"] });
+        if (epoch !== state.frameEpoch || clipPopover.classList.contains("hidden") ||
+            !sendControl({ type: "combo", keys: [state.targetOs === "macos" ? "cmd" : "ctrl", "v"] })) {
+          return toast(`已写入 ${label}，当前画面或连接已变化，未粘贴`, "warn");
+        }
         clipPopover.classList.add("hidden");
-        toast("已写入并粘贴到远端", "success");
+        toast(`已写入 ${label} 并发送粘贴快捷键`, "success");
       } else {
-        toast("已写入远端剪贴板", "success");
+        toast(`已写入 ${label} 剪贴板`, "success");
       }
     } catch (err) { toast(err.message || "写入失败", "error"); }
+    finally { clipPushBtn.disabled = clipPasteBtn.disabled = false; }
   }
   clipPushBtn.addEventListener("click", () => pushRemoteClipboard(false));
   clipPasteBtn.addEventListener("click", () => pushRemoteClipboard(true));
@@ -2604,11 +2776,13 @@
   }
 
   pauseBtn.addEventListener("click", () => {
+    if (!state.paused) releaseAllInputs();
     state.paused = !state.paused;
     state.autoPausedByHide = false;
     syncPauseUI();
     setStreamsPaused(state.paused);
   });
+  $("rdp-resume").addEventListener("click", () => { if (state.paused) pauseBtn.click(); });
 
   scaleBtn.addEventListener("click", () => {
     state.scaleNative = !state.scaleNative;
@@ -2698,8 +2872,12 @@
 
   function sendTextBarContent(withEnter) {
     const val = textInput.value;
-    if (val) { sendControl({ type: "text", text: val }); textInput.value = ""; }
-    if (withEnter) sendControl({ type: "key", action: "tap", key: "Enter", code: "Enter" });
+    if (val && !sendControl({ type: "text", text: val })) {
+      toast("文字未发送，已保留输入。请确认远控可操作后再试", "warn");
+      return;
+    }
+    if (val) textInput.value = "";
+    if (withEnter && !sendControl({ type: "key", action: "tap", key: "Enter", code: "Enter" })) toast("回车未发送", "warn");
   }
   kbdToggleBtn.addEventListener("click", () => {
     const hidden = textBar.classList.toggle("hidden");
@@ -2809,6 +2987,7 @@
   canvas.addEventListener("pointerdown", (e) => {
     if (e.pointerType !== "mouse" || isRecentTouch() || !state.hasFrame || state.multiView) return;
     if (state.pipMode) { setPipMode(false); return; }
+    if (!canControl()) return;
     e.preventDefault();
     closePopovers();
     stage.focus();
@@ -2887,6 +3066,11 @@
     let bestDist = Infinity;
     for (const p of state.multiPanes) {
       const r = p.canvas.getBoundingClientRect();
+      if (!p.ready) {
+        const bounds = p.el.getBoundingClientRect();
+        if (clientX >= bounds.left && clientX <= bounds.right && clientY >= bounds.top && clientY <= bounds.bottom) return null;
+        continue;
+      }
       if (!r.width || !r.height) continue;
       if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
         return {
@@ -2929,8 +3113,8 @@
       }
     });
     multiGrid.addEventListener("pointerdown", (e) => {
-      if (e.pointerType !== "mouse" || !state.multiView) return;
-      if (e.target.closest("[data-pane-pop]")) return;
+      if (e.pointerType !== "mouse" || !state.multiView || !canControl()) return;
+      if (e.target.closest("button")) return;
       e.preventDefault();
       closePopovers();
       stage.focus();
@@ -2958,7 +3142,7 @@
       if (e.target.closest("[data-pane-pop]")) return;
       e.preventDefault();
       const hit = hitTestMultiPane(e.clientX, e.clientY);
-      if (!hit) return;
+      if (!hit) { releaseAllInputs(); return; }
       flushPendingMouseMove();
       const btn = mapMouseButton(e.button);
       state.activeButtons = e.buttons & 7;
@@ -3007,14 +3191,14 @@
   }
 
   window.addEventListener("keydown", (e) => {
-    if (!state.open || !state.hasFrame || state.pipMode || !annotateLayer.classList.contains("hidden")) return;
+    if (!canControl() || e.defaultPrevented) return;
+    if ([devicePopover, clipPopover, filesPopover].some((el) => !el.classList.contains("hidden"))) return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     const payload = buildMappedKeyPayload(e, "down");
-    state.heldKeys.set(e.code || e.key, payload);
-    sendControl(payload);
+    if (sendControl(payload)) state.heldKeys.set(e.code || e.key, payload);
   });
 
   window.addEventListener("keyup", (e) => {
@@ -3672,11 +3856,16 @@
   document.addEventListener("visibilitychange", () => {
     if (!state.open) return;
     if (document.visibilityState === "hidden") {
+      releaseAllInputs();
       if (!state.paused) { state.autoPausedByHide = true; setStreamsPaused(true); }
     } else if (document.visibilityState === "visible") {
       if (state.autoPausedByHide && !state.paused) {
         state.autoPausedByHide = false;
-        setStreamsPaused(false);
+        if (!hasControlChannel() && !state.hasExplicitError && !state.reconnectTimer && state.ws?.readyState === WebSocket.CLOSED) {
+          onTransportLost();
+        } else {
+          setStreamsPaused(false);
+        }
       }
     }
   });
@@ -3916,6 +4105,8 @@
     linkTabList.innerHTML = tabsHtml + splitBtnHtml + dockBtnHtml;
 
     if (linkTabRdpTools) linkTabRdpTools.classList.toggle("hidden", !showingRdp);
+    const current = linkTabList.querySelector(".link-wtab.active");
+    current?.scrollIntoView({ inline: "nearest", block: "nearest" });
     if (barAnnotateBtn) barAnnotateBtn.classList.toggle("hidden", state.standalone);
     syncPresetButtons();
     syncAudioUI();
@@ -3964,20 +4155,12 @@
       if (state.multiView) {
         exitMultiView(nextDisp);
       } else {
-        const changedDisp = state.display !== nextDisp;
-        state.display = nextDisp;
-        if (changedDisp) {
-          resetH264Decoder();
-          state.hasFrame = false;
-          showStatus("正在切换显示器...", "正在请求新显示器关键帧", { loading: true });
-          startConnectWatchdog(state.ws, "display");
-        }
-        syncDeviceUI();
-        sendControl({ type: "config", paused: false, display: state.display, requestKeyframe: true });
+        if (state.display !== nextDisp) requestDisplay(nextDisp);
+        else setStreamsPaused(false);
       }
     }
     renderWorkspaceTabs();
-    setTimeout(() => stage.focus(), 40);
+    stage.focus({ preventScroll: true });
   }
 
   function closeWorkspaceTab(tabId) {
@@ -4185,5 +4368,21 @@
     }
   });
 
-  window.MeshPilotRDP = { open, close, initDesktopTabs };
+  // 系统返回键逐层收起；键盘 Esc 在没有浮层时仍发给受控电脑。
+  function handleBack(keyboard) {
+    if (!inForeground() || (state.pipMode && keyboard && annotateLayer.classList.contains("hidden"))) return false;
+    if (!annotateLayer.classList.contains("hidden")) annotateCancelBtn.click();
+    else if ([clipPopover, filesPopover, devicePopover].some((p) => !p.classList.contains("hidden")) ||
+      moreMobile.getAttribute("aria-expanded") === "true") closePopovers();
+    else if (!textBar.classList.contains("hidden")) textCloseBtn.click();
+    else if (!vkbdPanel.classList.contains("hidden")) vkbdClose.click();
+    else if (keyboard) return false;
+    else if (state.hudCollapsed) { state.hudCollapsed = false; syncHudCollapseUI(); }
+    else if (state.zoom > 1.01) resetZoomBtn.click();
+    else close();
+    return true;
+  }
+
+  window.MeshPilotRDP = { open, close, initDesktopTabs, handleBack, isOpen: () => state.open,
+    handlesKeyboard: () => inForeground() && !state.pipMode };
 })();

@@ -14,6 +14,8 @@
   --text: #14171f;
   --text-muted: #5b6270;
   --text-light: #8b92a1;
+  --text-sub: var(--text-muted);
+  --text-main: var(--text);
   --border: rgba(15, 23, 42, 0.08);
   --border-strong: rgba(15, 23, 42, 0.14);
   --accent: #2563eb;
@@ -384,6 +386,42 @@ body.native-desktop .sidebar-head .new-chat-btn {
 }
 .search-input:focus + .search-kbd { opacity: 0; }
 
+.session-views {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+.session-views button {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  padding: 6px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.session-views button[aria-pressed="true"] {
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-weight: 600;
+}
+.session-views b { color: var(--accent); font-variant-numeric: tabular-nums; }
+.session-hit-meta, .session-no-hit {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  padding: 1px 10px 5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.session-hit { min-width: 0; cursor: pointer; }
+.session-hit:hover { background: var(--bg-hover); border-radius: 8px; }
+.session-item.search-focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .session-list {
   flex: 1;
   overflow-y: auto;
@@ -3187,6 +3225,25 @@ body.rdp-active {
   backdrop-filter: blur(12px);
 }
 
+.rdp-state-chip {
+  position: absolute;
+  z-index: 12;
+  top: max(14px, calc(env(safe-area-inset-top) + 8px));
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  max-width: calc(100% - 16px);
+  padding: 8px 14px;
+  border-radius: 20px;
+  color: #ffe5a1;
+  background: rgba(22, 26, 34, .92);
+  border: 1px solid #fbbf2455;
+  font-size: 12px;
+}
+#rdp-resume { top: 46%; cursor: pointer; }
+.rdp-overlay.pip-mode .rdp-state-chip { display: none; }
+.rdp-overlay.input-locked .rdp-canvas { cursor: default; }
+#rdp-more-mobile { display: none; }
 .rdp-status-card {
   position: absolute;
   z-index: 30;
@@ -3591,6 +3648,8 @@ body.rdp-standalone #rdp-bar-annotate { display: none; }
 .link-tabbar.hidden { display: none; }
 body.rdp-active .link-tabbar,
 body.rdp-standalone .link-tabbar {
+  --text-sub: #cbd5e1;
+  --text-main: #f8fafc;
   background: #0d121d;
   border-bottom-color: rgba(148, 163, 184, 0.2);
   color: #e2e8f0;
@@ -3607,6 +3666,7 @@ body.rdp-standalone .link-tabbar {
 .link-tab-list::-webkit-scrollbar { display: none; }
 
 .link-wtab {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3649,7 +3709,7 @@ body.rdp-standalone .link-wtab.active {
 }
 .link-wtab-sub {
   font-size: 10.5px;
-  opacity: 0.65;
+  opacity: 0.8;
   font-variant-numeric: tabular-nums;
 }
 .link-wtab-close {
@@ -4032,6 +4092,7 @@ body.rdp-standalone .link-wtab.active {
 .rdp-screen-pane.active-hover {
   border-color: rgba(96, 165, 250, 0.65);
 }
+.rdp-screen-pane .rdp-state-chip { top: 45%; cursor: pointer; }
 .rdp-screen-pane canvas {
   display: block;
   max-width: 100%;
@@ -4084,6 +4145,39 @@ body.rdp-standalone .link-wtab.active {
   }
   .rdp-vk-key { height: 34px; font-size: 11.5px; }
   .rdp-annotate-foot { flex-wrap: wrap; }
+  #rdp-view-only { top: calc(env(safe-area-inset-top) + 68px); }
+}
+
+/* 手机横竖屏都把退出和标注留在第一行，其他操作按需展开，不靠横向盲滑。 */
+@media (max-width: 768px), (pointer: coarse) and (max-height: 540px) {
+  .rdp-top-pill {
+    width: min(410px, calc(100vw - 16px));
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    border-radius: 23px;
+    gap: 4px;
+    padding: 5px;
+    overflow: visible;
+  }
+  .rdp-top-pill .rdp-icon-group { display: contents; }
+  .rdp-top-pill .rdp-divider, .rdp-top-pill .desktop-only, #rdp-scale-btn { display: none !important; }
+  .rdp-top-pill .rdp-icon-btn, #rdp-device-btn { min-width: 0; height: 36px; padding: 0 4px; }
+  #rdp-device-btn { grid-area: 1 / 1 / 2 / 3; justify-content: center; gap: 4px; }
+  #rdp-stats { grid-area: 1 / 3 / 2 / 5; padding: 0; text-align: center; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+  #rdp-annotate-btn { grid-area: 1 / 5 / 2 / 7; }
+  #rdp-annotate-btn .rdp-icon-label { display: inline; }
+  #rdp-more-mobile { grid-area: 1 / 7 / 2 / 8; display: inline-flex; }
+  #rdp-close-btn { grid-area: 1 / 8 / 2 / 9; }
+  #rdp-more-mobile[aria-expanded="true"] { background: #ffffff21; }
+  .rdp-top-pill .rdp-seg { grid-area: 2 / 1 / 3 / 5; justify-content: space-around; }
+  .rdp-top-pill .rdp-seg-btn { flex: 1; padding: 0 3px; height: 28px; }
+  #rdp-transport-badge { grid-area: 2 / 5 / 3 / 9; display: block; height: 32px; padding: 0 4px; }
+  #rdp-collapse-btn { grid-column: span 2; }
+  .rdp-top-pill:not(.more-open) :is(.rdp-seg, #rdp-transport-badge, .rdp-icon-group > button:not(#rdp-annotate-btn, #rdp-close-btn)) { display: none; }
+  .rdp-top-pill #rdp-collapse-btn::after { content: "收起"; }
+  .rdp-top-pill .rdp-icon-btn svg { width: 17px; height: 17px; }
+  .rdp-hud-top .rdp-popover { max-height: calc(100dvh - 156px); overflow-y: auto; }
+  .rdp-hud-bottom .rdp-mobile-quick-strip button { min-height: 34px; }
 }
 
 /* 尊重系统减弱动效设置 */
@@ -4513,6 +4607,15 @@ body.rdp-standalone .link-wtab.active {
   padding: 0 11px;
   font-size: 12.5px;
 }
+.task-search, .auto-last-run {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.task-search { padding: 10px 14px 0; }
+.task-search .search-input { flex: 1; min-width: 0; padding-inline: 10px; }
+.task-error { margin: 10px 14px 0; color: var(--red); font-size: 12px; }
+.auto-last-run { margin-top: 4px; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; }
 .auto-body {
   padding: 10px 16px 16px;
   overflow-y: auto;

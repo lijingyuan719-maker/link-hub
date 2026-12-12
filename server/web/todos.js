@@ -97,22 +97,37 @@
     }
   }
 
+  let requestSeq = 0;
+  const search = $("todo-search");
+  const refresh = $("todo-refresh");
+  const errorBox = $("todo-error");
+  search.addEventListener("input", () => { render(); bodyEl.scrollTop = 0; });
+  refresh.addEventListener("click", () => refreshTodos(false));
+
   async function refreshTodos(silent = false) {
+    const seq = ++requestSeq;
     if (!silent) {
       ui.loading = true;
+      refresh.disabled = true;
       if (ui.open && ui.mode === "list") render();
     }
     try {
       const data = await apiJson("/hub/api/todos");
+      if (seq !== requestSeq) return;
+      errorBox.textContent = "";
       ui.items = Array.isArray(data.items) ? data.items : [];
       ui.summary = data.summary || ui.summary;
       if (data.mail) ui.mail = data.mail;
       updateBadges();
     } catch (err) {
-      if (!silent) toast(err.message || "加载待办与通知失败", "error");
+      if (seq !== requestSeq) return;
+      errorBox.textContent = `加载失败：${err.message}。${ui.items.length ? "保留上次列表，" : ""}请点刷新重试。`;
     } finally {
-      ui.loading = false;
-      if (ui.open && ui.mode === "list") render();
+      if (seq === requestSeq) {
+        ui.loading = false;
+        refresh.disabled = false;
+        if (ui.open && ui.mode === "list") render();
+      }
     }
   }
 
@@ -130,6 +145,7 @@
   }
 
   function openModal(initialTab) {
+    search.value = "";
     ui.open = true;
     ui.mode = "list";
     if (initialTab) {
@@ -328,6 +344,15 @@
       list = ui.items.filter((x) => x.kind !== "notice" && x.status === "done");
     }
 
+    if (!ui.items.length && errorBox.textContent) return tabsHtml;
+    const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    if (terms.length) {
+      list = list.filter((it) => {
+        const text = [it.title, it.detail, it.note, it.tags].join(" ").toLowerCase();
+        return terms.every((word) => text.includes(word));
+      });
+      if (!list.length) return tabsHtml + '<div class="todo-empty">当前分类没有匹配的事项</div>';
+    }
     if (!list.length) {
       const emptyTips = {
         todo: "当前没有待办事项",
@@ -399,6 +424,8 @@
   }
 
   function render() {
+    $("todo-tools").classList.toggle("hidden", ui.mode !== "list");
+    errorBox.classList.toggle("hidden", ui.mode !== "list" || !errorBox.textContent);
     updateBadges();
     if (ui.mode === "form") {
       if (newBtn) newBtn.classList.add("hidden");
@@ -669,7 +696,9 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && ui.open) closeModal();
+    if (e.key !== "Escape" || !ui.open || e.defaultPrevented || e.isComposing) return;
+    if (ui.mode === "form") cancelBtn.click();
+    else closeModal();
   });
 
   window.addEventListener("meshpilot:todos-changed", () => {

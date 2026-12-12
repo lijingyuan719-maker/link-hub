@@ -220,6 +220,24 @@ func buildHealthzPayload(brain AgentAdapter, frontendVersion, stagedBin string) 
 	}
 }
 
+// 以首条已显示消息为锚点向前翻页，期间追加新消息也不会改变分页边界。
+func messageWindow(msgs []HubMessage, before string, limit int) ([]HubMessage, bool, bool) {
+	end := len(msgs)
+	if before != "" {
+		for end > 0 && msgs[end-1].ID != before {
+			end--
+		}
+		if end == 0 {
+			return nil, false, false
+		}
+		end--
+	}
+	if limit > 0 && end > limit {
+		return msgs[end-limit : end], true, true
+	}
+	return msgs[:end], false, true
+}
+
 func main() {
 	listenAddr := envOr("AGENTHUB_LISTEN", "127.0.0.1:4100")
 	opencodeURL := envOr("OPENCODE_URL", "http://127.0.0.1:4096")
@@ -1017,13 +1035,11 @@ func main() {
 			return
 		}
 		total := len(msgs)
-		hasMore := false
-		outMsgs := msgs
-		if limitStr := strings.TrimSpace(r.URL.Query().Get("limit")); limitStr != "" {
-			if limit, perr := strconv.Atoi(limitStr); perr == nil && limit > 0 && total > limit {
-				outMsgs = msgs[total-limit:]
-				hasMore = true
-			}
+		limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+		outMsgs, hasMore, found := messageWindow(msgs, r.URL.Query().Get("before"), limit)
+		if !found {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "历史消息已变化，请重新打开对话"})
+			return
 		}
 		if r.URL.Query().Get("lite") == "1" {
 			outMsgs = compactMessagesForLite(outMsgs)

@@ -9,6 +9,8 @@
     modelsLoading: false,
     modelsError: "",
     sessions: [],
+    sessionView: "projects",
+    searchFocus: "",
     quota: null,
     quotaLoading: false,
     currentSessionId: null,
@@ -19,7 +21,8 @@
     loadingMoreHistory: false,
     sessionCache: new Map(), // 会话消息内存缓存（最多 15 条），切换回秒开
     toolDetailsCache: new Map(), // 按需拉取的工具详情缓存
-    fullHistoryLoaded: new Set(),
+    historyLimits: new Map(),
+    readingPositions: new Map(),
     draftNodeId: "mac",
     draftProjectDir: "",
     draftModel: { providerID: "", id: "" },
@@ -27,7 +30,8 @@
     unreadDoneSessions: new Set(),
     activeAutomationBySession: new Map(), // 按会话记录当前启用中的云端自动化任务（用于侧边栏实时时钟标记）
     streaming: false,
-    sending: false,
+    sendingSessions: new Set(),
+    get sending() { return this.sendingSessions.has(this.currentSessionId); },
     streamStartedAt: 0,
     livePhase: "",
     liveTimerHandle: null,
@@ -462,11 +466,14 @@
     }
     if (state.frontendVersion === ver || state.updateAvailable) return;
     state.updateAvailable = true;
-    const input = $("composer-input");
-    const hasDraft = Boolean((input && input.value.trim()) || state.attachments.length || state.streaming);
-    if (!hasDraft) {
+    const canRefresh = () => !state.drafts.size && !state.attachments.length && !state.sendingSessions.size &&
+      !$("composer-input")?.value.trim() && !state.streaming && !window.MeshPilotRDP?.isOpen();
+    if (canRefresh()) {
       showToast("界面已更新，正在刷新...", "info", 1200);
-      setTimeout(() => location.reload(), 900);
+      setTimeout(() => {
+        if (canRefresh()) location.reload();
+        else $("update-notice")?.classList.remove("hidden");
+      }, 900);
     } else if ($("update-notice")) {
       $("update-notice").classList.remove("hidden");
     }
@@ -1397,10 +1404,42 @@
   }
 
   function renderSessions() {
-    const kw = $("session-search").value.trim().toLowerCase();
+    const terms = $("session-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const el = $("session-list");
-
     const activeSessions = state.sessions.filter((s) => !s.archived);
+    const views = [
+      ["projects", "项目"], ["recent", "最近"],
+      ["busy", "运行", activeSessions.filter((s) => s.busy).length],
+      ["drafts", "草稿", state.sessions.filter((s) => state.drafts.has(s.id)).length],
+    ];
+    const view = state.sessionView;
+    const buttons = views.map(([key, label, count]) =>
+      `<button type="button" data-session-view="${key}" aria-pressed="${view === key}">${label}${count ? ` <b>${count}</b>` : ""}</button>`
+    ).join("");
+    const strip = $("session-views");
+    if (strip._buttons !== buttons) { strip.innerHTML = buttons; strip._buttons = buttons; }
+    if (terms.length || view !== "projects") {
+      const projectNames = new Map(state.favorites.map((f) => [`${f.nodeId || "mac"}|${f.projectDir}`, f.label]));
+      const results = state.sessions.filter((s) => {
+        if (view === "busy" && (!s.busy || s.archived)) return false;
+        if (view === "drafts" && !state.drafts.has(s.id)) return false;
+        if (!terms.length && view === "recent" && s.archived) return false;
+        const haystack = [s.title, s.nodeId, nodeDisplayName(s.nodeId), s.projectDir, sessionHomeDir(s),
+          projectNames.get(`${sessionHomeNode(s)}|${sessionHomeDir(s)}`),
+          s.model?.providerID, s.model?.id, s.archived ? "已归档" : ""].join(" ").toLowerCase();
+        return terms.every((term) => haystack.includes(term));
+      }).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      const html = results.map((s) => {
+        const meta = [s.archived ? "已归档" : "", nodeDisplayName(s.nodeId), shortDir(s.projectDir || ""), s.model?.providerID === "codex" ? "Codex" : ""].filter(Boolean).join(" · ");
+        return `<div class="session-hit">${renderSessionItem(s)}<div class="session-hit-meta" data-jump="${esc(s.id)}">${esc(meta)}</div></div>`;
+      }).join("") || `<p class="session-no-hit">${terms.length ? "没有匹配的会话" : view === "busy" ? "没有运行中的任务" : view === "drafts" ? "没有未发送的草稿" : "暂无会话"}</p>`;
+      if (el._lastHtml !== html) { el.innerHTML = html; el._lastHtml = html; }
+      return;
+    }
+    renderProjectTree(activeSessions, el);
+  }
+
+  function renderProjectTree(activeSessions, el) {
     const archivedSessions = state.sessions.filter((s) => Boolean(s.archived));
 
     const baseOrder = ["mac", "win", "cloud"];
@@ -1414,7 +1453,7 @@
     for (const nodeId of nodeIds) {
       const nodeSessions = activeSessions.filter((s) => sessionHomeNode(s) === nodeId);
       const nodeFavs = state.favorites.filter((f) => (f.nodeId || "mac") === nodeId);
-      if (!kw && nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
+      if (nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
         continue;
       }
 
@@ -1447,19 +1486,7 @@
         }
       }
 
-      let projects = [...projMap.values()];
-      if (kw) {
-        projects = projects
-          .map((p) => {
-            const projMatch = p.label.toLowerCase().includes(kw) || p.dir.toLowerCase().includes(kw);
-            const matchedSessions = p.sessions.filter(
-              (s) => projMatch || s.title.toLowerCase().includes(kw) || (s.projectDir || "").toLowerCase().includes(kw)
-            );
-            return { ...p, sessions: matchedSessions, _matched: projMatch || matchedSessions.length > 0 };
-          })
-          .filter((p) => p._matched);
-        if (!projects.length) continue;
-      }
+      const projects = [...projMap.values()];
 
       const customOrder = Array.isArray(state.projOrder[nodeId]) ? state.projOrder[nodeId] : [];
       projects.sort((a, b) => {
@@ -1473,7 +1500,7 @@
         return a.label.localeCompare(b.label, "zh-CN");
       });
 
-      if (!kw && !state.expandedProjs.init && state.sessions.length > 0 && projects.length > 0) {
+      if (!state.expandedProjs.init && state.sessions.length > 0 && projects.length > 0) {
         const firstKey = `proj:${nodeId}|${projects[0].dir}`;
         state.expandedProjs.keys.add(firstKey);
         autoExpandedAny = true;
@@ -1481,11 +1508,11 @@
 
       const nodeInfo = findNode(nodeId);
       const nodeKey = `node:${nodeId}`;
-      const nodeCollapsed = !kw && state.collapsedNodes.has(nodeKey);
+      const nodeCollapsed = state.collapsedNodes.has(nodeKey);
       const totalCount = projects.reduce((acc, p) => acc + p.sessions.length, 0);
 
-      let projLimit = kw ? projects.length : (state.projLimits[nodeId] || 5);
-      if (!kw && state.currentSessionId) {
+      let projLimit = (state.projLimits[nodeId] || 5);
+      if (state.currentSessionId) {
         const curIdx = projects.findIndex((p) => p.sessions.some((s) => s.id === state.currentSessionId));
         if (curIdx >= projLimit) {
           projLimit = curIdx + 1;
@@ -1497,11 +1524,11 @@
         const projKey = `proj:${nodeId}|${p.dir}`;
         const hasCurrent = Boolean(state.currentSessionId && p.sessions.some((s) => s.id === state.currentSessionId));
         // 仅按用户的展开/折叠偏好决定（搜索时临时展开），允许折叠包含当前选中对话的项目分组
-        const projExpanded = Boolean(kw) || state.expandedProjs.keys.has(projKey);
+        const projExpanded = state.expandedProjs.keys.has(projKey);
         const iconSvg = p.dir ? FOLDER_SVG : CHAT_SVG;
 
         // 每个项目默认展示 5 条对话，按 5 条步进展开/收起
-        let sessLimit = kw ? p.sessions.length : (state.sessionLimits[projKey] || 5);
+        let sessLimit = (state.sessionLimits[projKey] || 5);
         if (hasCurrent) {
           const sIdx = p.sessions.findIndex((s) => s.id === state.currentSessionId);
           if (sIdx >= sessLimit) {
@@ -1514,7 +1541,7 @@
         let sessionsHtml = p.sessions.length
           ? visibleSessions.map(renderSessionItem).join("")
           : `<div class="tree-empty-hint">暂无对话，点右侧新建</div>`;
-        if (!kw && (remSessions > 0 || sessLimit > 5)) {
+        if ((remSessions > 0 || sessLimit > 5)) {
           sessionsHtml += `
             <div class="tree-more-row">
               ${remSessions > 0 ? `<button class="tree-more-btn" type="button" data-more-sessions="${esc(projKey)}">展开更多（还有 ${remSessions} 条）</button>` : ""}
@@ -1557,7 +1584,7 @@
       }).join("") || `<div class="tree-empty-hint">暂无项目对话</div>`;
 
       const remProjs = projects.length - visibleProjects.length;
-      if (!kw && remProjs > 0) {
+      if (remProjs > 0) {
         projHtml += `<div class="tree-more-row"><button class="tree-more-btn" type="button" data-more-projs="${esc(nodeId)}">展开更多项目（还有 ${remProjs} 个）</button></div>`;
       }
 
@@ -1595,21 +1622,14 @@
       saveTreePrefs();
     }
 
-    const matchedArchived = kw
-      ? archivedSessions.filter((s) =>
-          (s.title || "").toLowerCase().includes(kw) ||
-          (s.projectDir || "").toLowerCase().includes(kw) ||
-          nodeDisplayName(s.nodeId || "mac").toLowerCase().includes(kw)
-        )
-      : archivedSessions;
-    if (matchedArchived.length > 0) {
-      const hasCurrentArchived = Boolean(state.currentSessionId && matchedArchived.some((s) => s.id === state.currentSessionId));
-      const archExpanded = Boolean(kw) || state.showArchived;
-      const sortedArch = [...matchedArchived].sort((a, b) => (b.archivedAt || b.updatedAt || 0) - (a.archivedAt || a.updatedAt || 0));
-      const limit = kw ? sortedArch.length : state.archivedLimit;
+    if (archivedSessions.length > 0) {
+      const hasCurrentArchived = Boolean(state.currentSessionId && archivedSessions.some((s) => s.id === state.currentSessionId));
+      const archExpanded = state.showArchived;
+      const sortedArch = [...archivedSessions].sort((a, b) => (b.archivedAt || b.updatedAt || 0) - (a.archivedAt || a.updatedAt || 0));
+      const limit = state.archivedLimit;
       const visibleArch = sortedArch.slice(0, limit);
       const remArch = sortedArch.length - visibleArch.length;
-      const archMoreHtml = (!kw && remArch > 0)
+      const archMoreHtml = (remArch > 0)
         ? `<div class="tree-more-row"><button class="tree-more-btn" type="button" data-more-archived="1">展开更多归档（还有 ${remArch} 条）</button></div>`
         : "";
       const archActiveDot = (hasCurrentArchived && !archExpanded)
@@ -1624,7 +1644,7 @@
               <span class="tree-node-name">已归档</span>
               ${archActiveDot}
             </div>
-            <span class="tree-count">${matchedArchived.length}</span>
+            <span class="tree-count">${archivedSessions.length}</span>
           </div>
           ${archExpanded ? `<div class="tree-sessions">${visibleArch.map(renderSessionItem).join("")}${archMoreHtml}</div>` : ""}
         </div>
@@ -2145,7 +2165,7 @@
           key: "__load_more__",
           className: "load-more-row",
           msgId: "",
-          innerHtml: `<button id="load-more-history-btn" class="load-more-history-btn" type="button" ${state.loadingMoreHistory ? "disabled" : ""}>${state.loadingMoreHistory ? "正在加载历史消息..." : `↑ 加载更早的历史消息${hiddenCount > 0 ? `（还有 ${hiddenCount} 条）` : ""}`}</button>`,
+          innerHtml: `<button id="load-more-history-btn" class="load-more-history-btn" type="button" ${state.loadingMoreHistory ? "disabled" : ""}>${state.loadingMoreHistory ? "正在加载…" : `↑ 查看前 ${Math.min(24, hiddenCount)} 条 · 还有 ${hiddenCount} 条`}</button>`,
         });
       }
       for (let mIdx = 0; mIdx < totalMsgs; mIdx++) {
@@ -2314,20 +2334,24 @@
     const inp = $("composer-input");
     if (!inp) return;
     const key = state.currentSessionId || "__new__";
+    const hadDraft = state.drafts.has(key);
     const val = inp.value;
-    if (val && val.trim()) {
-      state.drafts.set(key, val);
+    if (val.trim() || state.attachments.length) {
+      state.drafts.set(key, { text: val, attachments: [...state.attachments] });
     } else {
       state.drafts.delete(key);
     }
+    if (hadDraft !== state.drafts.has(key) && state.currentSessionId) renderSessions();
   }
 
   function restoreSessionDraft(sessionId) {
     const inp = $("composer-input");
     if (!inp) return;
     const key = sessionId || "__new__";
-    const saved = state.drafts.get(key) || "";
-    inp.value = saved;
+    const saved = state.drafts.get(key);
+    inp.value = saved?.text || "";
+    state.attachments = saved?.attachments.slice() || [];
+    renderAttachments();
     inp.style.height = "auto";
     if (saved) {
       inp.style.height = Math.min(inp.scrollHeight, 180) + "px";
@@ -2576,7 +2600,7 @@
 
   function messagesUrl(id) {
     const base = `/hub/api/sessions/${encodeURIComponent(id)}/messages`;
-    return state.fullHistoryLoaded.has(id) ? `${base}?lite=1` : `${base}?limit=24&lite=1`;
+    return `${base}?limit=${state.historyLimits.get(id) || 24}&lite=1`;
   }
 
   function writeSessionCache(id, msgs, total, hasMore) {
@@ -2586,6 +2610,8 @@
     if (state.sessionCache.size > 15) {
       const oldestKey = state.sessionCache.keys().next().value;
       state.sessionCache.delete(oldestKey);
+      state.readingPositions.delete(oldestKey);
+      state.historyLimits.delete(oldestKey);
     }
   }
 
@@ -2593,36 +2619,58 @@
     const sid = state.currentSessionId;
     if (!sid || state.loadingMoreHistory) return;
     const sc = $("chat-scroll");
-    const prevDistFromBottom = sc ? (sc.scrollHeight - sc.scrollTop) : 0;
+    const before = state.messages[0]?.id;
+    if (!before) return;
     state.loadingMoreHistory = true;
     renderMessages("none");
     try {
-      const res = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/messages?lite=1`);
+      const res = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/messages?lite=1&limit=24&before=${encodeURIComponent(before)}`);
       if (state.currentSessionId !== sid) return;
-      state.fullHistoryLoaded.add(sid);
-      state.messages = mergePreviewUrls(res.messages);
+      if (state.messages[0]?.id !== before) {
+        state.loadingMoreHistory = false;
+        renderMessages("none");
+        return;
+      }
+      const anchor = $("messages-wrap").querySelector("[data-msg-id]");
+      const oldY = anchor?.getBoundingClientRect().top;
+      const prevTop = sc.scrollTop;
+      const seen = new Set(state.messages.map((m) => m.id));
+      state.messages = [...mergePreviewUrls(res.messages).filter((m) => !seen.has(m.id)), ...state.messages];
+      state.historyLimits.set(sid, Math.max(24, state.messages.length));
       state.totalMessages = res.total || state.messages.length;
-      state.hasMoreHistory = false;
+      state.hasMoreHistory = Boolean(res.hasMore);
       state.loadingMoreHistory = false;
-      writeSessionCache(sid, state.messages, state.totalMessages, false);
+      writeSessionCache(sid, state.messages, state.totalMessages, state.hasMoreHistory);
       renderMessages("none");
-      if (sc) {
-        sc.scrollTop = Math.max(0, sc.scrollHeight - prevDistFromBottom);
+      if (anchor?.isConnected) {
+        sc.scrollTop = prevTop + anchor.getBoundingClientRect().top - oldY;
         updateScrollBottomBtn();
       }
     } catch (err) {
+      if (state.currentSessionId !== sid) return;
       state.loadingMoreHistory = false;
       renderMessages("none");
       showToast(err.message || "加载历史消息失败", "error");
     }
   }
 
+  function saveReadingPosition() {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    const sc = $("chat-scroll");
+    if (isNearBottom(sc)) state.readingPositions.delete(sid);
+    else state.readingPositions.set(sid, sc.scrollTop);
+  }
+
   async function selectSession(id) {
     const isSwitching = id !== state.currentSessionId;
+    saveReadingPosition();
     saveCurrentDraft();
     state.unreadDoneSessions.delete(id);
     state.currentSessionId = id;
     if (isSwitching) {
+      state.loadingMoreHistory = false;
+      state.streaming = Boolean(currentSession()?.busy);
       ensureSessionGroupExpanded(id);
     }
     state.streamStartedAt = 0;
@@ -2649,7 +2697,13 @@
       } else {
         stopLiveTimer();
       }
-      renderMessages("force");
+      const position = state.readingPositions.get(id);
+      state.autoScrollLocked = position === undefined;
+      renderMessages(state.autoScrollLocked ? "force" : "none");
+      if (position !== undefined) {
+        $("chat-scroll").scrollTop = position;
+        updateScrollBottomBtn();
+      }
     } else if (wrap) {
       state.hasMoreHistory = false;
       state.totalMessages = 0;
@@ -2718,6 +2772,7 @@
   }
 
   function startNewChat(nodeId, projectDir) {
+    saveReadingPosition();
     saveCurrentDraft();
     if (typeof nodeId === "string" && nodeId) {
       state.draftNodeId = nodeId;
@@ -2726,6 +2781,7 @@
       state.draftProjectDir = projectDir;
     }
     state.currentSessionId = null;
+    state.loadingMoreHistory = false;
     state.detachedSession = null;
     try { sessionStorage.removeItem("agenthub_last_session"); } catch {}
     state.messages = [];
@@ -3359,97 +3415,110 @@
   }
 
   async function submitPromptText(text, uploadedImages = [], previewUrls = [], optimisticText = "", opts = {}) {
-    const hadSession = Boolean(state.currentSessionId);
-    const shouldInterrupt = Boolean(opts && opts.interrupt);
-    state.drafts.delete(state.currentSessionId || "__new__");
-    state.drafts.delete("__new__");
-    state.autoScrollLocked = true;
-    state.streaming = true;
-    if (shouldInterrupt || !state.streamStartedAt) {
-      state.streamStartedAt = Date.now();
-    }
-    if (shouldInterrupt) {
-      state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
-      state.livePhase = "正在打断当前步骤并切换新指令…";
-      showToast("已打断当前生成，切换为新指令", "info", 2000);
-    } else {
-      state.livePhase = hadSession ? "正在建立云端连接…" : "正在创建对话并连接云端…";
-    }
-
+    // 发送对象在点击时确定；上传、新建会话等异步步骤不能重新读取当前标签。
+    const target = opts.target || { id: state.currentSessionId, model: activeModel() };
+    const shouldInterrupt = Boolean(opts.interrupt);
     const nowMs = Date.now();
     const localId = "local-" + nowMs;
     const pendingId = "pending-" + nowMs;
-    state.messages.push(
-      {
-        id: localId,
-        role: "user",
-        text: optimisticText || text,
-        previewUrls,
-        createdAt: nowMs,
-      },
-      {
-        id: pendingId,
-        role: "assistant",
-        pending: true,
-        createdAt: nowMs,
-        parts: [],
+    if (state.currentSessionId === target.id) {
+      state.autoScrollLocked = true;
+      state.streaming = true;
+      if (shouldInterrupt || !state.streamStartedAt) {
+        state.streamStartedAt = Date.now();
       }
-    );
-    if (state.currentSessionId) syncSessionBusy(state.currentSessionId, true);
-    updateSendButton();
-    startLiveTimer();
-    renderMessages("force");
+      if (shouldInterrupt) {
+        state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
+        state.livePhase = "正在打断当前步骤并切换新指令…";
+      } else {
+        state.livePhase = target.id ? "正在建立云端连接…" : "正在创建对话并连接云端…";
+      }
 
-    const rows = $("messages-wrap").querySelectorAll(".msg-row.user");
-    const lastUser = rows[rows.length - 1];
-    if (lastUser) lastUser.classList.add("enter-anim");
+      state.messages.push(
+        {
+          id: localId,
+          role: "user",
+          text: optimisticText || text,
+          previewUrls,
+          createdAt: nowMs,
+        },
+        {
+          id: pendingId,
+          role: "assistant",
+          pending: true,
+          createdAt: nowMs,
+          parts: [],
+        }
+      );
+      if (state.currentSessionId) syncSessionBusy(state.currentSessionId, true);
+      updateSendButton();
+      startLiveTimer();
+      renderMessages("force");
+
+      const rows = $("messages-wrap").querySelectorAll(".msg-row.user");
+      const lastUser = rows[rows.length - 1];
+      if (lastUser) lastUser.classList.add("enter-anim");
+    }
 
     try {
-      if (!state.currentSessionId) {
-        const titleSeed = text || (uploadedImages.length ? `图片分析 · ${uploadedImages[0].name}` : "新对话");
-        const title = titleSeed.replace(/\s+/g, " ").slice(0, 22) || "新对话";
-        const created = await api("/hub/api/sessions", {
+      if (!target.id) {
+        const titleSeed = text || uploadedImages[0]?.name || "新对话";
+        const title = titleSeed.replace(/\s+/g, " ").slice(0, 22);
+        const { session } = await api("/hub/api/sessions", {
           method: "POST",
-          body: JSON.stringify({
-            title,
-            nodeId: state.draftNodeId,
-            projectDir: state.draftProjectDir,
-            model: state.draftModel,
-          }),
+          body: JSON.stringify({ title, nodeId: target.nodeId, projectDir: target.projectDir, model: target.model }),
         });
-        state.sessions.unshift(created.session);
-        state.currentSessionId = created.session.id;
-        ensureSessionGroupExpanded(created.session.id);
-        try { sessionStorage.setItem("agenthub_last_session", created.session.id); } catch {}
-        syncSessionBusy(state.currentSessionId, true);
+        if (!state.sessions.some((s) => s.id === session.id)) state.sessions.unshift(session);
+        state.sendingSessions.delete(null);
+        target.id = session.id;
+        state.sendingSessions.add(target.id);
+        if (!state.currentSessionId) {
+          state.currentSessionId = target.id;
+          state.drafts.delete("__new__");
+          saveCurrentDraft();
+          ensureSessionGroupExpanded(target.id);
+          try { sessionStorage.setItem("agenthub_last_session", target.id); } catch {}
+          renderTopContext();
+          subscribeSessionWS(target.id);
+        }
         renderSessions();
-        renderTopContext();
-        subscribeSessionWS(state.currentSessionId);
       }
 
-      state.livePhase = shouldInterrupt ? "已打断上一轮，正在发送新指令…" : "正在发送指令至云端中枢…";
-      refreshLivePhaseDOM();
-
-      const promptRes = await api(`/hub/api/sessions/${encodeURIComponent(state.currentSessionId)}/prompt`, {
+      syncSessionBusy(target.id, true);
+      if (state.currentSessionId === target.id) {
+        state.livePhase = shouldInterrupt ? "正在切换新指令…" : "正在发送指令至云端中枢…";
+        refreshLivePhaseDOM();
+      }
+      const promptRes = await api(`/hub/api/sessions/${encodeURIComponent(target.id)}/prompt`, {
         method: "POST",
-        body: JSON.stringify({ text, images: uploadedImages, model: activeModel(), interrupt: shouldInterrupt }),
+        body: JSON.stringify({ text, images: uploadedImages, model: target.model, interrupt: shouldInterrupt }),
       });
-      if (promptRes && promptRes.userMessageId) {
-        const localMsg = state.messages.find((m) => m.id === localId);
-        if (localMsg) localMsg.id = promptRes.userMessageId;
+      if (promptRes?.userMessageId && previewUrls.length) state.previewUrls[promptRes.userMessageId] = previewUrls;
+      if (state.currentSessionId !== target.id) {
+        state.sessionCache.delete(target.id);
+        return true;
       }
+      const localMsg = state.messages.find((m) => m.id === localId);
+      if (localMsg && promptRes?.userMessageId) localMsg.id = promptRes.userMessageId;
       if (state.messages.some((m) => m.id === pendingId && m.pending)) {
         state.livePhase = "已连上云端大脑，正在唤醒 Agent…";
         refreshLivePhaseDOM();
       }
+      return true;
     } catch (err) {
-      state.streaming = false;
-      stopLiveTimer();
-      state.messages = state.messages.filter((m) => m.id !== pendingId);
-      if (state.currentSessionId) syncSessionBusy(state.currentSessionId, false);
-      updateSendButton();
-      state.messages.push({ id: "err-" + Date.now(), role: "error", text: err.message, createdAt: Date.now() });
-      renderMessages("force");
+      if (target.id) {
+        syncSessionBusy(target.id, false);
+        state.sessionCache.delete(target.id);
+      }
+      if (state.currentSessionId === target.id) {
+        state.streaming = false;
+        stopLiveTimer();
+        state.messages = state.messages.filter((m) => m.id !== pendingId && m.id !== localId);
+        state.messages.push({ id: "err-" + Date.now(), role: "error", text: err.message, createdAt: Date.now() });
+        renderMessages("force");
+        updateSendButton();
+      }
+      throw err;
     }
   }
 
@@ -3461,19 +3530,19 @@
     const sid = state.currentSessionId;
     try {
       await api(`/hub/api/sessions/${encodeURIComponent(sid)}/interrupt`, { method: "POST" });
-    } catch (err) {
-      showToast(err.message || "中止请求失败", "error");
-    } finally {
+      syncSessionBusy(sid, false);
+      if (state.currentSessionId !== sid) return;
       state.streaming = false;
       stopLiveTimer();
       state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
-      syncSessionBusy(sid, false);
       updateSendButton();
+    } catch (err) {
+      showToast(err.message || "中止请求失败", "error");
     }
   }
 
   async function handleSend() {
-    if (state.sending) return;
+    if (state.sending) return false;
     const wasStreaming = Boolean(state.streaming);
 
     const input = $("composer-input");
@@ -3484,7 +3553,13 @@
     const uploadAttachments = pendingAtts.filter((a) => a.kind === "image" || a.kind === "file");
     const text = rawText;
 
-    state.sending = true;
+    const target = { id: state.currentSessionId, nodeId: activeNodeId(), projectDir: activeProjectDir(), model: activeModel() };
+    state.sendingSessions.add(target.id);
+    input.value = "";
+    input.style.height = "auto";
+    state.attachments = [];
+    saveCurrentDraft();
+    renderAttachments();
     state.streamStartedAt = Date.now();
     const sendNode = findNode(activeNodeId());
     if (sendNode && sendNode.hasLocalMcp && !sendNode.online && LOCAL_CLIENT_NODE_ID && sendNode.id === LOCAL_CLIENT_NODE_ID) {
@@ -3518,19 +3593,25 @@
         if (att.kind === "image" && att.previewUrl) previewUrls.push(att.previewUrl);
       }
 
-      input.value = "";
-      input.style.height = "auto";
-      state.attachments = [];
-      renderAttachments();
-
       const attTags = uploadedImages.map((a) => (a.kind === "file" ? `[文件: ${a.name}]` : `[图片: ${a.name}]`)).join(" ");
       const optimisticText = text && attTags ? `${text}\n${attTags}` : (text || attTags);
-      await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming });
+      return await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming, target });
     } catch (err) {
-      if (!state.streaming) stopLiveTimer();
-      showToast(err.message || "发送失败", "error");
+      const key = target.id || "__new__";
+      const draft = state.drafts.get(key);
+      state.drafts.set(key, {
+        text: [text, draft?.text].filter(Boolean).join("\n"),
+        attachments: [...pendingAtts, ...(draft?.attachments || [])],
+      });
+      if (target.id === state.currentSessionId) {
+        if (!state.streaming) stopLiveTimer();
+        restoreSessionDraft(target.id);
+      }
+      renderSessions();
+      showToast(`${err.message || "发送失败"}，已保留原会话草稿`, "error");
+      return false;
     } finally {
-      state.sending = false;
+      state.sendingSessions.delete(target.id);
       updateSendButton();
     }
   }
@@ -3548,7 +3629,7 @@
       showToast("未找到可重试的上一条提问", "error");
       return;
     }
-    await submitPromptText(userText, [], [], userText);
+    await submitPromptText(userText, [], [], userText).catch((err) => showToast(err.message, "error"));
   }
 
   function renderAttachments() {
@@ -3755,11 +3836,11 @@
 
   async function updateContextBinding(patch) {
     if (state.currentSessionId) {
+      const sess = currentSession();
       await api(`/hub/api/sessions/${encodeURIComponent(state.currentSessionId)}`, {
         method: "PATCH",
         body: JSON.stringify(patch),
       });
-      const sess = currentSession();
       if (sess) {
         // 切换顶部工作机器或目录前先冻结原左侧归属位置，避免对话在左侧目录树发生漂移
         if ((patch.nodeId !== undefined || patch.projectDir !== undefined) && !sess.homeNodeId) {
@@ -3941,13 +4022,24 @@
     $("app-view").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
   }
 
-  window.__agentHubHandleBack = () => {
+  window.__agentHubHandleBack = (keyboard = false) => {
     if (!$("img-lightbox").classList.contains("hidden")) {
       closeLightbox();
       return true;
     }
     if (!$("dialog-modal").classList.contains("hidden")) {
       closeDialog(false);
+      return true;
+    }
+    if (window.MeshPilotRDP?.handleBack(keyboard)) return true;
+    for (const id of ["auto", "todo"]) {
+      if (!$(id + "-modal").classList.contains("hidden")) {
+        $(id + ($(id + "-foot").classList.contains("hidden") ? "-close-btn" : "-form-cancel")).click();
+        return true;
+      }
+    }
+    if (!$("organize-modal").classList.contains("hidden")) {
+      closeOrganizeModal();
       return true;
     }
     if (!$("quota-modal").classList.contains("hidden")) {
@@ -4012,7 +4104,50 @@
   });
 
   $("new-chat-btn").addEventListener("click", () => startNewChat());
-  $("session-search").addEventListener("input", renderSessions);
+  const sessionSearch = $("session-search");
+  function resetSessionView() {
+    state.searchFocus = "";
+    renderSessions();
+    $("session-list").scrollTop = 0;
+  }
+  $("session-views").addEventListener("click", (e) => {
+    const mode = e.target.closest("[data-session-view]")?.dataset.sessionView;
+    if (!mode) return;
+    state.sessionView = mode;
+    if (mode === "projects") sessionSearch.value = "";
+    resetSessionView();
+  });
+  $("session-list").addEventListener("click", (e) => {
+    const id = e.target.closest("[data-jump]")?.dataset.jump;
+    if (id) selectSession(id);
+  });
+  sessionSearch.addEventListener("input", resetSessionView);
+  sessionSearch.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" && sessionSearch.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      sessionSearch.value = "";
+      resetSessionView();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
+    const rows = Array.from($("session-list").querySelectorAll(".session-item"));
+    if (!rows.length) return;
+    e.preventDefault();
+    const index = rows.findIndex((r) => r.dataset.id === state.searchFocus);
+    if (e.key === "Enter") {
+      selectSession(rows[Math.max(index, 0)].dataset.id);
+      sessionSearch.blur();
+      return;
+    }
+    const n = index < 0 ? (e.key === "ArrowUp" ? rows.length - 1 : 0) :
+      (index + rows.length + (e.key === "ArrowUp" ? -1 : 1)) % rows.length;
+    rows[index]?.classList.remove("search-focus");
+    rows[n].classList.add("search-focus");
+    rows[n].scrollIntoView({ block: "nearest" });
+    state.searchFocus = rows[n].dataset.id;
+  });
   $("menu-btn").addEventListener("click", () => {
     openMobileDrawer();
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "drawer" } }));
@@ -5010,6 +5145,7 @@
 
   // 所有非图片文件（含 .html/.md/.txt/.json/.py/.xlsx/.pdf 等）统一走云端临时文件上传，不再展开到消息正文刷屏
   async function addAttachmentFiles(files) {
+    const before = state.attachments.length;
     for (const file of files) {
       if (!file) continue;
       const mime = (file.type || "").toLowerCase();
@@ -5036,7 +5172,9 @@
         });
       }
     }
+    saveCurrentDraft();
     renderAttachments();
+    return state.attachments.length - before;
   }
 
   $("file-input").addEventListener("change", async (e) => {
@@ -5115,16 +5253,19 @@
     if (removed && removed.previewUrl) {
       try { URL.revokeObjectURL(removed.previewUrl); } catch {}
     }
+    saveCurrentDraft();
     renderAttachments();
   });
 
   document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
-      if (window.__agentHubHandleBack && window.__agentHubHandleBack()) {
+      if (window.__agentHubHandleBack(true)) {
         e.preventDefault();
       }
       return;
     }
+    if (window.MeshPilotRDP?.handlesKeyboard()) return;
     const mod = e.metaKey || e.ctrlKey;
     if (!mod) return;
     if (e.key.toLowerCase() === "k") {
@@ -5341,6 +5482,7 @@
     getActiveNodeId: () => activeNodeId(),
     getActiveProjectDir: () => activeProjectDir(),
     attachFiles: (files) => addAttachmentFiles(files),
+    hasDraft: () => Boolean(composer.value.trim() || state.attachments.length || state.sending),
     showToast: (msg, type) => showToast(msg, type),
     confirmDialog: (opts) => openDialogModal(opts),
     getCurrentSessionId: () => state.currentSessionId,
@@ -5372,7 +5514,7 @@
         composer.dispatchEvent(new Event("input"));
       }
       if (autoSend) {
-        await handleSend();
+        return handleSend();
       } else if (composer) {
         composer.focus();
       }
@@ -5419,10 +5561,7 @@
       }
     } else {
       showApp();
-      await loadAll().catch(() => {});
-      if (window.MeshPilotRDP) {
-        window.MeshPilotRDP.initDesktopTabs?.({ standalone: isDetachedWindow, mode: "chat" });
-      }
+      loadAll();
     }
   })();
 })();

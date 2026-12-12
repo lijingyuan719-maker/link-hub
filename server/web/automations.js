@@ -162,21 +162,35 @@
     bridge()?.setActiveAutomationSessions?.(activeBySession);
   }
 
+  let requestSeq = 0;
+  const search = $("auto-search");
+  const refresh = $("auto-refresh");
+  const errorBox = $("auto-error");
+  search.addEventListener("input", () => { render(); bodyEl.scrollTop = 0; });
+  refresh.addEventListener("click", () => loadAutomations(false));
+
   async function loadAutomations(silent = false) {
+    const seq = ++requestSeq;
     if (!silent) {
       ui.loading = true;
+      refresh.disabled = true;
       render();
     }
     try {
       const data = await apiJson("/hub/api/automations");
+      if (seq !== requestSeq) return;
+      errorBox.textContent = "";
       ui.tasks = Array.isArray(data.automations) ? data.automations : [];
       syncBadges();
     } catch (err) {
-      console.error("[automations] 加载或同步失败:", err);
-      if (!silent) toast(err.message || "加载自动化列表失败", "error");
+      if (seq !== requestSeq) return;
+      errorBox.textContent = `加载失败：${err.message}。${ui.tasks.length ? "保留上次列表，" : ""}请点刷新重试。`;
     } finally {
-      ui.loading = false;
-      if (ui.open && (!silent || ui.mode === "list")) render();
+      if (seq === requestSeq) {
+        ui.loading = false;
+        refresh.disabled = false;
+        if (ui.open && ui.mode === "list") render();
+      }
     }
   }
 
@@ -224,6 +238,14 @@
     render();
   }
 
+  function runLabel(run) {
+    const status = { running: "执行中", ok: "已结束", error: "执行异常", dispatched: "已派发，结果未跟踪" }[run.status] || run.status;
+    if (!run.finishedAt || !run.startedAt || run.status === "dispatched") return status;
+    const seconds = Math.max(0, (run.finishedAt - run.startedAt) / 1000);
+    const duration = seconds < 60 ? `${seconds.toFixed(1)} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`;
+    return `${status} · ${duration}`;
+  }
+
   function renderTaskRow(t) {
     const isBusy = ui.runningId === t.id || t.lastStatus === "running";
     const isExpanded = ui.expanded.has(t.id);
@@ -268,7 +290,7 @@
           <div class="auto-run-row">
             <span class="auto-run-dot ${r.status === "ok" ? "ok" : (r.status === "error" ? "err" : "run")}"></span>
             <span class="auto-run-time">${esc(formatTs(r.startedAt))}</span>
-            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.status === "error" ? esc(r.error || "执行异常") : (r.status === "running" ? "执行中" : (r.status === "dispatched" ? "已派发，未跟踪结果" : (r.trigger === "manual" ? "手动运行" : "定时触发")))}</span>
+            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.trigger === "manual" ? "手动" : "定时"} · ${esc(runLabel(r))}${r.error ? "：" + esc(r.error) : ""}</span>
             ${r.sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(r.sessionId)}">查看会话</button>` : ""}
           </div>
         `).join("")
@@ -281,6 +303,10 @@
           <div class="auto-row-main">
             <div class="auto-row-name">${esc(t.name)}</div>
             <div class="auto-row-sub">${subParts.join(`<span class="todo-sep">·</span>`)}</div>
+            ${runs.length ? `<div class="auto-last-run">
+              <span class="${runs[0].status === "error" ? "auto-err-text" : ""}">${esc(runLabel(runs[0]))}</span>
+              ${runs[0].sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(runs[0].sessionId)}">查看会话 →</button>` : ""}
+            </div>` : ""}
           </div>
           <div class="auto-row-right">
             <button type="button" class="auto-mini-run" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "运行中…" : "运行"}</button>
@@ -318,6 +344,7 @@
     if (ui.loading && !ui.tasks.length) {
       return `<div class="auto-empty"><div class="auto-empty-sub">加载中…</div></div>`;
     }
+    if (!ui.tasks.length && errorBox.textContent) return "";
     if (!ui.tasks.length) {
       const tplHtml = TEMPLATES.map((tp, idx) => `
         <button type="button" class="auto-tpl-card" data-auto-tpl="${idx}">
@@ -335,11 +362,16 @@
     }
 
     // 启用中的排前面，已暂停的沉底，扫一眼就能区分主次
-    const sorted = ui.tasks.slice().sort((a, b) => {
+    const terms = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const sorted = ui.tasks.filter((t) => {
+      const text = [t.name, t.prompt, t.nodeId, shortNodeName(t.nodeId), t.projectDir, t.model?.id, t.lastError].join(" ").toLowerCase();
+      return terms.every((term) => text.includes(term));
+    }).sort((a, b) => {
       if (Boolean(a.enabled) !== Boolean(b.enabled)) return a.enabled ? -1 : 1;
       return (a.nextRunAt || Number.MAX_SAFE_INTEGER) - (b.nextRunAt || Number.MAX_SAFE_INTEGER);
     });
 
+    if (!sorted.length) return '<div class="auto-empty">没有匹配的自动化任务</div>';
     return `<div class="auto-list">${sorted.map(renderTaskRow).join("")}</div>`;
   }
 
@@ -492,6 +524,8 @@
   }
 
   function render() {
+    $("auto-tools").classList.toggle("hidden", ui.mode !== "list");
+    errorBox.classList.toggle("hidden", ui.mode !== "list" || !errorBox.textContent);
     syncBadges();
     const inForm = ui.mode === "form";
     newBtn.classList.toggle("hidden", inForm);
@@ -502,6 +536,7 @@
   }
 
   function openModal() {
+    search.value = "";
     ui.open = true;
     ui.mode = "list";
     modal.classList.remove("hidden");
@@ -749,7 +784,9 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && ui.open) closeModal();
+    if (e.key !== "Escape" || !ui.open || e.defaultPrevented || e.isComposing) return;
+    if (ui.mode === "form") cancelBtn.click();
+    else closeModal();
   });
 
   function trySilentSync() {
