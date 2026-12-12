@@ -152,6 +152,10 @@ def build_common_payload(args) -> dict:
         payload["sessionMode"] = args.session_mode
     if args.origin_session:
         payload["originSessionId"] = args.origin_session.strip()
+    if args.precheck:
+        payload["precheckCmd"] = args.precheck.strip()
+    if args.precheck_timeout:
+        payload["precheckTimeoutSec"] = args.precheck_timeout
     if args.model:
         payload["model"] = {"providerID": "agy", "id": args.model.strip()}
     return payload
@@ -164,6 +168,8 @@ def add_common_create_args(p: argparse.ArgumentParser):
     p.add_argument("--dir", default="", help="目标工作目录（建议显式指定）")
     p.add_argument("--session", default="", help="绑定当前会话 ID（传入则自动启用 reuse_session 回到原对话继续）")
     p.add_argument("--origin-session", default="", help="记录派发该自动化的来源会话 ID（用于待办/通知一键回到派发上下文）")
+    p.add_argument("--precheck", default="", help="0-Token 前置探针命令（仅输出 PRECHECK_OK_IDLE 时跳过唤醒 AI）")
+    p.add_argument("--precheck-timeout", type=int, default=0, help="前置探针超时秒数（默认 25s）")
     p.add_argument(
         "--session-mode",
         default="new_session",

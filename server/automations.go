@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -43,10 +45,17 @@ type AutomationTask struct {
 	IntervalMins  int             `json:"intervalMins,omitempty"` // >= 5 分钟
 	RunAt         int64           `json:"runAt,omitempty"`        // 单次触发 Unix 毫秒
 	CronExpr      string          `json:"cronExpr,omitempty"`     // 标准 5 段 Cron：分 时 日 月 周
-	SessionMode     string          `json:"sessionMode"`               // new_session | reuse_session
-	SessionID       string          `json:"sessionId,omitempty"`       // reuse_session 绑定的固定会话 ID
-	OriginSessionID string          `json:"originSessionId,omitempty"` // 派发/创建该自动化的来源会话 ID（用于待办与通知一键回到派发上下文）
-	LastSessionID   string          `json:"lastSessionId,omitempty"`
+	SessionMode             string          `json:"sessionMode"`                       // new_session | reuse_session
+	SessionID               string          `json:"sessionId,omitempty"`               // reuse_session 绑定的固定会话 ID
+	OriginSessionID         string          `json:"originSessionId,omitempty"`         // 派发/创建该自动化的来源会话 ID（用于待办与通知一键回到派发上下文）
+	PrecheckCmd             string          `json:"precheckCmd,omitempty"`             // 0-Token 前置探针命令（需显式输出 PRECHECK_OK_IDLE 才跳过唤醒 AI）
+	PrecheckTimeoutSec      int             `json:"precheckTimeoutSec,omitempty"`      // 探针超时秒数（默认 25s）
+	LastPrecheckAt          int64           `json:"lastPrecheckAt,omitempty"`          // 最近一次探针执行时间戳
+	LastPrecheckStatus      string          `json:"lastPrecheckStatus,omitempty"`      // idle | triggered | error
+	LastPrecheckNote        string          `json:"lastPrecheckNote,omitempty"`        // 最近一次探针输出首行摘要
+	PrecheckSkipCount       int             `json:"precheckSkipCount,omitempty"`       // 累计 0-Token 跳过唤醒次数
+	LastPrecheckErrorWakeAt int64           `json:"lastPrecheckErrorWakeAt,omitempty"` // 上次探针报错唤醒 AI 的时间（同错 30m 防刷屏冷却）
+	LastSessionID           string          `json:"lastSessionId,omitempty"`
 	LastRunAt     int64           `json:"lastRunAt,omitempty"`
 	LastStatus    string          `json:"lastStatus,omitempty"` // running | ok | error
 	LastError     string          `json:"lastError,omitempty"`
@@ -73,9 +82,11 @@ type AutomationInput struct {
 	IntervalMins *int      `json:"intervalMins"`
 	RunAt        *int64    `json:"runAt"`
 	CronExpr     *string   `json:"cronExpr"`
-	SessionMode     *string   `json:"sessionMode"`
-	SessionID       *string   `json:"sessionId"`
-	OriginSessionID *string   `json:"originSessionId"`
+	SessionMode        *string   `json:"sessionMode"`
+	SessionID          *string   `json:"sessionId"`
+	OriginSessionID    *string   `json:"originSessionId"`
+	PrecheckCmd        *string   `json:"precheckCmd"`
+	PrecheckTimeoutSec *int      `json:"precheckTimeoutSec"`
 }
 
 type automationFileStore struct {
@@ -85,15 +96,16 @@ type automationFileStore struct {
 
 // AutomationManager 负责云端自动化任务的持久化、排程计算与定时派发执行
 type AutomationManager struct {
-	mu       sync.Mutex
-	filePath string
-	loc      *time.Location
-	brain    AgentAdapter
-	nodes    *NodeManager
-	archive  *ChatArchive
-	tasks    map[string]*AutomationTask
-	running  map[string]bool
-	nowFn    func() time.Time
+	mu             sync.Mutex
+	filePath       string
+	loc            *time.Location
+	brain          AgentAdapter
+	nodes          *NodeManager
+	archive        *ChatArchive
+	tasks          map[string]*AutomationTask
+	running        map[string]bool
+	nowFn          func() time.Time
+	precheckRunner func(ctx context.Context, cmd string) (stdout string, stderr string, exitCode int, err error)
 }
 
 func loadBeijingLocation() *time.Location {
@@ -610,6 +622,12 @@ func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) 
 	if in.OriginSessionID != nil {
 		t.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
 	}
+	if in.PrecheckCmd != nil {
+		t.PrecheckCmd = strings.TrimSpace(*in.PrecheckCmd)
+	}
+	if in.PrecheckTimeoutSec != nil {
+		t.PrecheckTimeoutSec = normalizePrecheckTimeout(*in.PrecheckTimeoutSec)
+	}
 	if t.SessionMode == "new_session" {
 		t.SessionID = ""
 	}
@@ -696,6 +714,17 @@ func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTa
 	}
 	if in.OriginSessionID != nil {
 		cand.OriginSessionID = strings.TrimSpace(*in.OriginSessionID)
+	}
+	if in.PrecheckCmd != nil {
+		cand.PrecheckCmd = strings.TrimSpace(*in.PrecheckCmd)
+		if cand.PrecheckCmd == "" {
+			cand.LastPrecheckStatus = ""
+			cand.LastPrecheckNote = ""
+			cand.LastPrecheckErrorWakeAt = 0
+		}
+	}
+	if in.PrecheckTimeoutSec != nil {
+		cand.PrecheckTimeoutSec = normalizePrecheckTimeout(*in.PrecheckTimeoutSec)
 	}
 	if cand.SessionMode == "new_session" {
 		cand.SessionID = ""
@@ -888,9 +917,11 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	snap := cloneAutomationTask(t)
 	now := m.nowFn().In(m.loc)
 	runID := genAutoID("run")
-	t.LastRunAt = now.UnixMilli()
-	t.LastStatus = "running"
-	t.LastError = ""
+	if snap.PrecheckCmd == "" {
+		t.LastRunAt = now.UnixMilli()
+		t.LastStatus = "running"
+		t.LastError = ""
+	}
 	m.mu.Unlock()
 
 	defer func() {
@@ -898,6 +929,110 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		delete(m.running, id)
 		m.mu.Unlock()
 	}()
+
+	// 0. 若配置了 0-Token 前置探针：仅当显式输出 PRECHECK_OK_IDLE 且 exit 0 时跳过唤醒 AI；
+	//    命中事件（PRECHECK_TRIGGER）或任何探针失败/超时/缺少成功标记时均唤醒 AI 处理（同错定时 30 分钟冷却防刷屏）。
+	var precheckPrefix string
+	if snap.PrecheckCmd != "" {
+		pTimeout := time.Duration(normalizePrecheckTimeout(snap.PrecheckTimeoutSec)) * time.Second
+		pctx, pcancel := context.WithTimeout(ctx, pTimeout)
+		runner := m.precheckRunner
+		if runner == nil {
+			runner = runPrecheckShell
+		}
+		pOut, pErrStr, pCode, pErr := runner(pctx, snap.PrecheckCmd)
+		pcancel()
+
+		trimmedOut := strings.TrimSpace(pOut)
+		firstLine := firstNonEmptyLine(trimmedOut)
+		nowMs := m.nowFn().In(m.loc).UnixMilli()
+
+		if pErr == nil && pCode == 0 && strings.HasPrefix(firstLine, "PRECHECK_OK_IDLE") {
+			note := strings.TrimSpace(strings.TrimPrefix(firstLine, "PRECHECK_OK_IDLE"))
+			if note == "" {
+				note = "已核验无新事件"
+			}
+			m.mu.Lock()
+			var outTask *AutomationTask
+			if cur, exists := m.tasks[id]; exists {
+				cur.LastPrecheckAt = nowMs
+				cur.LastPrecheckStatus = "idle"
+				cur.LastPrecheckNote = truncatePrecheckRunes(note, 180)
+				cur.PrecheckSkipCount++
+				cur.LastPrecheckErrorWakeAt = 0
+				cur.UpdatedAt = nowMs
+				_ = m.saveLocked()
+				outTask = cloneAutomationTask(cur)
+			}
+			m.mu.Unlock()
+			m.notifyChanged("precheck_idle", id)
+			return "", outTask, nil
+		}
+
+		if pErr == nil && pCode == 0 && strings.HasPrefix(firstLine, "PRECHECK_TRIGGER") {
+			note := strings.TrimSpace(strings.TrimPrefix(firstLine, "PRECHECK_TRIGGER"))
+			if note == "" {
+				note = "命中触发条件"
+			}
+			m.mu.Lock()
+			if cur, exists := m.tasks[id]; exists {
+				cur.LastPrecheckAt = nowMs
+				cur.LastPrecheckStatus = "triggered"
+				cur.LastPrecheckNote = truncatePrecheckRunes(note, 180)
+				cur.LastPrecheckErrorWakeAt = 0
+				cur.LastRunAt = now.UnixMilli()
+				cur.LastStatus = "running"
+				cur.LastError = ""
+				_ = m.saveLocked()
+			}
+			m.mu.Unlock()
+			precheckPrefix = fmt.Sprintf("[0-Token 探针命中触发]\n%s\n\n", truncatePrecheckRunes(trimmedOut, 2500))
+		} else {
+			errReason := firstNonEmptyLine(strings.TrimSpace(pErrStr))
+			if errReason == "" && firstLine != "" {
+				errReason = firstLine
+			}
+			if errReason == "" && pErr != nil {
+				errReason = pErr.Error()
+			}
+			if errReason == "" {
+				errReason = fmt.Sprintf("探针未输出 PRECHECK_OK_IDLE 成功标记 (exit=%d)", pCode)
+			}
+			note := truncatePrecheckRunes(fmt.Sprintf("exit=%d: %s", pCode, errReason), 180)
+
+			// 定时触发且与上次错误完全一致时，30 分钟冷却期内不重复唤醒 AI 消耗 Token
+			const errCooldownMs int64 = 30 * 60 * 1000
+			m.mu.Lock()
+			skipCooldown := false
+			var outTask *AutomationTask
+			if cur, exists := m.tasks[id]; exists {
+				sameErr := cur.LastPrecheckStatus == "error" && cur.LastPrecheckNote == note
+				if trigger == "schedule" && sameErr && cur.LastPrecheckErrorWakeAt > 0 && (nowMs-cur.LastPrecheckErrorWakeAt) < errCooldownMs {
+					skipCooldown = true
+					cur.LastPrecheckAt = nowMs
+					cur.UpdatedAt = nowMs
+					_ = m.saveLocked()
+					outTask = cloneAutomationTask(cur)
+				} else {
+					cur.LastPrecheckAt = nowMs
+					cur.LastPrecheckStatus = "error"
+					cur.LastPrecheckNote = note
+					cur.LastPrecheckErrorWakeAt = nowMs
+					cur.LastRunAt = now.UnixMilli()
+					cur.LastStatus = "running"
+					cur.LastError = ""
+					_ = m.saveLocked()
+				}
+			}
+			m.mu.Unlock()
+			if skipCooldown {
+				m.notifyChanged("precheck_error_cooldown", id)
+				return "", outTask, nil
+			}
+			detailOut := truncatePrecheckRunes(strings.TrimSpace(trimmedOut+"\n"+strings.TrimSpace(pErrStr)), 1600)
+			precheckPrefix = fmt.Sprintf("[0-Token 探针异常告警，需介入检查或兜底]\n探针状态：%s\n原始输出：\n%s\n\n", note, detailOut)
+		}
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -944,8 +1079,8 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 			metaLine = fmt.Sprintf("[执行会话 ID: %s | 派发来源会话 ID: %s]", targetSessionID, snap.OriginSessionID)
 		}
 		wrappedPrompt := fmt.Sprintf(
-			"[云端自动化任务：%s (ID: %s) | %s | %s]\n%s\n\n%s",
-			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), metaLine, snap.Prompt,
+			"[云端自动化任务：%s (ID: %s) | %s | %s]\n%s\n\n%s%s",
+			snap.Name, snap.ID, triggerLabel, now.Format("2006-01-02 15:04"), metaLine, precheckPrefix, snap.Prompt,
 		)
 		if err := m.brain.SendPrompt(runCtx, targetSessionID, wrappedPrompt, snap.Model); err != nil {
 			runErr = fmt.Errorf("派发自动化指令失败: %w", err)
@@ -1039,4 +1174,74 @@ func (m *AutomationManager) ResolveOriginSessionID(runSessionID string) string {
 		}
 	}
 	return ""
+}
+
+func normalizePrecheckTimeout(sec int) int {
+	if sec <= 0 {
+		return 25
+	}
+	if sec < 5 {
+		return 5
+	}
+	if sec > 60 {
+		return 60
+	}
+	return sec
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func truncatePrecheckRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.buf.Len() < l.max {
+		rem := l.max - l.buf.Len()
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// runPrecheckShell 在云端本机执行 0-Token 前置探针脚本（限时与限流输出，避免阻塞）
+func runPrecheckShell(ctx context.Context, cmdStr string) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
+	if st, err := os.Stat("/opt/remote-agent-hub/workspace"); err == nil && st.IsDir() {
+		cmd.Dir = "/opt/remote-agent-hub/workspace"
+	}
+	stdout := &limitedBuffer{max: 8192}
+	stderr := &limitedBuffer{max: 4096}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return stdout.buf.String(), stderr.buf.String(), exitCode, err
 }

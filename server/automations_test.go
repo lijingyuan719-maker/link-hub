@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -387,5 +389,83 @@ func TestAutomationManager_NewSessionCreatesHiddenSession(t *testing.T) {
 	}
 	if userSess.Hidden {
 		t.Fatalf("复用用户已有可见会话不应改为 Hidden=true")
+	}
+}
+
+func TestAutomationManager_PrecheckZeroTokenAndCooldown(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "hub-automations.json")
+	brain := &fakeAutoBrain{sessions: map[string]*HubSession{}}
+	loc := time.FixedZone("CST", 8*3600)
+	curTime := time.Date(2026, 12, 12, 10, 0, 0, 0, loc)
+
+	mgr, err := NewAutomationManager(storePath, brain, nil, nil)
+	if err != nil {
+		t.Fatalf("NewAutomationManager failed: %v", err)
+	}
+	mgr.nowFn = func() time.Time { return curTime }
+
+	name := "TokenHub 审批探针"
+	prompt := "审批并提醒异常"
+	kind := "cron"
+	expr := "*/3 9-20 * * 1-5"
+	pre := "python3 probes/tokenhub_pending_probe.py"
+	task, err := mgr.Create(AutomationInput{
+		Name:         &name,
+		Prompt:       &prompt,
+		ScheduleKind: &kind,
+		CronExpr:     &expr,
+		PrecheckCmd:  &pre,
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// 1. 探针显式返回 PRECHECK_OK_IDLE -> 0-Token 跳过，不创建会话、不发 prompt
+	mgr.precheckRunner = func(ctx context.Context, cmd string) (string, string, int, error) {
+		return "PRECHECK_OK_IDLE pending_count=0\n", "", 0, nil
+	}
+	sid, updated, err := mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil {
+		t.Fatalf("idle RunNow failed: %v", err)
+	}
+	if sid != "" || len(brain.sent) != 0 {
+		t.Fatalf("PRECHECK_OK_IDLE 不应唤醒 AI: sid=%q sent=%d", sid, len(brain.sent))
+	}
+	if updated.PrecheckSkipCount != 1 || updated.LastPrecheckStatus != "idle" {
+		t.Fatalf("探针跳过计数或状态错误: %+v", updated)
+	}
+
+	// 2. 探针返回 PRECHECK_TRIGGER -> 唤醒 AI 并注入探针摘要
+	curTime = curTime.Add(3 * time.Minute)
+	mgr.precheckRunner = func(ctx context.Context, cmd string) (string, string, int, error) {
+		return "PRECHECK_TRIGGER pending_count=1\n[{\"id\":18,\"service_name\":\"测试服务\"}]\n", "", 0, nil
+	}
+	sid, updated, err = mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil || sid == "" || len(brain.sent) != 1 {
+		t.Fatalf("PRECHECK_TRIGGER 应唤醒 AI: sid=%q sent=%d err=%v", sid, len(brain.sent), err)
+	}
+	if !strings.Contains(brain.sent[0].text, "[0-Token 探针命中触发]") || !strings.Contains(brain.sent[0].text, "测试服务") {
+		t.Fatalf("探针输出未注入 prompt: %s", brain.sent[0].text)
+	}
+
+	// 3. 探针失败（非 0 / 缺少成功标记）-> 首次立即唤醒 AI 告警
+	curTime = curTime.Add(3 * time.Minute)
+	mgr.precheckRunner = func(ctx context.Context, cmd string) (string, string, int, error) {
+		return "", "TokenHub 登录态已过期 (401)", 2, errors.New("exit status 2")
+	}
+	sid, updated, err = mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil || sid == "" || len(brain.sent) != 2 {
+		t.Fatalf("探针首次失败应唤醒 AI: sid=%q sent=%d err=%v", sid, len(brain.sent), err)
+	}
+	if !strings.Contains(brain.sent[1].text, "[0-Token 探针异常告警") || updated.LastPrecheckStatus != "error" {
+		t.Fatalf("探针异常提示未注入: %s", brain.sent[1].text)
+	}
+
+	// 4. 3 分钟后相同错误再次定时触发 -> 30 分钟冷却期内不重复唤醒 AI 烧 Token
+	curTime = curTime.Add(3 * time.Minute)
+	sid, _, err = mgr.RunNow(context.Background(), task.ID, "schedule")
+	if err != nil || sid != "" || len(brain.sent) != 2 {
+		t.Fatalf("相同探针错误在 30 分钟冷却期内不应重复唤醒 AI: sid=%q sent=%d err=%v", sid, len(brain.sent), err)
 	}
 }

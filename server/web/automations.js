@@ -241,16 +241,26 @@
         ? `上次异常 · 下次 ${formatTs(t.nextRunAt)}`
         : `下次 ${formatTs(t.nextRunAt)}`);
 
+    const precheckSummary = t.precheckCmd
+      ? (t.lastPrecheckAt
+        ? (t.lastPrecheckStatus === "error"
+          ? `探针异常(${formatTs(t.lastPrecheckAt)}): ${t.lastPrecheckNote || "失败"}`
+          : `0-Token探针 ${formatTs(t.lastPrecheckAt)} · 已省 ${t.precheckSkipCount || 0} 次`)
+        : "0-Token探针已启用")
+      : "";
+
     const subParts = [
       esc(formatScheduleLabel(t)),
       `<span class="${t.lastStatus === "error" && t.enabled ? "auto-err-text" : ""}">${esc(nextText)}</span>`,
       esc(locLabel),
-    ];
+      precheckSummary ? `<span class="${t.lastPrecheckStatus === "error" ? "auto-err-text" : ""}">${esc(precheckSummary)}</span>` : "",
+    ].filter(Boolean);
 
     const detailMeta = [
       `目标：${shortNodeName(t.nodeId)}${t.projectDir ? ` (${t.projectDir})` : ""}`,
       t.sessionMode === "reuse_session" ? "复用会话" : "每次新会话",
       t.model && t.model.id ? `模型：${t.model.id}` : "",
+      t.precheckCmd ? `0-Token 探针：${t.lastPrecheckNote || "已配置"}（累计跳过 ${t.precheckSkipCount || 0} 次）` : "",
     ].filter(Boolean).join(" · ");
 
     const runsHtml = runs.length
@@ -682,10 +692,14 @@
         const res = await apiJson(`/hub/api/automations/${encodeURIComponent(id)}/run`, { method: "POST" });
         const idx = ui.tasks.findIndex((t) => t.id === id);
         if (idx >= 0 && res.automation) ui.tasks[idx] = res.automation;
-        toast("已触发运行", "success");
         if (res.sessionId) {
+          toast("已触发运行", "success");
           closeModal();
           await bridge()?.openSessionById?.(res.sessionId);
+        } else if (res.automation && res.automation.lastPrecheckStatus === "idle") {
+          toast(`探针核验无新事件，已 0-Token 跳过（${res.automation.lastPrecheckNote || "空闲"}）`, "info");
+        } else {
+          toast("已执行探针检查", "info");
         }
       } catch (err) {
         toast(err.message || "触发运行失败", "error");
