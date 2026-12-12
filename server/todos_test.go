@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func strPtr(s string) *string { return &s }
@@ -115,4 +120,85 @@ func TestTodoManager_OriginSessionInheritance(t *testing.T) {
 	if conv.SessionID != "agy_auto_run_1" || conv.OriginSessionID != "agy_main_hq" {
 		t.Fatalf("通知转待办未继承会话关联: %+v", conv)
 	}
+}
+
+func TestTodoManager_AutoMailOnNotice(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "hub-todos.json")
+	mgr, err := NewTodoManager(storePath, nil)
+	if err != nil {
+		t.Fatalf("NewTodoManager failed: %v", err)
+	}
+
+	var calls atomic.Int32
+	var shouldFail atomic.Bool
+	mailer := &NoticeMailer{
+		enabled: true,
+		to:      "demo@example.com",
+		sendFn: func(ctx context.Context, subject, htmlBody string) error {
+			calls.Add(1)
+			if shouldFail.Load() {
+				return errors.New("graph 429 rate limited")
+			}
+			if !strings.Contains(subject, "压测完成") || !strings.Contains(htmlBody, "吞吐达标") {
+				return errors.New("邮件标题或正文不符")
+			}
+			return nil
+		},
+	}
+	mgr.SetMailer(mailer)
+
+	// 1. 普通待办不应触发自动发邮件
+	td, _, err := mgr.Create(TodoInput{Kind: strPtr("todo"), Title: strPtr("普通待办")})
+	if err != nil || td.MailStatus != "" {
+		t.Fatalf("待办不应标记邮件状态: err=%v status=%q", err, td.MailStatus)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if calls.Load() != 0 {
+		t.Fatalf("待办不应触发发邮件，实际 calls=%d", calls.Load())
+	}
+
+	// 2. 新建通知自动触发发邮件并回写 sent
+	nt, _, err := mgr.Create(TodoInput{
+		Kind:     strPtr("notice"),
+		Priority: strPtr("warn"),
+		Title:    strPtr("压测完成"),
+		Detail:   strPtr("吞吐达标，可验收"),
+	})
+	if err != nil || nt.MailStatus != "pending" {
+		t.Fatalf("新建通知应初始为 pending: err=%v status=%q", err, nt.MailStatus)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := mgr.List("notice", "all", false)
+		if len(items) == 1 && items[0].MailStatus == "sent" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	items, _ := mgr.List("notice", "all", false)
+	if len(items) != 1 || items[0].MailStatus != "sent" || items[0].MailSentAt == 0 {
+		t.Fatalf("通知邮件状态未更新为 sent: %+v", items)
+	}
+
+	// 3. 发送失败应如实回写 failed 与错误文本
+	shouldFail.Store(true)
+	nt2, _, err := mgr.Create(TodoInput{
+		Kind:  strPtr("notice"),
+		Title: strPtr("失败回执测试"),
+	})
+	if err != nil {
+		t.Fatalf("创建通知失败: %v", err)
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.RLock()
+		st := mgr.items[nt2.ID].MailStatus
+		em := mgr.items[nt2.ID].MailError
+		mgr.mu.RUnlock()
+		if st == "failed" && strings.Contains(em, "429") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("发送失败后未如实记录 failed 状态与错误信息")
 }

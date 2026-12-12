@@ -335,11 +335,11 @@
     <div class="modal-card auto-modal-card">
       <div class="modal-head">
         <div class="modal-title-wrap">
-          <span class="modal-title">⏰ 云端自动化</span>
+          <span class="modal-title">定时自动化</span>
           <span id="auto-count-badge" class="modal-badge">0 条启用</span>
         </div>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <button id="auto-new-btn" class="btn-primary auto-head-new-btn" type="button">＋ 新建自动化</button>
+        <div class="todo-head-actions">
+          <button id="auto-new-btn" class="btn-primary auto-head-new-btn" type="button">＋ 新建</button>
           <button id="auto-close-btn" class="icon-btn" type="button" aria-label="关闭">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
@@ -347,10 +347,10 @@
       </div>
       <div id="auto-body" class="auto-body"></div>
       <div id="auto-foot" class="modal-foot hidden">
-        <span id="auto-foot-hint" class="auto-foot-hint">北京时间（Asia/Shanghai）24/7 云端调度</span>
+        <span id="auto-foot-hint" class="auto-foot-hint">北京时间 · 云端调度</span>
         <div class="modal-foot-right">
-          <button id="auto-form-cancel" class="btn-ghost" type="button">返回列表</button>
-          <button id="auto-form-save" class="btn-primary" type="button">保存自动化</button>
+          <button id="auto-form-cancel" class="btn-ghost" type="button">返回</button>
+          <button id="auto-form-save" class="btn-primary" type="button">保存</button>
         </div>
       </div>
     </div>
@@ -362,10 +362,10 @@
       <div class="modal-head">
         <div class="modal-title-wrap">
           <span class="modal-title">待办与通知</span>
-          <span id="todo-count-badge" class="modal-badge">0 条待办</span>
+          <span id="todo-count-badge" class="modal-badge">0 待办</span>
         </div>
         <div class="todo-head-actions">
-          <button id="todo-ai-read-btn" class="btn-ghost todo-head-btn" type="button" title="让 AI 读取全部待办与未读通知并梳理优先级">让 AI 梳理</button>
+          <button id="todo-ai-read-btn" class="btn-ghost todo-head-btn" type="button" title="让 AI 梳理当前待办与未读通知">AI 梳理</button>
           <button id="todo-new-btn" class="btn-primary todo-head-btn" type="button">＋ 新建</button>
           <button id="todo-close-btn" class="icon-btn" type="button" aria-label="关闭">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -374,10 +374,10 @@
       </div>
       <div id="todo-body" class="todo-body"></div>
       <div id="todo-foot" class="modal-foot hidden">
-        <span class="auto-foot-hint">云端持久化 · 对话与自动化可通过 link-todo 实时读写</span>
+        <span class="auto-foot-hint">通知新建后将自动同步发送邮件提醒</span>
         <div class="modal-foot-right">
-          <button id="todo-form-cancel" class="btn-ghost" type="button">返回列表</button>
-          <button id="todo-form-save" class="btn-primary" type="button">确认添加</button>
+          <button id="todo-form-cancel" class="btn-ghost" type="button">返回</button>
+          <button id="todo-form-save" class="btn-primary" type="button">保存</button>
         </div>
       </div>
     </div>

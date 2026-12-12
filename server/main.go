@@ -285,6 +285,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化待办与通知管理器失败: %v", err)
 	}
+	mailer := NewNoticeMailerFromEnv()
+	todos.SetMailer(mailer)
+	if mailer.Enabled() {
+		log.Printf("[mailer] 已启用云端通知自动发邮件，默认收件人: %s", mailer.Status().To)
+	}
 	autoCtx, autoCancel := context.WithCancel(context.Background())
 	defer autoCancel()
 	go automations.Start(autoCtx)
@@ -567,6 +572,7 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items":   items,
 			"summary": summary,
+			"mail":    mailer.Status(),
 		})
 	}))
 	mux.HandleFunc("POST /hub/api/todos", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -628,6 +634,22 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "changed": changed, "summary": summary})
+	}))
+	mux.HandleFunc("POST /hub/api/todos/mail/test", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if err := mailer.SendTest(r.Context()); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "mail": mailer.Status()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mail": mailer.Status()})
+	}))
+	mux.HandleFunc("POST /hub/api/todos/{id}/resend-mail", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		item, err := todos.ResendNoticeMail(id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "item": item})
 	}))
 	mux.HandleFunc("DELETE /hub/api/todos/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

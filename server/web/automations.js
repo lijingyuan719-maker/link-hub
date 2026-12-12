@@ -1,3 +1,8 @@
+/*
+ * Link Hub 云端定时自动化管理面板（极简折叠列表版）：
+ * - 默认每条仅展示 2 行（状态点 + 标题 + 开关；周期 · 下次时间 · 目标电脑），一屏看清全部任务
+ * - 点击条目平滑展开完整指令、执行环境与最近记录，告别长 Prompt 与多行按钮堆叠
+ */
 (() => {
   "use strict";
 
@@ -49,7 +54,7 @@
     saving: false,
     runningId: "",
     tasks: [],
-    expandedRuns: new Set(),
+    expanded: new Set(),
     editingId: "",
     draft: null,
   };
@@ -75,14 +80,14 @@
     const nodes = bridge()?.getNodes?.() || [];
     const hit = nodes.find((n) => n.id === nodeId);
     if (hit && hit.name) return hit.name;
-    if (nodeId === "mac") return "MacBook Air";
+    if (nodeId === "mac") return "Mac";
     if (nodeId === "win") return "Windows";
-    if (nodeId === "cloud") return "云端 Linux";
+    if (nodeId === "cloud") return "云端";
     return nodeId || "默认节点";
   }
 
   function shortDirName(dir) {
-    if (!dir) return "默认目录";
+    if (!dir) return "";
     const parts = String(dir).replace(/[\\/]+$/, "").split(/[\\/]/);
     return parts[parts.length - 1] || dir;
   }
@@ -122,7 +127,7 @@
       case "once":
         return `单次 ${formatTs(t.runAt)}`;
       case "cron":
-        return `Cron · ${t.cronExpr || ""}`;
+        return `Cron ${t.cronExpr || ""}`;
       default:
         return t.scheduleKind || "定时";
     }
@@ -137,12 +142,11 @@
   function syncBadges() {
     const enabledTasks = ui.tasks.filter((t) => t.enabled);
     const enabledCount = enabledTasks.length;
-    if (countBadge) countBadge.textContent = `${enabledCount} 条启用 / 共 ${ui.tasks.length} 条`;
+    if (countBadge) countBadge.textContent = `${enabledCount} 启用 / 共 ${ui.tasks.length}`;
     if (navBadge) {
       navBadge.textContent = String(enabledCount);
       navBadge.classList.toggle("hidden", enabledCount === 0);
     }
-    // 汇总每个绑定会话当前激活中的自动化任务，交由侧边栏实时渲染时钟状态标记
     const activeBySession = new Map();
     for (const t of enabledTasks) {
       const sid = (t.sessionId || (t.sessionMode === "reuse_session" ? t.lastSessionId : "") || "").trim();
@@ -220,87 +224,113 @@
     render();
   }
 
+  function renderTaskRow(t) {
+    const isBusy = ui.runningId === t.id || t.lastStatus === "running";
+    const isExpanded = ui.expanded.has(t.id);
+    const runs = Array.isArray(t.recentRuns) ? t.recentRuns : [];
+    const dirShort = shortDirName(t.projectDir);
+    const locLabel = dirShort ? `${shortNodeName(t.nodeId)} / ${dirShort}` : shortNodeName(t.nodeId);
+
+    const dotCls = !t.enabled
+      ? "paused"
+      : (isBusy ? "run" : (t.lastStatus === "error" ? "err" : "ok"));
+
+    const nextText = !t.enabled
+      ? "已暂停"
+      : (t.lastStatus === "error"
+        ? `上次异常 · 下次 ${formatTs(t.nextRunAt)}`
+        : `下次 ${formatTs(t.nextRunAt)}`);
+
+    const subParts = [
+      esc(formatScheduleLabel(t)),
+      `<span class="${t.lastStatus === "error" && t.enabled ? "auto-err-text" : ""}">${esc(nextText)}</span>`,
+      esc(locLabel),
+    ];
+
+    const detailMeta = [
+      `目标：${shortNodeName(t.nodeId)}${t.projectDir ? ` (${t.projectDir})` : ""}`,
+      t.sessionMode === "reuse_session" ? "复用会话" : "每次新会话",
+      t.model && t.model.id ? `模型：${t.model.id}` : "",
+    ].filter(Boolean).join(" · ");
+
+    const runsHtml = runs.length
+      ? runs.slice(0, 5).map((r) => `
+          <div class="auto-run-row">
+            <span class="auto-run-dot ${r.status === "ok" ? "ok" : (r.status === "error" ? "err" : "run")}"></span>
+            <span class="auto-run-time">${esc(formatTs(r.startedAt))}</span>
+            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.status === "error" ? esc(r.error || "执行异常") : (r.trigger === "manual" ? "手动运行" : "定时触发")}</span>
+            ${r.sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(r.sessionId)}">查看会话</button>` : ""}
+          </div>
+        `).join("")
+      : `<div class="auto-run-empty">暂无执行记录</div>`;
+
+    return `
+      <div class="auto-row${t.enabled ? "" : " is-disabled"}${isExpanded ? " is-expanded" : ""}" data-auto-id="${esc(t.id)}">
+        <div class="auto-row-head" data-auto-expand="${esc(t.id)}">
+          <span class="auto-dot ${dotCls}" title="${!t.enabled ? "已暂停" : (t.lastStatus === "error" ? esc(t.lastError || "上次异常") : "已启用")}"></span>
+          <div class="auto-row-main">
+            <div class="auto-row-name">${esc(t.name)}</div>
+            <div class="auto-row-sub">${subParts.join(`<span class="todo-sep">·</span>`)}</div>
+          </div>
+          <div class="auto-row-right">
+            <button type="button" class="auto-mini-run" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "运行中…" : "运行"}</button>
+            <label class="auto-switch" title="${t.enabled ? "暂停" : "启用"}">
+              <input type="checkbox" data-auto-toggle="${esc(t.id)}" ${t.enabled ? "checked" : ""} />
+              <span class="auto-switch-track"></span>
+            </label>
+          </div>
+        </div>
+        ${isExpanded ? `
+          <div class="auto-row-expand">
+            <div class="auto-detail-meta">${esc(detailMeta)}</div>
+            <div class="auto-detail-prompt">${esc(t.prompt)}</div>
+            <div class="auto-runs-box">
+              <div class="auto-runs-title">最近记录（${runs.length}）</div>
+              ${runsHtml}
+            </div>
+            <div class="auto-detail-ops">
+              <div class="auto-detail-ops-left">
+                <button type="button" class="auto-act-btn primary" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "派发中…" : "立即运行"}</button>
+                ${t.lastSessionId ? `<button type="button" class="auto-act-btn" data-auto-open-sess="${esc(t.lastSessionId)}">最近会话</button>` : ""}
+              </div>
+              <div class="auto-detail-ops-right">
+                <button type="button" class="auto-act-btn" data-auto-edit="${esc(t.id)}">编辑</button>
+                <button type="button" class="auto-act-btn danger" data-auto-del="${esc(t.id)}">删除</button>
+              </div>
+            </div>
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
   function renderList() {
     if (ui.loading && !ui.tasks.length) {
-      return `<div class="auto-empty"><div class="auto-empty-sub">正在加载云端自动化任务...</div></div>`;
+      return `<div class="auto-empty"><div class="auto-empty-sub">加载中…</div></div>`;
     }
     if (!ui.tasks.length) {
       const tplHtml = TEMPLATES.map((tp, idx) => `
         <button type="button" class="auto-tpl-card" data-auto-tpl="${idx}">
           <div class="auto-tpl-title">${esc(tp.name)}</div>
-          <div class="auto-tpl-meta">${esc(formatScheduleLabel(tp))} · ${tp.sessionMode === "reuse_session" ? "复用上下文" : "每次新会话"}</div>
-          <div class="auto-tpl-desc">${esc(tp.prompt)}</div>
+          <div class="auto-tpl-meta">${esc(formatScheduleLabel(tp))}</div>
         </button>
       `).join("");
       return `
         <div class="auto-empty">
-          <div class="auto-empty-icon">⏰</div>
-          <div class="auto-empty-title">还没有云端定时自动化</div>
-          <div class="auto-empty-sub">云端 24/7 按计划自动唤醒 AI 在指定电脑上干活，执行结果会直接出现在左侧对话列表中。</div>
-          <div class="auto-tpl-label">快速套用模板新建：</div>
+          <div class="auto-empty-title">还没有定时自动化</div>
+          <div class="auto-empty-sub">按计划自动在指定电脑上执行任务，点击模板可快速创建：</div>
           <div class="auto-tpl-grid">${tplHtml}</div>
         </div>
       `;
     }
 
-    return `<div class="auto-list">${ui.tasks.map((t) => {
-      const isBusy = ui.runningId === t.id || t.lastStatus === "running";
-      const statusPill = !t.enabled
-        ? `<span class="auto-status paused">已暂停</span>`
-        : (t.lastStatus === "error"
-          ? `<span class="auto-status err" title="${esc(t.lastError || "")}">上次异常 · 下次 ${esc(formatTs(t.nextRunAt))}</span>`
-          : `<span class="auto-status ok">下次 ${esc(formatTs(t.nextRunAt))}</span>`);
-      const runsOpen = ui.expandedRuns.has(t.id);
-      const runs = Array.isArray(t.recentRuns) ? t.recentRuns : [];
-      const runsHtml = runsOpen ? `
-        <div class="auto-runs-box">
-          ${runs.length ? runs.map((r) => `
-            <div class="auto-run-row">
-              <span class="auto-run-dot ${r.status === "ok" ? "ok" : (r.status === "error" ? "err" : "run")}"></span>
-              <span class="auto-run-time">${esc(formatTs(r.startedAt))}</span>
-              <span class="auto-run-trig">${r.trigger === "manual" ? "手动" : "定时"}</span>
-              <span class="auto-run-msg" title="${esc(r.error || "")}">${r.status === "error" ? esc(r.error || "执行异常") : "已派发执行"}</span>
-              ${r.sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(r.sessionId)}">查看会话</button>` : ""}
-            </div>
-          `).join("") : `<div class="auto-run-empty">暂无执行记录，点击「立即运行」可立刻测试</div>`}
-        </div>
-      ` : "";
+    // 启用中的排前面，已暂停的沉底，扫一眼就能区分主次
+    const sorted = ui.tasks.slice().sort((a, b) => {
+      if (Boolean(a.enabled) !== Boolean(b.enabled)) return a.enabled ? -1 : 1;
+      return (a.nextRunAt || Number.MAX_SAFE_INTEGER) - (b.nextRunAt || Number.MAX_SAFE_INTEGER);
+    });
 
-      return `
-        <div class="auto-card ${t.enabled ? "" : "is-disabled"}" data-auto-id="${esc(t.id)}">
-          <div class="auto-card-top">
-            <div class="auto-card-title-row">
-              <span class="auto-card-name">${esc(t.name)}</span>
-              ${statusPill}
-            </div>
-            <label class="auto-switch" title="${t.enabled ? "点击暂停此任务" : "点击启用此任务"}">
-              <input type="checkbox" data-auto-toggle="${esc(t.id)}" ${t.enabled ? "checked" : ""} />
-              <span class="auto-switch-track"></span>
-            </label>
-          </div>
-          <div class="auto-card-meta">
-            <span class="auto-chip">🖥 ${esc(shortNodeName(t.nodeId))}</span>
-            <span class="auto-chip" title="${esc(t.projectDir || "")}">📁 ${esc(shortDirName(t.projectDir))}</span>
-            <span class="auto-chip accent">⏱ ${esc(formatScheduleLabel(t))}</span>
-            <span class="auto-chip">${t.sessionMode === "reuse_session" ? "💬 复用固定会话" : "🆕 每次新会话"}</span>
-            ${t.model && t.model.id ? `<span class="auto-chip">🤖 ${esc(t.model.id)}</span>` : ""}
-          </div>
-          <div class="auto-card-prompt">${esc(t.prompt)}</div>
-          <div class="auto-card-actions">
-            <div class="auto-card-actions-left">
-              <button type="button" class="auto-act-btn primary" data-auto-run="${esc(t.id)}" ${isBusy ? "disabled" : ""}>${isBusy ? "派发中..." : "▶ 立即运行"}</button>
-              ${t.lastSessionId ? `<button type="button" class="auto-act-btn" data-auto-open-sess="${esc(t.lastSessionId)}">💬 最近会话</button>` : ""}
-              <button type="button" class="auto-act-btn ${runsOpen ? "active" : ""}" data-auto-runs="${esc(t.id)}">📜 记录 (${runs.length})</button>
-            </div>
-            <div class="auto-card-actions-right">
-              <button type="button" class="auto-act-btn" data-auto-edit="${esc(t.id)}">编辑</button>
-              <button type="button" class="auto-act-btn danger" data-auto-del="${esc(t.id)}">删除</button>
-            </div>
-          </div>
-          ${runsHtml}
-        </div>
-      `;
-    }).join("")}</div>`;
+    return `<div class="auto-list">${sorted.map(renderTaskRow).join("")}</div>`;
   }
 
   function renderForm() {
@@ -314,14 +344,14 @@
     const nodeOpts = nodes.map((n) =>
       `<option value="${esc(n.id)}" ${n.id === d.nodeId ? "selected" : ""}>${esc(n.name || n.id)}</option>`
     ).join("");
-    const modelOpts = `<option value="">跟随系统默认模型</option>` + models.map((m) =>
+    const modelOpts = `<option value="">默认模型</option>` + models.map((m) =>
       `<option value="${esc(m.id)}" ${m.id === d.modelId ? "selected" : ""}>${esc(m.name || m.id)}</option>`
     ).join("");
 
     const schedTabs = [
       ["daily", "每天"],
       ["weekly", "每周"],
-      ["interval", "按间隔"],
+      ["interval", "间隔"],
       ["once", "单次"],
       ["cron", "Cron"],
     ].map(([k, lbl]) =>
@@ -332,7 +362,7 @@
     if (d.scheduleKind === "daily") {
       schedDetail = `
         <div class="auto-inline-row">
-          <label class="auto-inline-label">每天触发时间（北京时间）</label>
+          <label class="auto-inline-label">触发时间</label>
           <input id="auto-f-time" type="time" class="auto-input auto-time-input" value="${esc(d.timeOfDay || "09:00")}" />
         </div>
       `;
@@ -348,60 +378,44 @@
           <button type="button" class="auto-wd-quick" data-auto-wd-preset="weekend">周末</button>
         </div>
         <div class="auto-inline-row" style="margin-top:8px;">
-          <label class="auto-inline-label">触发时间（北京时间）</label>
+          <label class="auto-inline-label">触发时间</label>
           <input id="auto-f-time" type="time" class="auto-input auto-time-input" value="${esc(d.timeOfDay || "09:00")}" />
         </div>
       `;
     } else if (d.scheduleKind === "interval") {
       const curM = Number(d.intervalMins) || 60;
-      const presets = [[15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"], [360, "6 小时"], [720, "12 小时"]];
+      const presets = [[15, "15 分钟"], [30, "30 分钟"], [60, "1 小时"], [240, "4 小时"], [360, "6 小时"]];
       schedDetail = `
         <div class="auto-wd-bar">
           ${presets.map(([m, l]) => `<button type="button" class="auto-wd-chip ${curM === m ? "active" : ""}" data-auto-int="${m}">${l}</button>`).join("")}
         </div>
         <div class="auto-inline-row" style="margin-top:8px;">
-          <label class="auto-inline-label">自定义间隔（分钟，5 ~ 10080）</label>
+          <label class="auto-inline-label">自定义分钟（5~10080）</label>
           <input id="auto-f-interval" type="number" min="5" max="10080" class="auto-input auto-num-input" value="${curM}" />
         </div>
       `;
     } else if (d.scheduleKind === "once") {
       schedDetail = `
         <div class="auto-inline-row">
-          <label class="auto-inline-label">单次触发日期与时间（执行后自动停用）</label>
+          <label class="auto-inline-label">触发时间（执行后自动停用）</label>
           <input id="auto-f-runat" type="datetime-local" class="auto-input" value="${esc(d.runAtLocal || toDateTimeLocalValue())}" />
         </div>
       `;
     } else if (d.scheduleKind === "cron") {
       schedDetail = `
         <div class="auto-inline-row">
-          <input id="auto-f-cron" type="text" class="auto-input auto-mono" placeholder="分 时 日 月 周，例如 0 9 * * 1-5" value="${esc(d.cronExpr || "0 9 * * 1-5")}" />
+          <input id="auto-f-cron" type="text" class="auto-input auto-mono" placeholder="分 时 日 月 周，如 0 9 * * 1-5" value="${esc(d.cronExpr || "0 9 * * 1-5")}" />
         </div>
-        <div class="auto-field-hint">标准 5 段 Cron（北京时间）：<code>分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-6)</code>，如 <code>*/30 9-18 * * 1-5</code></div>
       `;
     }
 
+    const envSummary = `${shortNodeName(d.nodeId)}${shortDirName(d.projectDir) ? ` / ${shortDirName(d.projectDir)}` : ""} · ${d.sessionMode === "reuse_session" ? "复用会话" : "每次新会话"}`;
+
     return `
       <div class="auto-form">
-        <div class="auto-form-grid">
-          <div class="auto-field">
-            <label class="auto-label">任务名称</label>
-            <input id="auto-f-name" type="text" class="auto-input" placeholder="例如：每日代码与待办巡检" value="${esc(d.name)}" />
-          </div>
-          <div class="auto-field">
-            <label class="auto-label">执行电脑</label>
-            <select id="auto-f-node" class="auto-input">${nodeOpts}</select>
-          </div>
-        </div>
-
-        <div class="auto-form-grid">
-          <div class="auto-field">
-            <label class="auto-label">目标项目目录</label>
-            <input id="auto-f-dir" type="text" class="auto-input auto-mono" placeholder="留空则使用该电脑默认工作目录" value="${esc(d.projectDir)}" />
-          </div>
-          <div class="auto-field">
-            <label class="auto-label">指定模型（可选）</label>
-            <select id="auto-f-model" class="auto-input">${modelOpts}</select>
-          </div>
+        <div class="auto-field">
+          <label class="auto-label">任务名称</label>
+          <input id="auto-f-name" type="text" class="auto-input" placeholder="例如：每日重点邮件与待办巡检" value="${esc(d.name)}" />
         </div>
 
         <div class="auto-field">
@@ -411,17 +425,36 @@
         </div>
 
         <div class="auto-field">
-          <label class="auto-label">会话模式</label>
-          <div class="auto-seg">
-            <button type="button" class="auto-seg-btn ${d.sessionMode === "new_session" ? "active" : ""}" data-auto-smode="new_session">🆕 每次新建独立会话</button>
-            <button type="button" class="auto-seg-btn ${d.sessionMode === "reuse_session" ? "active" : ""}" data-auto-smode="reuse_session">💬 复用固定会话（保留上次记忆）</button>
-          </div>
+          <label class="auto-label">执行指令（Prompt）</label>
+          <textarea id="auto-f-prompt" class="auto-textarea" rows="5" placeholder="写清楚希望 AI 定时执行的具体任务…">${esc(d.prompt)}</textarea>
         </div>
 
-        <div class="auto-field">
-          <label class="auto-label">定时执行的 AI 指令（Prompt）</label>
-          <textarea id="auto-f-prompt" class="auto-textarea" rows="4" placeholder="写清楚你希望 AI 定时做什么，例如检查代码改动、巡检服务状态、汇总未读邮件并输出简报...">${esc(d.prompt)}</textarea>
-        </div>
+        <details class="auto-adv-box"${ui.editingId ? " open" : ""}>
+          <summary class="auto-adv-summary">执行环境与会话设置（${esc(envSummary)}）</summary>
+          <div class="auto-adv-body">
+            <div class="auto-form-grid">
+              <div class="auto-field">
+                <label class="auto-label">执行电脑</label>
+                <select id="auto-f-node" class="auto-input">${nodeOpts}</select>
+              </div>
+              <div class="auto-field">
+                <label class="auto-label">模型</label>
+                <select id="auto-f-model" class="auto-input">${modelOpts}</select>
+              </div>
+            </div>
+            <div class="auto-field">
+              <label class="auto-label">工作目录</label>
+              <input id="auto-f-dir" type="text" class="auto-input auto-mono" placeholder="留空使用默认工作目录" value="${esc(d.projectDir)}" />
+            </div>
+            <div class="auto-field">
+              <label class="auto-label">会话模式</label>
+              <div class="auto-seg">
+                <button type="button" class="auto-seg-btn ${d.sessionMode === "new_session" ? "active" : ""}" data-auto-smode="new_session">每次新会话</button>
+                <button type="button" class="auto-seg-btn ${d.sessionMode === "reuse_session" ? "active" : ""}" data-auto-smode="reuse_session">复用固定会话</button>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     `;
   }
@@ -454,7 +487,7 @@
     newBtn.classList.toggle("hidden", inForm);
     footEl.classList.toggle("hidden", !inForm);
     saveBtn.disabled = ui.saving;
-    saveBtn.textContent = ui.saving ? "保存中..." : (ui.editingId ? "保存修改" : "创建自动化");
+    saveBtn.textContent = ui.saving ? "保存中…" : "保存";
     bodyEl.innerHTML = inForm ? renderForm() : renderList();
   }
 
@@ -496,7 +529,7 @@
     if (payload.scheduleKind === "once") {
       const ts = d.runAtLocal ? new Date(d.runAtLocal).getTime() : 0;
       if (!ts || Number.isNaN(ts)) {
-        toast("请选择有效的单次触发日期与时间", "warn");
+        toast("请选择有效的触发时间", "warn");
         return;
       }
       payload.runAt = ts;
@@ -510,13 +543,13 @@
           method: "PATCH",
           body: JSON.stringify(payload),
         });
-        toast("已保存自动化任务", "success");
+        toast("已保存", "success");
       } else {
         await apiJson("/hub/api/automations", {
           method: "POST",
           body: JSON.stringify(payload),
         });
-        toast("已创建云端自动化任务", "success");
+        toast("已创建自动化", "success");
       }
       backToList();
       await loadAutomations(true);
@@ -528,7 +561,10 @@
     }
   }
 
-  openBtn.addEventListener("click", openModal);
+  openBtn.addEventListener("click", () => {
+    bridge()?.closeMobileDrawer?.();
+    openModal();
+  });
   closeBtn.addEventListener("click", closeModal);
   newBtn.addEventListener("click", () => openForm(null, null));
   cancelBtn.addEventListener("click", backToList);
@@ -549,11 +585,11 @@
         });
         const idx = ui.tasks.findIndex((t) => t.id === id);
         if (idx >= 0 && res.automation) ui.tasks[idx] = res.automation;
-        toast(enabled ? "已启用自动化任务" : "已暂停自动化任务", "info");
+        toast(enabled ? "已启用" : "已暂停", "info");
         render();
       } catch (err) {
         toggle.checked = !enabled;
-        toast(err.message || "切换状态失败", "error");
+        toast(err.message || "切换失败", "error");
       }
       return;
     }
@@ -571,6 +607,11 @@
   });
 
   bodyEl.addEventListener("click", async (e) => {
+    // 开关和顶部运行按钮不触发整行展开
+    if (e.target.closest(".auto-switch")) {
+      e.stopPropagation();
+      return;
+    }
     const tplBtn = e.target.closest("[data-auto-tpl]");
     if (tplBtn) {
       const tp = TEMPLATES[Number(tplBtn.dataset.autoTpl)];
@@ -616,30 +657,24 @@
       render();
       return;
     }
-
     const openSess = e.target.closest("[data-auto-open-sess]");
     if (openSess) {
+      e.stopPropagation();
       const sid = openSess.dataset.autoOpenSess;
       closeModal();
       await bridge()?.openSessionById?.(sid);
       return;
     }
-    const runsBtn = e.target.closest("[data-auto-runs]");
-    if (runsBtn) {
-      const id = runsBtn.dataset.autoRuns;
-      if (ui.expandedRuns.has(id)) ui.expandedRuns.delete(id);
-      else ui.expandedRuns.add(id);
-      render();
-      return;
-    }
     const editBtn = e.target.closest("[data-auto-edit]");
     if (editBtn) {
+      e.stopPropagation();
       const task = ui.tasks.find((t) => t.id === editBtn.dataset.autoEdit);
       if (task) openForm(task, null);
       return;
     }
     const runBtn = e.target.closest("[data-auto-run]");
     if (runBtn) {
+      e.stopPropagation();
       const id = runBtn.dataset.autoRun;
       ui.runningId = id;
       render();
@@ -647,7 +682,7 @@
         const res = await apiJson(`/hub/api/automations/${encodeURIComponent(id)}/run`, { method: "POST" });
         const idx = ui.tasks.findIndex((t) => t.id === id);
         if (idx >= 0 && res.automation) ui.tasks[idx] = res.automation;
-        toast("已触发执行，正在跳转到实时会话", "success");
+        toast("已触发运行", "success");
         if (res.sessionId) {
           closeModal();
           await bridge()?.openSessionById?.(res.sessionId);
@@ -663,12 +698,13 @@
     }
     const delBtn = e.target.closest("[data-auto-del]");
     if (delBtn) {
+      e.stopPropagation();
       const id = delBtn.dataset.autoDel;
       const task = ui.tasks.find((t) => t.id === id);
       const ok = bridge()?.confirmDialog
         ? await bridge().confirmDialog({
-          title: "删除自动化任务",
-          message: `确定删除「${task ? task.name : id}」吗？历史对话会话不会被删除。`,
+          title: "删除自动化",
+          message: `确定删除「${task ? task.name : id}」吗？历史会话不会被删除。`,
           confirmText: "删除",
           danger: true,
         })
@@ -677,12 +713,25 @@
       try {
         await apiJson(`/hub/api/automations/${encodeURIComponent(id)}`, { method: "DELETE" });
         ui.tasks = ui.tasks.filter((t) => t.id !== id);
-        toast("已删除自动化任务", "info");
+        ui.expanded.delete(id);
+        toast("已删除", "info");
         render();
       } catch (err) {
         toast(err.message || "删除失败", "error");
       }
+      return;
     }
+    const expBtn = e.target.closest("[data-auto-expand]");
+    if (expBtn) {
+      const id = expBtn.dataset.autoExpand;
+      if (ui.expanded.has(id)) ui.expanded.delete(id);
+      else ui.expanded.add(id);
+      render();
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && ui.open) closeModal();
   });
 
   function trySilentSync() {
@@ -692,7 +741,6 @@
     }
   }
 
-  // 监听云端实时广播事件（含 link-auto CLI 增删改、登录完成、手机端打开侧边栏或切回前台），0ms 刷新角标与时钟图标
   let syncTimer = null;
   window.addEventListener("meshpilot:automations-changed", () => {
     const appView = $("app-view");
@@ -704,7 +752,6 @@
     }, 150);
   });
 
-  // 避免 app.js 的 showApp() 早于本脚本执行导致漏收首次 init 事件：加载完成即刻检查一次 + 延迟兜底检查
   trySilentSync();
   setTimeout(trySilentSync, 1200);
 })();

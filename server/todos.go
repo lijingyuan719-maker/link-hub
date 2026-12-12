@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -29,6 +30,9 @@ type TodoItem struct {
 	SessionID       string   `json:"sessionId,omitempty"`       // 关联执行/产出会话 ID（便于前端一键跳转回原对话继续）
 	OriginSessionID string   `json:"originSessionId,omitempty"` // 派发该自动化任务的父会话 ID（便于跳回派发上下文）
 	Note            string   `json:"note,omitempty"`            // 处理进展或结单备注
+	MailStatus      string   `json:"mailStatus,omitempty"`      // 邮件同步状态：pending | sent | failed
+	MailError       string   `json:"mailError,omitempty"`       // 邮件发送失败时的真实错误信息
+	MailSentAt      int64    `json:"mailSentAt,omitempty"`      // 邮件发送成功时间戳
 	CreatedAt   int64    `json:"createdAt"`
 	UpdatedAt   int64    `json:"updatedAt"`
 	CompletedAt int64    `json:"completedAt,omitempty"`
@@ -66,8 +70,16 @@ type TodoSummary struct {
 type TodoManager struct {
 	storePath string
 	pub       EventPublisher
+	mailer    *NoticeMailer
 	mu        sync.RWMutex
 	items     map[string]*TodoItem
+}
+
+// SetMailer 挂载云端邮件通知发送器；挂载后新建通知（kind="notice"）会自动异步同步发邮件
+func (m *TodoManager) SetMailer(mailer *NoticeMailer) {
+	m.mu.Lock()
+	m.mailer = mailer
+	m.mu.Unlock()
 }
 
 type todoDiskPayload struct {
@@ -426,6 +438,10 @@ func (m *TodoManager) Create(in TodoInput) (*TodoItem, TodoSummary, error) {
 	}
 
 	m.mu.Lock()
+	autoMail := item.Kind == "notice" && m.mailer != nil && m.mailer.Enabled()
+	if autoMail {
+		item.MailStatus = "pending"
+	}
 	m.items[item.ID] = item
 	if err := m.saveLocked(); err != nil {
 		delete(m.items, item.ID)
@@ -434,9 +450,13 @@ func (m *TodoManager) Create(in TodoInput) (*TodoItem, TodoSummary, error) {
 	}
 	cp := cloneTodoItem(item)
 	sum := m.summaryLocked()
+	mailer := m.mailer
 	m.mu.Unlock()
 
 	m.publishChanged("create", cp.ID, sum)
+	if autoMail && mailer != nil {
+		go m.dispatchNoticeMail(cp.ID, mailer)
+	}
 	return &cp, sum, nil
 }
 
@@ -617,4 +637,69 @@ func (m *TodoManager) Delete(id string) (TodoSummary, error) {
 
 	m.publishChanged("delete", cleanID, sum)
 	return sum, nil
+}
+
+// dispatchNoticeMail 异步投递单条通知邮件并回写实际结果（失败绝不伪装成功）
+func (m *TodoManager) dispatchNoticeMail(id string, mailer *NoticeMailer) {
+	m.mu.RLock()
+	it, ok := m.items[id]
+	if !ok {
+		m.mu.RUnlock()
+		return
+	}
+	snapshot := cloneTodoItem(it)
+	m.mu.RUnlock()
+
+	err := mailer.SendNotice(context.Background(), snapshot)
+	now := time.Now().UnixMilli()
+
+	m.mu.Lock()
+	cur, ok := m.items[id]
+	if !ok {
+		m.mu.Unlock()
+		return
+	}
+	if err != nil {
+		cur.MailStatus = "failed"
+		cur.MailError = err.Error()
+	} else {
+		cur.MailStatus = "sent"
+		cur.MailError = ""
+		cur.MailSentAt = now
+	}
+	_ = m.saveLocked()
+	sum := m.summaryLocked()
+	m.mu.Unlock()
+
+	m.publishChanged("mail_status", id, sum)
+}
+
+// ResendNoticeMail 对指定通知重新触发一次同步邮件发送
+func (m *TodoManager) ResendNoticeMail(id string) (*TodoItem, error) {
+	m.mu.Lock()
+	cleanID := strings.TrimSpace(id)
+	it, ok := m.items[cleanID]
+	if !ok {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("未找到通知: %s", id)
+	}
+	if it.Kind != "notice" {
+		m.mu.Unlock()
+		return nil, errors.New("仅通知支持发送邮件提醒")
+	}
+	mailer := m.mailer
+	if mailer == nil || !mailer.Enabled() {
+		m.mu.Unlock()
+		return nil, errors.New("云端邮件推送未启用")
+	}
+	it.MailStatus = "pending"
+	it.MailError = ""
+	_ = m.saveLocked()
+	cp := cloneTodoItem(it)
+	sum := m.summaryLocked()
+	m.mu.Unlock()
+
+	m.publishChanged("mail_status", cleanID, sum)
+	go m.dispatchNoticeMail(cleanID, mailer)
+	return &cp, nil
 }
