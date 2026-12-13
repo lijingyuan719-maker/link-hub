@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowInsetsController
@@ -24,10 +25,14 @@ import android.webkit.WebViewClient
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Link Android 客户端主页面：原生 WebView 外壳 + 服务端配置 + 持久 Cookie + 文件上传 + 原生通知栏推送与直达跳转
 class MainActivity : Activity() {
@@ -44,6 +49,59 @@ class MainActivity : Activity() {
     private var backCallback: OnBackInvokedCallback? = null
     private var pendingTodoTab: String? = null
     private var pendingTodoId: String? = null
+    private val updateInFlight = AtomicBoolean(false)
+    @Volatile
+    private var pendingInstallAfterPermission = false
+
+    private fun currentVersionInfo(): Pair<String, Long> {
+        return try {
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            val ver = pi.versionName ?: "1.0.3"
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else {
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
+            }
+            ver to code
+        } catch (_: Exception) {
+            "1.0.3" to 4L
+        }
+    }
+
+    private fun buildNativeInfoJson(): String {
+        val (ver, code) = currentVersionInfo()
+        return JSONObject()
+            .put("platform", "android")
+            .put("version", ver)
+            .put("build", code)
+            .put("supportsSelfUpdate", true)
+            .toString()
+    }
+
+    private fun injectNativeAppInfo() {
+        val json = buildNativeInfoJson()
+        webView.evaluateJavascript("window.__LINK_NATIVE_APP__ = $json;", null)
+    }
+
+    private fun emitUpdateProgress(state: String, progress: Int, message: String) {
+        val payload = JSONObject()
+            .put("state", state)
+            .put("progress", progress)
+            .put("message", message)
+            .toString()
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                webView.evaluateJavascript(
+                    "window.__linkNativeUpdateProgress && window.__linkNativeUpdateProgress($payload);",
+                    null
+                )
+            }
+        }
+    }
 
     private fun prefs() = getSharedPreferences("meshpilot", MODE_PRIVATE)
 
@@ -126,6 +184,7 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 CookieManager.getInstance().flush()
                 if (url != null && configuredHubUrl().isNotEmpty() && url.startsWith(configuredHubUrl())) {
+                    injectNativeAppInfo()
                     HubNotificationService.ensureStarted(this@MainActivity)
                     flushPendingTodoTarget()
                 }
@@ -382,6 +441,131 @@ class MainActivity : Activity() {
                 HubNotificationService.ensureStarted(this@MainActivity)
             }
         }
+
+        @JavascriptInterface
+        fun getClientInfo(): String {
+            return buildNativeInfoJson()
+        }
+
+        @JavascriptInterface
+        fun startNativeUpdate(rawUrl: String, expectedSha256: String, targetVersion: String) {
+            beginAndroidSelfUpdate(rawUrl, expectedSha256, targetVersion)
+        }
+    }
+
+    private fun beginAndroidSelfUpdate(rawUrl: String, expectedSha256: String, targetVersion: String) {
+        if (!updateInFlight.compareAndSet(false, true)) return
+        val expected = expectedSha256.trim().lowercase()
+        if (expected.length != 64) {
+            updateInFlight.set(false)
+            emitUpdateProgress("error", 0, "服务端未提供合法 SHA-256 校验值，已中止升级")
+            return
+        }
+        val dlUrl = rawUrl.trim()
+        if (dlUrl.isEmpty()) {
+            updateInFlight.set(false)
+            emitUpdateProgress("error", 0, "更新下载地址为空")
+            return
+        }
+
+        Thread({
+            var conn: HttpURLConnection? = null
+            val apkFile = UpdateApkProvider.getApkFile(this)
+            val tmpFile = File(apkFile.parentFile, "Link.apk.tmp")
+            try {
+                emitUpdateProgress("downloading", 2, "正在下载 Link v$targetVersion…")
+                val cookie = try {
+                    CookieManager.getInstance().getCookie(dlUrl)
+                        ?: CookieManager.getInstance().getCookie(configuredHubUrl())
+                        ?: ""
+                } catch (_: Exception) {
+                    ""
+                }
+                conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12000
+                    readTimeout = 30000
+                    if (cookie.isNotBlank()) {
+                        setRequestProperty("Cookie", cookie)
+                    }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("下载安装包失败 (HTTP $code)")
+                }
+                val total = conn.contentLengthLong
+                val md = MessageDigest.getInstance("SHA-256")
+                var readTotal = 0L
+                var lastPct = 2
+                if (tmpFile.exists()) tmpFile.delete()
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            md.update(buf, 0, n)
+                            readTotal += n
+                            if (total > 0L) {
+                                val pct = ((readTotal * 96L) / total).toInt().coerceIn(2, 98)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    emitUpdateProgress("downloading", pct, "正在下载 Link v$targetVersion（$pct%）…")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                emitUpdateProgress("verifying", 99, "正在校验安装包 SHA-256…")
+                val actual = md.digest().joinToString("") { "%02x".format(it) }
+                if (actual != expected) {
+                    tmpFile.delete()
+                    throw IllegalStateException("安装包 SHA-256 校验不匹配，已拒绝安装")
+                }
+                if (apkFile.exists()) apkFile.delete()
+                if (!tmpFile.renameTo(apkFile)) {
+                    throw IllegalStateException("保存更新包失败")
+                }
+
+                runOnUiThread {
+                    launchApkInstaller()
+                }
+            } catch (e: Exception) {
+                try { tmpFile.delete() } catch (_: Exception) {}
+                emitUpdateProgress("error", 0, "升级失败：${e.message ?: "未知错误"}")
+            } finally {
+                conn?.disconnect()
+                updateInFlight.set(false)
+            }
+        }, "LinkApkUpdater").start()
+    }
+
+    private fun launchApkInstaller() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                pendingInstallAfterPermission = true
+                emitUpdateProgress("installing", 100, "请在系统设置中允许 Link 安装应用更新，返回后将自动继续…")
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(permIntent)
+                return
+            }
+            pendingInstallAfterPermission = false
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(UpdateApkProvider.apkUri(this@MainActivity), "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            emitUpdateProgress("done", 100, "已调起系统安装界面，请确认完成升级")
+        } catch (e: Exception) {
+            emitUpdateProgress("error", 0, "调起系统安装界面失败：${e.message}")
+        }
     }
 
     private inner class SetupBridge {
@@ -426,6 +610,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingInstallAfterPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+            launchApkInstaller()
+        }
         if (configuredHubUrl().isNotEmpty()) {
             HubNotificationService.ensureStarted(this)
         }

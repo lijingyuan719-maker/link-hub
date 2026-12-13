@@ -2,8 +2,10 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.IO.Compression;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -15,15 +17,32 @@ using Microsoft.Win32;
 
 namespace MeshPilot;
 
-// Link (link-hub) Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘节点/隧道自动重连）
+// Link (link-hub) Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘守护 + 软件内一键自更新）
 internal static class Program
 {
+    public const string AppVersion = "1.0.2";
+    public const int AppBuild = 3;
+
     private const string MutexName = @"Local\MeshPilot_Win_SingleInstance_v1";
     private const string ActivateEventName = @"Local\MeshPilot_Win_Activate_v1";
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        // 若由自更新脚本带 --wait-pid 重启，先等待旧实例彻底退出后再抢单实例互斥锁
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == "--wait-pid" && int.TryParse(args[i + 1], out int oldPid) && oldPid > 0)
+            {
+                try
+                {
+                    using var oldProc = Process.GetProcessById(oldPid);
+                    oldProc.WaitForExit(12000);
+                }
+                catch { }
+            }
+        }
+
         using var singleMutex = new Mutex(true, MutexName, out bool createdNew);
         using var activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
         if (!createdNew)
@@ -60,7 +79,7 @@ internal sealed class HubForm : Form
 
     private readonly EventWaitHandle _activateEvent;
     private readonly ManualResetEventSlim _stopWaitEvent = new(false);
-    private readonly WebView2 _webView = new();
+    private WebView2 _webView = new();
     private readonly NotifyIcon _trayIcon = new();
     private readonly ToolStripMenuItem _nodeStatusItem = new("本机节点：检测中...") { Enabled = false };
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
@@ -74,6 +93,10 @@ internal sealed class HubForm : Form
     private bool _isDarkTheme;
     private bool _startupAutoChecked;
     private volatile bool _restartingNode;
+    private volatile bool _updatingApp;
+    private bool _recoveringWebView;
+    private int _webViewCrashCount;
+    private DateTime _lastWebViewCrashUtc = DateTime.MinValue;
     private DateTime _lastAutoReconnectUtc = DateTime.MinValue;
 
     [DllImport("dwmapi.dll")]
@@ -335,6 +358,14 @@ internal sealed class HubForm : Form
                 _webView.Reload();
             }
         });
+        menu.Items.Add("检查客户端更新…", null, (_, _) =>
+        {
+            ShowMainWindow();
+            if (_webView.CoreWebView2 != null)
+            {
+                _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__linkCheckClientUpdate && window.__linkCheckClientUpdate(true);");
+            }
+        });
         menu.Items.Add("重启本机节点与隧道", null, (_, _) => _ = RestartLocalNodeAsync(silent: false));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出 Link", null, (_, _) => ExitApp());
@@ -369,6 +400,25 @@ internal sealed class HubForm : Form
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             _webView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
+            _webView.CoreWebView2.ProcessFailed += (_, args) =>
+            {
+                if (IsDisposed || _reallyExit) return;
+                if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                {
+                    BeginInvoke(() => _ = RecoverWebViewAfterBrowserCrashAsync());
+                }
+                else if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessExited ||
+                         args.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+                {
+                    BeginInvoke(() =>
+                    {
+                        try { _webView.Reload(); } catch { }
+                    });
+                }
+            };
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                $"window.__LINK_NATIVE_APP__ = {{ platform: 'windows', version: '{Program.AppVersion}', build: {Program.AppBuild}, supportsSelfUpdate: true }};"
+            );
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 var msg = e.TryGetWebMessageAsString();
@@ -381,6 +431,11 @@ internal sealed class HubForm : Form
                 else if (msg == "reconnect-node")
                 {
                     _ = Task.Run(() => TryAutoReconnectAsync("web-request", forceRestart: true));
+                }
+                else if (msg != null && msg.StartsWith("update:start:", StringComparison.Ordinal))
+                {
+                    var payload = msg.Substring("update:start:".Length).Trim();
+                    _ = StartNativeUpdateAsync(payload);
                 }
                 else if (msg != null && msg.StartsWith("popout:", StringComparison.Ordinal))
                 {
@@ -413,10 +468,27 @@ internal sealed class HubForm : Form
                     }
                 }
             };
-            _webView.CoreWebView2.NavigationCompleted += (_, args) =>
+            _webView.CoreWebView2.NavigationCompleted += async (_, args) =>
             {
-                if (_webFallbackDone || !args.IsSuccess) return;
+                if (_webFallbackDone || !args.IsSuccess || string.IsNullOrEmpty(_hubPassword)) return;
+                var src = _webView.CoreWebView2.Source ?? "";
+                if (!src.StartsWith(_hubUrl, StringComparison.OrdinalIgnoreCase)) return;
                 _webFallbackDone = true;
+                var jsPw = JsonSerializer.Serialize(_hubPassword);
+                var js = $@"(function(){{
+                  fetch('/hub/api/auth/me', {{credentials:'same-origin'}})
+                    .then(function(r){{ return r.json(); }})
+                    .then(function(d){{
+                      if (d && d.authenticated) return;
+                      return fetch('/hub/api/auth/login', {{
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {{'Content-Type': 'application/json'}},
+                        body: JSON.stringify({{password: {jsPw}}})
+                      }}).then(function(r){{ if (r.ok) location.reload(); }});
+                    }});
+                }})();";
+                try { await _webView.CoreWebView2.ExecuteScriptAsync(js); } catch { }
             };
             await AutoLoginCookieAsync();
             _webView.Source = new Uri(_hubUrl);
@@ -424,6 +496,251 @@ internal sealed class HubForm : Form
         catch (Exception ex)
         {
             MessageBox.Show($"初始化 WebView2 失败：{ex.Message}", "Link", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    // WebView2 主进程异常退出时自动重建容器，防止长时间挂机白屏
+    private async Task RecoverWebViewAfterBrowserCrashAsync()
+    {
+        if (_recoveringWebView || IsDisposed || _reallyExit) return;
+        _recoveringWebView = true;
+        try
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _lastWebViewCrashUtc).TotalSeconds > 60)
+            {
+                _webViewCrashCount = 0;
+            }
+            _lastWebViewCrashUtc = now;
+            _webViewCrashCount++;
+            if (_webViewCrashCount > 5) return;
+
+            await Task.Delay(1000);
+            if (IsDisposed || _reallyExit) return;
+
+            var oldView = _webView;
+            var newView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                DefaultBackgroundColor = _isDarkTheme ? Color.FromArgb(15, 17, 23) : Color.White
+            };
+
+            Controls.Remove(oldView);
+            try { oldView.Dispose(); } catch { }
+
+            _webView = newView;
+            _webFallbackDone = false;
+            Controls.Add(_webView);
+            await InitWebViewAsync();
+        }
+        catch { }
+        finally
+        {
+            _recoveringWebView = false;
+        }
+    }
+
+    private void EmitUpdateProgress(string state, int progress, string message)
+    {
+        if (IsDisposed || _webView.CoreWebView2 == null) return;
+        var json = JsonSerializer.Serialize(new { state, progress, message });
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (!IsDisposed && _webView.CoreWebView2 != null)
+                {
+                    _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__linkNativeUpdateProgress && window.__linkNativeUpdateProgress({json});");
+                }
+            });
+        }
+        catch { }
+    }
+
+    // Windows 原生一键自更新：携带 WebView2 Cookie 流式下载 ZIP -> 校验 SHA-256 -> 解压 -> 后台脚本等待退出后覆盖目录并重启
+    private async Task StartNativeUpdateAsync(string jsonPayload)
+    {
+        if (_updatingApp) return;
+        var currentExe = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
+        {
+            EmitUpdateProgress("error", 0, "无法定位当前客户端可执行文件路径");
+            return;
+        }
+        var installDir = Path.GetDirectoryName(currentExe);
+        var exeName = Path.GetFileName(currentExe);
+        if (string.IsNullOrWhiteSpace(installDir) || string.IsNullOrWhiteSpace(exeName))
+        {
+            EmitUpdateProgress("error", 0, "无法解析当前客户端安装目录");
+            return;
+        }
+
+        string rawUrl = "", expectedHash = "", targetVersion = "";
+        try
+        {
+            using var doc = JsonDocument.Parse(jsonPayload);
+            var root = doc.RootElement;
+            rawUrl = root.TryGetProperty("url", out var u) ? (u.GetString() ?? "") : "";
+            expectedHash = root.TryGetProperty("sha256", out var s) ? (s.GetString() ?? "").Trim().ToLowerInvariant() : "";
+            targetVersion = root.TryGetProperty("version", out var v) ? (v.GetString() ?? "") : "";
+        }
+        catch (Exception ex)
+        {
+            EmitUpdateProgress("error", 0, $"更新参数解析失败：{ex.Message}");
+            return;
+        }
+        if (expectedHash.Length != 64)
+        {
+            EmitUpdateProgress("error", 0, "服务端未提供合法 SHA-256 校验值，已拒绝升级");
+            return;
+        }
+        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var dlUri))
+        {
+            if (!Uri.TryCreate(new Uri(_hubUrl), rawUrl, out dlUri))
+            {
+                EmitUpdateProgress("error", 0, "更新下载地址无效");
+                return;
+            }
+        }
+
+        _updatingApp = true;
+        var pid = Environment.ProcessId;
+        var workDir = Path.Combine(Path.GetTempPath(), $"link-win-upd-{pid}-{Guid.NewGuid():N}");
+        var zipPath = Path.Combine(workDir, "update.zip");
+        var stageDir = Path.Combine(workDir, "stage");
+
+        try
+        {
+            Directory.CreateDirectory(workDir);
+            EmitUpdateProgress("downloading", 2, $"正在下载 Link v{targetVersion}…");
+
+            string cookieHeader = "";
+            try
+            {
+                if (_webView.CoreWebView2 != null)
+                {
+                    var cookies = await _webView.CoreWebView2.CookieManager.GetCookiesAsync(dlUri.ToString());
+                    var sb = new StringBuilder();
+                    foreach (var c in cookies)
+                    {
+                        if (sb.Length > 0) sb.Append("; ");
+                        sb.Append(c.Name).Append('=').Append(c.Value);
+                    }
+                    cookieHeader = sb.ToString();
+                }
+            }
+            catch { }
+
+            using var dlClient = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+            using var req = new HttpRequestMessage(HttpMethod.Get, dlUri);
+            if (!string.IsNullOrEmpty(cookieHeader))
+            {
+                req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            }
+            using var resp = await dlClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            if (!resp.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"下载失败 (HTTP {(int)resp.StatusCode})");
+            }
+
+            var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+            using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            await using (var netStream = await resp.Content.ReadAsStreamAsync())
+            await using (var fs = File.Create(zipPath))
+            {
+                var buf = new byte[65536];
+                long readTotal = 0;
+                int lastPct = 2;
+                int n;
+                while ((n = await netStream.ReadAsync(buf, 0, buf.Length)) > 0)
+                {
+                    await fs.WriteAsync(buf, 0, n);
+                    hasher.AppendData(buf, 0, n);
+                    readTotal += n;
+                    if (totalBytes > 0)
+                    {
+                        int pct = Math.Clamp((int)((readTotal * 96L) / totalBytes), 2, 98);
+                        if (pct != lastPct)
+                        {
+                            lastPct = pct;
+                            EmitUpdateProgress("downloading", pct, $"正在下载 Link v{targetVersion}（{pct}%）…");
+                        }
+                    }
+                }
+            }
+
+            EmitUpdateProgress("verifying", 99, "正在校验安装包 SHA-256…");
+            var actualHash = Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
+            if (!string.Equals(actualHash, expectedHash, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("安装包 SHA-256 校验失败，已中止升级");
+            }
+
+            EmitUpdateProgress("installing", 100, $"校验通过，正在解压并重启至 v{targetVersion}…");
+            ZipFile.ExtractToDirectory(zipPath, stageDir, overwriteFiles: true);
+            var stagedExe = Path.Combine(stageDir, exeName);
+            if (!File.Exists(stagedExe))
+            {
+                // 兼容 ZIP 内多包一层子目录的情况
+                var subDirs = Directory.GetDirectories(stageDir);
+                if (subDirs.Length == 1 && File.Exists(Path.Combine(subDirs[0], exeName)))
+                {
+                    stageDir = subDirs[0];
+                    stagedExe = Path.Combine(stageDir, exeName);
+                }
+            }
+            if (!File.Exists(stagedExe))
+            {
+                throw new InvalidOperationException($"更新包中未找到主程序 {exeName}");
+            }
+
+            var psPath = Path.Combine(workDir, "apply-update.ps1");
+            var escStage = stageDir.Replace("'", "''");
+            var escInstall = installDir.Replace("'", "''");
+            var escExe = currentExe.Replace("'", "''");
+            var escWork = workDir.Replace("'", "''");
+            var psScript = $@"
+$ErrorActionPreference = 'Stop'
+$oldPid = {pid}
+for ($i = 0; $i -lt 80; $i++) {{
+    if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+Start-Sleep -Milliseconds 400
+$copied = $false
+for ($try = 0; $try -lt 20; $try++) {{
+    try {{
+        Copy-Item -Path '{escStage}\*' -Destination '{escInstall}' -Recurse -Force
+        $copied = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 350
+    }}
+}}
+if (-not $copied) {{
+    Copy-Item -Path '{escStage}\*' -Destination '{escInstall}' -Recurse -Force
+}}
+Start-Process -FilePath '{escExe}' -ArgumentList '--wait-pid', '{pid}'
+Start-Sleep -Seconds 2
+Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
+";
+            await File.WriteAllTextAsync(psPath, psScript, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{psPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+
+            BeginInvoke(() => ExitApp());
+        }
+        catch (Exception ex)
+        {
+            _updatingApp = false;
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
+            EmitUpdateProgress("error", 0, $"升级失败：{ex.Message}");
         }
     }
 

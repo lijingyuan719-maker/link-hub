@@ -113,7 +113,10 @@
             <span id="ws-status-text">连接中</span>
           </span>
         </div>
-        <button id="logout-btn" class="logout-link" type="button" title="退出登录">退出</button>
+        <div class="sidebar-foot-right">
+          <button id="client-update-btn" class="logout-link client-update-link" type="button" title="查看客户端版本与一键更新">客户端</button>
+          <button id="logout-btn" class="logout-link" type="button" title="退出登录">退出</button>
+        </div>
       </div>
     </aside>
     <div id="sidebar-resizer" class="sidebar-resizer desktop-only" title="拖动调节侧边栏宽度"></div>
@@ -730,6 +733,24 @@
     </div>
   </div>
 
+  <!-- 三端客户端版本与一键更新弹窗 -->
+  <div id="client-update-modal" class="modal-backdrop hidden">
+    <div class="modal-card cu-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span class="modal-title">客户端版本与更新</span>
+        </div>
+        <div class="todo-head-actions">
+          <button id="client-update-refresh-btn" class="btn-ghost todo-head-btn" type="button">检查更新</button>
+          <button id="client-update-close-btn" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="client-update-body" class="cu-body"></div>
+    </div>
+  </div>
+
   <!-- 轻量 Toast 提示容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -739,5 +760,6 @@
   <script src="/browser-dock.js"></script>
   <script src="/automations.js"></script>
   <script src="/todos.js"></script>
+  <script src="/client-update.js"></script>
 </body>
 </html>

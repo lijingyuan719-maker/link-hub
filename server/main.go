@@ -80,6 +80,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 		if p == "/hub/api/ws" || p == "/hub/api/rdp/ws" || p == "/hub/api/events" ||
 			p == "/hub/api/rdp/files/download" || p == "/hub/api/rdp/files/upload" ||
 			strings.HasPrefix(p, "/hub/api/media/") ||
+			strings.HasPrefix(p, "/hub/api/updates/download/") ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -252,6 +253,7 @@ func main() {
 	autoPath := envOr("AGENTHUB_AUTOMATIONS_PATH", filepath.Join(filepath.Dir(favPath), "hub-automations.json"))
 	todoPath := envOr("AGENTHUB_TODOS_PATH", filepath.Join(filepath.Dir(favPath), "hub-todos.json"))
 	mediaDir := envOr("AGENTHUB_MEDIA_DIR", filepath.Join(filepath.Dir(favPath), "media"))
+	updatesDir := envOr("AGENTHUB_UPDATES_DIR", filepath.Join(filepath.Dir(favPath), "updates"))
 	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
 	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
 	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
@@ -275,6 +277,7 @@ func main() {
 	}
 	mediaStore := NewMediaStore(mediaDir, mediaMaxBytes, defaultMediaMaxTotalBytes, mediaRateBytes)
 	go mediaStore.StartCleaner(context.Background())
+	clientUpdates := NewClientUpdateStore(updatesDir)
 
 	var brain AgentAdapter
 	switch adapterName {
@@ -795,6 +798,10 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+
+	// 三端客户端（macOS / Windows / Android）版本检测与一键自更新安装包分发
+	mux.HandleFunc("GET /hub/api/updates/check", auth.RequireAuth(clientUpdates.HandleCheck))
+	mux.HandleFunc("GET /hub/api/updates/download/{platform}", auth.RequireAuth(clientUpdates.HandleDownload))
 
 	// 模型列表与账户额度
 	mux.HandleFunc("GET /hub/api/models", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
