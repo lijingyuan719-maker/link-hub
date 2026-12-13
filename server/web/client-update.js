@@ -113,7 +113,7 @@
     };
   }
 
-  function triggerNativeInstall(rel) {
+  async function triggerNativeInstall(rel) {
     const info = detectNativeInfo();
     if (!rel || !rel.downloadUrl || !rel.sha256) {
       toast("更新包元数据不完整，无法开始升级", "error");
@@ -134,6 +134,7 @@
       return;
     }
 
+    if (!await LinkDrafts.flush()) return;
     state.progress = { state: "downloading", progress: 1, message: `正在准备下载 v${rel.version}…` };
     render();
 
@@ -329,7 +330,7 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.open) closeModal();
+    if (e.key === "Escape" && !e.defaultPrevented && state.open) closeModal();
   });
 
   // 供原生壳（托盘菜单 / 回调）双向调用

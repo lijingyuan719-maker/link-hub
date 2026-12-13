@@ -209,7 +209,8 @@ class HubNotificationService : Service() {
                 for (i in 0 until items.length()) {
                     val obj = items.optJSONObject(i) ?: continue
                     val id = obj.optString("id", "")
-                    if (id.isNotEmpty()) ids.add(id)
+                    val at = obj.optLong("remindedAt", 0L)
+                    if (id.isNotEmpty()) ids.add(if (at > 0) "$id:$at" else id)
                 }
                 TodoNotifier.markBaseline(this, ids)
                 return 200
@@ -222,8 +223,10 @@ class HubNotificationService : Service() {
                 val kind = obj.optString("kind", "todo")
                 val read = obj.optBoolean("read", false)
                 val status = obj.optString("status", "open")
-                if (kind == "notice" && read) continue
-                if (kind != "notice" && status == "done") continue
+                if ((kind == "notice" && read) || (kind != "notice" && status == "done") || obj.optLong("snoozeUntil") > 0) {
+                    TodoNotifier.cancel(this, id)
+                    continue
+                }
                 val detail = buildItemDetail(obj)
                 TodoNotifier.notifyIfNew(
                     context = this,
@@ -232,7 +235,9 @@ class HubNotificationService : Service() {
                     priority = obj.optString("priority", "normal"),
                     title = obj.optString("title", ""),
                     detail = detail,
-                    source = obj.optString("source", "")
+                    source = obj.optString("source", ""),
+                    remindedAt = obj.optLong("remindedAt"),
+                    hasSession = obj.optString("sessionId").isNotBlank() || obj.optString("originSessionId").isNotBlank()
                 )
             }
             200
@@ -294,7 +299,15 @@ class HubNotificationService : Service() {
             val ev = JSONObject(rawJson)
             if (ev.optString("type", "") != "todos.changed") return
             val data = ev.optJSONObject("data") ?: return
-            if (data.optString("action", "") != "create") return
+            val action = data.optString("action")
+            if (action == "delete") {
+                TodoNotifier.cancel(this, data.optString("id"))
+                return
+            }
+            if (action == "convert" || action == "mark_all_read") {
+                syncTodosSnapshot(hubUrl, cookie)
+                return
+            }
 
             val item = data.optJSONObject("item")
             if (item != null) {
@@ -302,8 +315,11 @@ class HubNotificationService : Service() {
                 val kind = item.optString("kind", "todo")
                 val read = item.optBoolean("read", false)
                 val status = item.optString("status", "open")
-                if (kind == "notice" && read) return
-                if (kind != "notice" && status == "done") return
+                if ((kind == "notice" && read) || (kind != "notice" && status == "done") || item.optLong("snoozeUntil") > 0) {
+                    TodoNotifier.cancel(this, id)
+                    return
+                }
+                if (action != "create" && action != "remind") return
                 TodoNotifier.notifyIfNew(
                     context = this,
                     id = id,
@@ -311,7 +327,9 @@ class HubNotificationService : Service() {
                     priority = item.optString("priority", "normal"),
                     title = item.optString("title", ""),
                     detail = buildItemDetail(item),
-                    source = item.optString("source", "")
+                    source = item.optString("source", ""),
+                    remindedAt = item.optLong("remindedAt"),
+                    hasSession = item.optString("sessionId").isNotBlank() || item.optString("originSessionId").isNotBlank()
                 )
             } else {
                 // 兼容尚未携带 item 字段的旧服务端

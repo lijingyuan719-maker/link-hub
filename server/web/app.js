@@ -1,21 +1,9 @@
 (() => {
   "use strict";
 
-  // 识别当前客户端所在本机电脑（仅桌面端生效：支持 Mac/Windows 原生客户端及桌面浏览器；手机端严格返回 null，保持原样）
-  const CLIENT_UA = navigator.userAgent || "";
-  const IS_MOBILE_CLIENT = /LinkAndroid|AgentHubAndroid|Android|iPhone|iPad|iPod|Mobile/i.test(CLIENT_UA);
-  const NATIVE_DESKTOP_NODE_ID = (() => {
-    if (/LinkWindows|MeshPilotWindows|AgentHubWindows/i.test(CLIENT_UA)) return "win";
-    if (/LinkMac|MeshPilotMac|AgentHubMac/i.test(CLIENT_UA)) return "mac";
-    return null;
-  })();
-  const LOCAL_CLIENT_NODE_ID = (() => {
-    if (IS_MOBILE_CLIENT) return null;
-    if (NATIVE_DESKTOP_NODE_ID) return NATIVE_DESKTOP_NODE_ID;
-    if (/Windows NT/i.test(CLIENT_UA)) return "win";
-    if (/Macintosh|Mac OS X/i.test(CLIENT_UA)) return "mac";
-    return null;
-  })();
+  // 本机只由客户端提供的节点证明确定。浏览器和仅控制端不按操作系统猜测。
+  let LOCAL_CLIENT_NODE_ID = null;
+  const nativeClient = window.__LINK_NATIVE_APP__;
 
   const state = {
     authenticated: false,
@@ -475,8 +463,7 @@
 
   // 检查前端构建版本：发版重启后自动升级，若用户有输入草稿则提示不丢草稿
   function hasLocalWork() {
-    return state.drafts.size > 0 || state.attachments.length > 0 || state.sendingSessions.size > 0 ||
-      Boolean($("composer-input").value.trim()) || window.MeshPilotRDP?.isOpen() ||
+    return state.sendingSessions.size > 0 || window.MeshPilotRDP?.isOpen() ||
       ["auto-foot", "todo-foot"].some((id) => !$(id).classList.contains("hidden") && !$(id).closest(".modal-backdrop").classList.contains("hidden"));
   }
   function handleServerHello(ver) {
@@ -490,8 +477,8 @@
     const canRefresh = () => !hasLocalWork() && !state.streaming && !$("chat-index").open;
     if (canRefresh()) {
       showToast("界面已更新，正在刷新...", "info", 1200);
-      setTimeout(() => {
-        if (canRefresh()) location.reload();
+      setTimeout(async () => {
+        if (await LinkDrafts.flush() && canRefresh()) location.reload();
         else $("update-notice")?.classList.remove("hidden");
       }, 900);
     } else if ($("update-notice")) {
@@ -1133,7 +1120,7 @@
   }
 
   function isNativeLocalClientNode(nodeId) {
-    return Boolean(NATIVE_DESKTOP_NODE_ID && nodeId && nodeId === NATIVE_DESKTOP_NODE_ID);
+    return isLocalClientNode(nodeId);
   }
 
   // 获取可远控的目标电脑列表：桌面端自动排除本机（避免自己远控自己套娃），手机端保留全部可远控设备
@@ -1141,14 +1128,14 @@
     return state.nodes.filter((n) => n.supportsRdp && !isLocalClientNode(n.id));
   }
 
-  // 解析顶部“远控”按钮默认目标：当前对话设备允许远控则优先选它，否则自动指向其他可远控电脑
+  // 只有对话设备明确或已识别为本机且仅有一个远端时才直达，否则先选目标。
   function resolveDefaultRdpTarget() {
     const allowed = getRemoteControlNodes();
     if (!allowed.length) return null;
     const curId = activeNodeId();
     const curAllowed = allowed.find((n) => n.id === curId);
     if (curAllowed) return curAllowed;
-    return allowed.find((n) => n.rdpOnline) || allowed.find((n) => n.online) || allowed[0];
+    return isLocalClientNode(curId) && allowed.length === 1 ? allowed[0] : null;
   }
 
   const nodeRecoverState = {
@@ -1289,8 +1276,13 @@
       rdpOpenBtn.title = targetHint;
       rdpOpenBtn.setAttribute("aria-label", targetHint);
       rdpOpenBtn.disabled = false;
+    } else if (rdpNodes.length) {
+      $("rdp-target-label").textContent = "选设备";
+      rdpOpenBtn.title = "选择要远控的电脑";
+      rdpOpenBtn.setAttribute("aria-label", rdpOpenBtn.title);
+      rdpOpenBtn.disabled = false;
     } else {
-      $("rdp-target-label").textContent = "无远控设备";
+      $("rdp-target-label").textContent = "无设备";
       rdpOpenBtn.title = "当前没有其他可远控电脑";
       rdpOpenBtn.setAttribute("aria-label", "当前没有其他可远控电脑");
       rdpOpenBtn.disabled = true;
@@ -1481,6 +1473,7 @@
   }
 
   function renderSessions() {
+    workView.refresh();
     const terms = $("session-search").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const el = $("session-list");
     const activeSessions = state.sessions.filter((s) => !s.archived);
@@ -1835,6 +1828,7 @@
     if (!sc || !btn) return;
     const hasChat = Boolean(state.currentSessionId && state.messages.length);
     const farFromBottom = distanceFromBottom(sc) > 120;
+    if (hasChat && !farFromBottom && currentSession()?.unreadResult) workView.visit();
     const show = hasChat && farFromBottom;
     btn.classList.toggle("visible", show);
     btn.setAttribute("aria-hidden", show ? "false" : "true");
@@ -2407,24 +2401,35 @@
     }
   }
 
+  function draftKey(id = state.currentSessionId) {
+    return id || "__new__:" + JSON.stringify([state.draftNodeId,state.draftProjectDir]);
+  }
+  function writeDraft(key, data) {
+    const prev = state.drafts.get(key);
+    if (!data && !prev) return;
+    if (data) state.drafts.set(key, data);
+    else state.drafts.delete(key);
+    LinkDrafts.save(key, data, prev);
+  }
   function saveCurrentDraft() {
-    const inp = $("composer-input");
-    if (!inp) return;
-    const key = state.currentSessionId || "__new__";
-    const hadDraft = state.drafts.has(key);
-    const val = inp.value;
-    if (val.trim() || state.attachments.length) {
-      state.drafts.set(key, { text: val, attachments: [...state.attachments] });
-    } else {
-      state.drafts.delete(key);
-    }
-    if (hadDraft !== state.drafts.has(key) && state.currentSessionId) renderSessions();
+    const key = draftKey();
+    const val = $("composer-input").value;
+    const prev = state.drafts.get(key);
+    if (prev && prev.text === val && prev.attachments.length === state.attachments.length &&
+      prev.attachments.every((a,i) => a === state.attachments[i])) return;
+    const data = val.trim() || state.attachments.length ? {
+      text:val, attachments:[...state.attachments], updatedAt:Date.now(),
+      nodeId:activeNodeId(), projectDir:activeProjectDir(), sessionId:state.currentSessionId
+    } : null;
+    writeDraft(key, data);
+    if (!!prev !== !!data && state.currentSessionId) renderSessions();
   }
 
-  function restoreSessionDraft(sessionId) {
+  function restoreSessionDraft(sessionId, remember = true) {
     const inp = $("composer-input");
     if (!inp) return;
-    const key = sessionId || "__new__";
+    const key = draftKey(sessionId);
+    if (remember) try { localStorage.setItem("link.lastDraftKey",key); } catch {}
     const saved = state.drafts.get(key);
     inp.value = saved?.text || "";
     state.attachments = saved?.attachments.slice() || [];
@@ -2606,9 +2611,15 @@
     });
   }
 
+  const workView = createLinkContinuity({state,api,esc,formatTime,nodeDisplayName,startNewChat,loadSessions,showToast,closeMobileDrawer});
+  function applySessions(sessions) {
+    state.sessions = sessions || [];
+    state.unreadDoneSessions = new Set(state.sessions.filter(s => s.unreadResult).map(s => s.id));
+  }
+  let restartSession = null;
   function loadSessions() {
     return api("/hub/api/sessions").then((r) => {
-      state.sessions = r.sessions || [];
+      applySessions(r.sessions);
       const cur = currentSession();
       if (cur && typeof cur.busy === "boolean" && cur.busy !== state.streaming) {
         state.streaming = cur.busy;
@@ -2619,7 +2630,8 @@
       // 首屏刷新自动恢复上次停留的会话
       if (!state.currentSessionId) {
         try {
-          const lastId = sessionStorage.getItem("agenthub_last_session");
+          const lastId = sessionStorage.getItem("agenthub_last_session") || restartSession;
+          restartSession = null;
           if (lastId && state.sessions.some((s) => s.id === lastId)) {
             selectSession(lastId);
           }
@@ -2651,7 +2663,33 @@
     });
   }
 
-  function loadAll() {
+  async function identifyNode() {
+    if (!nativeClient?.nodeProof) return;
+    try {
+      const res = await api("/hub/api/client/identity", {method:"POST",body:JSON.stringify(nativeClient.nodeProof)});
+      LOCAL_CLIENT_NODE_ID = res.nodeId;
+      state.draftNodeId = res.nodeId;
+    } catch (err) {
+      showToast("无法确认本机节点：" + err.message,"error");
+    }
+  }
+  async function loadAll() {
+    composer.readOnly = true;
+    await Promise.all([identifyNode(), LinkDrafts.load(state.drafts).catch(() => {
+      showToast("无法读取本机草稿，检查浏览器存储权限","error");
+    })]);
+    try {
+      const lastKey = sessionStorage.getItem("agenthub_last_session") || localStorage.getItem("link.lastDraftKey");
+      const saved = state.drafts.get(lastKey);
+      if (saved?.sessionId) restartSession = saved.sessionId;
+      else if (saved) {
+        state.draftNodeId = saved.nodeId;
+        state.draftProjectDir = saved.projectDir;
+      }
+    } catch {}
+    // 切回上次会话时，先还原新对话的输入，避免用空白输入删掉另一个草稿。
+    if (!state.currentSessionId) restoreSessionDraft(null, !restartSession);
+    composer.readOnly = false;
     renderNodeStatusBar();
     renderSessions();
     renderTopContext();
@@ -2852,7 +2890,6 @@
     if (isSwitching) $("chat-index").close();
     saveReadingPosition();
     saveCurrentDraft();
-    state.unreadDoneSessions.delete(id);
     state.currentSessionId = id;
     if (isSwitching) {
       state.loadingMoreHistory = false;
@@ -2949,6 +2986,8 @@
       } else {
         updateSendButton();
       }
+      requestAnimationFrame(() => { if (id === state.currentSessionId) workView.visit(true); });
+      return true;
     } catch (err) {
       clearTimeout(skelTimer);
       if (!cached && state.currentSessionId === id && wrap) {
@@ -3204,7 +3243,7 @@
       handleServerHello(d.frontendVersion);
       return;
     }
-    if (ev.type === "session.list.changed") {
+    if (ev.type === "session.list.changed" || ev.type === "continuity.changed") {
       scheduleLoadSessions();
       return;
     }
@@ -3352,7 +3391,8 @@
           if (typeof mr.busy === "boolean") state.streaming = mr.busy;
           renderMessages(state.autoScrollLocked ? "auto" : "none");
         }
-        state.sessions = sr.sessions || [];
+        applySessions(sr.sessions);
+        requestAnimationFrame(() => workView.visit());
         renderSessions();
       }).catch(() => {
         setTimeout(() => {
@@ -3659,9 +3699,9 @@
         state.sendingSessions.delete(null);
         target.id = session.id;
         state.sendingSessions.add(target.id);
-        if (!state.currentSessionId) {
+        if (!state.currentSessionId && target.initialKey === draftKey()) {
           state.currentSessionId = target.id;
-          state.drafts.delete("__new__");
+          writeDraft(target.initialKey, null);
           saveCurrentDraft();
           ensureSessionGroupExpanded(target.id);
           try { sessionStorage.setItem("agenthub_last_session", target.id); } catch {}
@@ -3740,7 +3780,7 @@
     const uploadAttachments = pendingAtts.filter((a) => a.kind === "image" || a.kind === "file");
     const text = rawText;
 
-    const target = { id: state.currentSessionId, nodeId: activeNodeId(), projectDir: activeProjectDir(), model: activeModel() };
+    const target = { id: state.currentSessionId, nodeId: activeNodeId(), projectDir: activeProjectDir(), model: activeModel(), initialKey:draftKey() };
     state.sendingSessions.add(target.id);
     input.value = "";
     input.style.height = "auto";
@@ -3784,13 +3824,14 @@
       const optimisticText = text && attTags ? `${text}\n${attTags}` : (text || attTags);
       return await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming, target });
     } catch (err) {
-      const key = target.id || "__new__";
+      const key = target.id || target.initialKey;
       const draft = state.drafts.get(key);
-      state.drafts.set(key, {
+      writeDraft(key, {
+        sessionId:target.id, nodeId:target.nodeId, projectDir:target.projectDir, updatedAt:Date.now(),
         text: [text, draft?.text].filter(Boolean).join("\n"),
         attachments: [...pendingAtts, ...(draft?.attachments || [])],
       });
-      if (target.id === state.currentSessionId) {
+      if (key === draftKey()) {
         if (!state.streaming) stopLiveTimer();
         restoreSessionDraft(target.id);
       }
@@ -4065,8 +4106,11 @@
       }
       renderSessions();
     } else {
+      const previousKey = draftKey();
+      saveCurrentDraft();
       if (patch.nodeId !== undefined) state.draftNodeId = patch.nodeId;
       if (patch.projectDir !== undefined) state.draftProjectDir = patch.projectDir;
+      if (draftKey() !== previousKey) restoreSessionDraft(null);
       if (patch.model !== undefined) state.draftModel = patch.model;
     }
     renderTopContext();
@@ -4235,37 +4279,8 @@
   }
 
   window.__agentHubHandleBack = (keyboard = false) => {
-    if ($("chat-index").open) {
-      $("chat-index").close();
-      return true;
-    }
-    if (!$("img-lightbox").classList.contains("hidden")) {
-      closeLightbox();
-      return true;
-    }
-    if (!$("dialog-modal").classList.contains("hidden")) {
-      closeDialog(false);
-      return true;
-    }
+    if (LinkFocus.back()) return true;
     if (window.MeshPilotRDP?.handleBack(keyboard)) return true;
-    for (const id of ["auto", "todo"]) {
-      if (!$(id + "-modal").classList.contains("hidden")) {
-        $(id + ($(id + "-foot").classList.contains("hidden") ? "-close-btn" : "-form-cancel")).click();
-        return true;
-      }
-    }
-    if (!$("organize-modal").classList.contains("hidden")) {
-      closeOrganizeModal();
-      return true;
-    }
-    if (!$("quota-modal").classList.contains("hidden")) {
-      closeQuotaModal();
-      return true;
-    }
-    if (!$("dir-modal").classList.contains("hidden")) {
-      closeDirModal();
-      return true;
-    }
     if (!$("node-menu").classList.contains("hidden") || !$("model-menu").classList.contains("hidden") || ($("effort-menu") && !$("effort-menu").classList.contains("hidden"))) {
       closeMenus();
       return true;
@@ -4377,11 +4392,11 @@
     $("update-reload-btn").addEventListener("click", async () => {
       if (hasLocalWork() && !await openDialog({
         title: "现在刷新界面？",
-        message: "刷新会清空本页面所有未发送的草稿、附件和未保存的编辑，并关闭远控。可取消后先处理这些内容。",
+        message: "刷新会关闭远控，中断发送或丢失未保存的表单编辑。聊天草稿和附件已自动保存在本机。",
         danger: true,
         confirmText: "仍然刷新",
       })) return;
-      location.reload();
+      if (await LinkDrafts.flush()) location.reload();
     });
   }
 
@@ -4691,12 +4706,11 @@
         if (ok) {
           await api(`/hub/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
           state.sessions = state.sessions.filter((x) => x.id !== id);
-          state.drafts.delete(id);
           if (state.currentSessionId === id) {
             startNewChat();
-          } else {
-            renderSessions();
           }
+          writeDraft(id, null);
+          renderSessions();
           showToast("对话已永久删除", "success");
         }
       }
@@ -5060,7 +5074,7 @@
   $("rdp-open-btn").addEventListener("click", (e) => {
     e.stopPropagation();
     const target = resolveDefaultRdpTarget();
-    if (!target) return showToast("当前没有其他可远控的电脑", "warn");
+    if (!target) return openNodeMenu(true);
     closeMenus();
     window.MeshPilotRDP.openFromChat(target.id);
   });
@@ -5505,7 +5519,7 @@
       }
       return;
     }
-    if (window.MeshPilotRDP?.handlesKeyboard()) return;
+    if (LinkFocus.blocked() || window.MeshPilotRDP?.handlesKeyboard()) return;
     if ($("chat-index").open) return;
     const mod = e.metaKey || e.ctrlKey;
     if (!mod) return;
@@ -5734,16 +5748,12 @@
     openSessionById: async (sessionId) => {
       if (!sessionId) return false;
       closeMobileDrawer();
+      window.MeshPilotRDP?.showChat();
       await loadSessions();
-      await selectSession(sessionId);
-      return state.currentSessionId === sessionId;
+      return Boolean(await selectSession(sessionId)) && state.currentSessionId === sessionId;
     },
     selectSession: async (sessionId) => {
-      if (!sessionId) return false;
-      closeMobileDrawer();
-      await loadSessions();
-      await selectSession(sessionId);
-      return state.currentSessionId === sessionId;
+      return window.MeshPilotBridge.openSessionById(sessionId);
     },
     setActiveAutomationSessions: (map) => {
       state.activeAutomationBySession = map instanceof Map ? map : new Map();
@@ -5792,6 +5802,7 @@
       state.authenticated = true;
       $("login-view")?.classList.add("hidden");
       $("app-view")?.classList.add("hidden");
+      await identifyNode();
       await loadNodes().catch(() => {});
       const targetNode = urlParams.get("node") || "";
       const dispParam = parseInt(urlParams.get("display") || "0", 10);

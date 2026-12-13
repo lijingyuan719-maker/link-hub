@@ -18,6 +18,11 @@ type HubSession struct {
 	Hidden         bool           `json:"hidden,omitempty"` // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
 	ForkedFrom     string         `json:"forkedFrom,omitempty"`
 	Outcome        string         `json:"outcome,omitempty"`
+	ResultID       string         `json:"resultId,omitempty"`
+	ResultAt       int64          `json:"resultAt,omitempty"`
+	UnreadResult   bool           `json:"unreadResult,omitempty"`
+	OpenedAt       int64          `json:"openedAt,omitempty"`
+	OpenedFrom     string         `json:"openedFrom,omitempty"`
 	NodeID         string         `json:"nodeId"`
 	ProjectDir     string         `json:"projectDir"`
 	HomeNodeID     string         `json:"homeNodeId,omitempty"`     // 左侧目录树固定归属机器（切换工作机器时保持不变）

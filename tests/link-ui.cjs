@@ -95,6 +95,7 @@ async function start(browser, width = 1440, height = 900, handler) {
         this.sent = [];
         this.readyState = 0;
         if (url.includes("/rdp/")) sockets.push(this);
+        else window.hubSocket = this;
         setTimeout(() => {
           if (this.readyState === 0) {
             this.readyState = 1;
@@ -818,7 +819,7 @@ test("手机返回对话再恢复同屏，断线期间和首帧到达前不接�
   assert(await p.evaluate(() => sockets[1].readyState === 3));
 });
 
-test("编辑旧问题不抹掉草稿，多行输入时滚动按钮不遮挡，更新可取消", async (t) => {
+test("编辑旧问题保留多行草稿，滚动按钮不遮挡，刷新直接恢复", async (t) => {
   const p = await start(browser, 390, 744);
   t.after(() => p.close());
   await select(p, "s0");
@@ -834,13 +835,15 @@ test("编辑旧问题不抹掉草稿，多行输入时滚动按钮不遮挡，�
     document.getElementById("scroll-bottom-btn").classList.add("visible");
     document.getElementById("update-notice").classList.remove("hidden");
   });
-  await p.click("#update-reload-btn");
-  await p.click("#dialog-cancel-btn");
-  assert.equal(await p.inputValue("#composer-input"), after);
   const toLatest = await p.locator("#scroll-bottom-btn").boundingBox();
   assert(
     toLatest.y + toLatest.height <=
       (await p.locator("#composer-input").boundingBox()).y,
+  );
+  await Promise.all([p.waitForEvent("load"), p.click("#update-reload-btn")]);
+  await p.waitForFunction(
+    (s) => document.querySelector("#composer-input").value === s,
+    after,
   );
   assert(!p.posts.length);
 });
@@ -1081,4 +1084,336 @@ test("手机后台与网页隐藏通知去重，后台松键且手动暂停不�
   await evt("link:pause");
   await evt("link:resume");
   assert.deepEqual(await controls(), before);
+});
+
+test("通知接管远控焦点，返回逐层退出且恢复输入", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await open(p);
+  await p.keyboard.down("Shift");
+  await click(p, "todos-btn");
+  await p.waitForSelector("#rdp-overlay[inert]", { state: "attached" });
+  await p.keyboard.up("Shift");
+  const keys = () =>
+    p.evaluate(() => sockets[0].sent.filter((x) => x.type === "key"));
+  assert.equal((await keys()).at(-1).action, "up");
+  const n = (await keys()).length;
+  await p.keyboard.type("x");
+  assert.equal((await keys()).length, n);
+  await p.evaluate(
+    () =>
+      void MeshPilotBridge.confirmDialog({ title: "确认", message: "测试" }),
+  );
+  const back = () => p.evaluate(() => __agentHubHandleBack(false));
+  assert(await back());
+  assert(await p.isVisible("#todo-modal"));
+  assert(await back());
+  assert(!(await p.isVisible("#todo-modal")));
+  assert(await p.isVisible("#rdp-overlay"));
+  await p.keyboard.type("y");
+  assert.equal((await keys()).length, n + 2);
+});
+
+test("重开页面后恢复会话文字与原附件，草稿不阻塞自动刷新", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.fill("#composer-input", "重启后继续");
+  await p.setInputFiles("#file-input", demo());
+  await p.waitForSelector(".attach-chip");
+  const loaded = p.waitForEvent("load");
+  await p.evaluate(() => {
+    sessionStorage.clear();
+    for (const frontendVersion of ["original", "new"])
+      hubSocket.recv({ type: "server.hello", data: { frontendVersion } });
+  });
+  await loaded;
+  await p.waitForSelector(".attach-chip");
+  assert.equal(await p.inputValue("#composer-input"), "重启后继续");
+  const file = await p.evaluate(async () => {
+    const m = new Map();
+    await LinkDrafts.load(m);
+    return m.get("s0").attachments[0].file.text();
+  });
+  assert.equal(file, "abc");
+  assert(!p.posts.length);
+});
+test("当前浏览器不等于本机，只有节点签名匹配才隐藏本机", async (t) => {
+  const p = await start(browser, 390, 844, async (r, k) => {
+    if (!k.endsWith("/client/identity")) return false;
+    await r.fulfill({ json: { nodeId: "win" } });
+    return true;
+  });
+  t.after(() => p.close());
+  await select(p, "s1");
+  assert.equal(await p.innerText("#rdp-target-label"), "远控 Win");
+  assert.equal(
+    await p.evaluate(() => MeshPilotBridge.getLocalClientNodeId()),
+    null,
+  );
+  await p.addInitScript(
+    () =>
+      (window.__LINK_NATIVE_APP__ = {
+        platform: "windows",
+        nodeProof: { nonce: "n", proof: "demo" },
+      }),
+  );
+  await p.reload();
+  await p.waitForFunction(
+    () => window.MeshPilotBridge?.getNodes().length === 2,
+  );
+  assert.deepEqual(
+    await p.evaluate(() =>
+      MeshPilotBridge.getRemoteControlNodes().map((x) => x.id),
+    ),
+    ["mac"],
+  );
+  assert.equal(await p.innerText("#rdp-target-label"), "远控 Mac");
+  assert(
+    (await p.isVisible("#rdp-target-select")) ||
+      (await p.isVisible("#rdp-open-btn")),
+  );
+});
+test("工作切换不改变对话目标，画质和缩放各设备独立保存", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await select(p, "s0");
+  await open(p);
+  await p.click("[data-rdp-bar-preset=hd]");
+  await click(p, "rdp-pop-scale-btn");
+  await p.keyboard.press("Control+Alt+Digit3");
+  await p.waitForFunction(() => sockets.at(-1).url.includes("win"));
+  assert(await p.isVisible("[data-rdp-bar-preset=balanced].active"));
+  assert(!(await p.locator("#rdp-overlay.scale-native").count()));
+  await p.keyboard.press("Control+Alt+Digit2");
+  assert(await p.isVisible("[data-rdp-bar-preset=hd].active"));
+  assert(await p.locator("#rdp-overlay.scale-native").count());
+  await p.keyboard.press("Control+Alt+Digit1");
+  assert(!(await p.isVisible("#rdp-overlay")));
+  assert.equal(
+    await p.evaluate(() => MeshPilotBridge.getCurrentSessionId()),
+    "s0",
+  );
+});
+test("跨端结果列表、进度回写与本机草稿互不覆盖", async (t) => {
+  const visits = [];
+  const p = await start(browser, 1320, 880, async (r, k, req) => {
+    if (k.endsWith("/sessions")) {
+      await r.fulfill({
+        json: {
+          sessions: [
+            sessions[0],
+            {
+              ...sessions[1],
+              unreadResult: true,
+              resultId: "r1",
+              openedFrom: "macos",
+              openedAt: Date.now(),
+            },
+          ],
+        },
+      });
+      return true;
+    }
+    if (k.endsWith("/s1/messages")) {
+      await r.fulfill({
+        json: { messages: [{ id: "r1", role: "assistant", text: "完成" }] },
+      });
+      return true;
+    }
+    if (k.includes("/continuity/")) visits.push(req.postDataJSON());
+    return false;
+  });
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.fill("#composer-input", "私有草稿");
+  await p.click("#continue-btn");
+  const req = p.waitForResponse("**/continuity/s1");
+  await p.click("[data-work=session][data-key=s1]");
+  await req;
+  assert.equal(visits.at(-1).resultId, "r1");
+  assert(!JSON.stringify(visits).includes("私有草稿"));
+  await p.click("#continue-btn");
+  await p.click("[data-work=draft][data-key=s0]");
+  await p.waitForFunction(
+    () => document.querySelector("#composer-input").value === "私有草稿",
+  );
+  assert(!p.posts.length);
+});
+
+test("慢网络通知可回到原主会话、查看执行结果、稍后提醒，不自动发消息", async (t) => {
+  const item = {
+    id: "nt1",
+    kind: "notice",
+    title: "巡检",
+    originSessionId: "s0",
+    sessionId: "s1",
+    read: false,
+  };
+  const writes = [];
+  const p = await start(browser, 392, 840, async (r, k, req) => {
+    if (k === "/hub/api/todos/nt1") {
+      const v = req.postDataJSON();
+      writes.push(v);
+      Object.assign(item, v);
+      await r.fulfill({ json: { item } });
+      return true;
+    }
+    if (k === "/hub/api/todos") {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      await r.fulfill({ json: { items: [item] } });
+      return true;
+    }
+    return false;
+  });
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.fill("#composer-input", "不覆盖我");
+  const act = async (action) => {
+    await p.evaluate(() => MeshPilotTodos.open("notice", "nt1"));
+    await p.waitForSelector(".todo-row.is-flash");
+    await p.click('.todo-row-ops [data-todo-action="' + action + '"]');
+  };
+  await act("snooze");
+  await p.waitForSelector("[data-todo-action=unsnooze]");
+  assert(writes[0].snoozeUntil > Date.now());
+  await p.click("[data-todo-action=unsnooze]");
+  await p.waitForSelector("[data-todo-action=snooze]");
+  await act("result");
+  await p.waitForFunction(() => MeshPilotBridge.getCurrentSessionId() === "s1");
+  await act("reply");
+  await p.waitForFunction(() => MeshPilotBridge.getCurrentSessionId() === "s0");
+  assert.equal(await p.inputValue("#composer-input"), "不覆盖我");
+  assert(writes.some((x) => x.read));
+  assert(!p.posts.length);
+});
+test("拖入远控只显示设备与目录，冲突时不覆盖，也不作为聊天附件", async (t) => {
+  const p = await start(browser, 1440, 880, async (r, k) => {
+    if (k.endsWith("/files/list")) {
+      await r.fulfill({
+        json: {
+          path: "/work",
+          entries: [{ name: "old.txt", path: "/work/old.txt" }],
+        },
+      });
+      return true;
+    }
+    if (k.endsWith("/files/upload")) {
+      await r.fulfill({ json: { ok: true } });
+      return true;
+    }
+    return false;
+  });
+  t.after(() => p.close());
+  await open(p);
+  const drop = async (name) => {
+    await p.evaluate((name) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File(["only-test"], name));
+      document
+        .querySelector("#rdp-stage")
+        .dispatchEvent(
+          new DragEvent("drop", {
+            bubbles: true,
+            dataTransfer: dt,
+            cancelable: true,
+          }),
+        );
+    }, name);
+    await p.waitForSelector("#rdp-drop-send:enabled");
+  };
+  await drop("old.txt");
+  await p.click("#rdp-drop-send");
+  assert(!p.posts.length);
+  await drop("new.txt");
+  assert(!p.posts.length);
+  const uploaded = p.waitForRequest("**/files/upload?*");
+  await p.click("#rdp-drop-send");
+  const u = new URL((await uploaded).url());
+  assert.equal(u.searchParams.get("node"), "mac");
+  assert.equal(u.searchParams.get("dir"), "/work");
+  assert.equal(await p.locator(".attach-chip").count(), 0);
+});
+
+test("新对话草稿按设备隔离，重启先打开已有会话也不丢失", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  const add = (node) =>
+    p.evaluate(
+      (n) =>
+        document
+          .querySelector('[data-new-node="' + n + '"][data-new-dir=""]')
+          .click(),
+      node,
+    );
+  await add("mac");
+  await p.fill("#composer-input", "Mac草稿");
+  await add("win");
+  assert.equal(await p.inputValue("#composer-input"), "");
+  await p.fill("#composer-input", "Win草稿");
+  await select(p, "s0");
+  await p.fill("#composer-input", "已有会话");
+  await p.evaluate(() => LinkDrafts.flush());
+  await p.reload();
+  await p.waitForFunction(
+    () => document.querySelector("#composer-input").value === "已有会话",
+  );
+  await add("mac");
+  assert.equal(await p.inputValue("#composer-input"), "Mac草稿");
+  await add("win");
+  assert.equal(await p.inputValue("#composer-input"), "Win草稿");
+});
+test("连续高延迟才触发自动省流，手动画质不会被改变", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await p.addInitScript(() => {
+    const real = setInterval;
+    window.setInterval = (fn, ms, ...args) => {
+      if (ms === 1000 && fn.toString().includes("windowFrames")) {
+        window.tick = fn;
+        return 0;
+      }
+      return real(fn, ms, ...args);
+    };
+    let now = 100;
+    performance.now = () => now;
+    window.lag = () => {
+      const ws = sockets.at(-1);
+      now += 1100;
+      for (const kind of ["keydown", "keyup"])
+        window.dispatchEvent(
+          new KeyboardEvent(kind, { key: "a", code: "KeyA", cancelable: true }),
+        );
+      now += 245;
+      const key = ws.sent.filter((m) => m.inputSeq).at(-1);
+      ws.recv({ type: "rdp.inputAck", inputSeq: key.inputSeq });
+      tick();
+    };
+  });
+  await p.reload();
+  await p.waitForFunction(
+    () => window.MeshPilotBridge?.getNodes().length === 2,
+  );
+  await open(p);
+  await p.click("[data-rdp-bar-preset=auto]");
+  const configs = () =>
+    p.evaluate(() =>
+      sockets[0].sent
+        .filter((x) => x.type === "config" && x.preset)
+        .map((x) => x.preset),
+    );
+  await p.evaluate(() => {
+    lag();
+    lag();
+  });
+  assert(!(await configs()).includes("eco"));
+  await p.evaluate(() => lag());
+  assert.equal((await configs()).at(-1), "eco");
+  await p.click("[data-rdp-bar-preset=hd]");
+  await p.evaluate(() => {
+    lag();
+    lag();
+    lag();
+  });
+  assert.equal((await configs()).at(-1), "hd");
 });

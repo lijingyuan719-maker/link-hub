@@ -122,17 +122,19 @@
       const nextItems = Array.isArray(data.items) ? data.items : [];
       if (ui.initialized && allowPopup) {
         for (const it of nextItems) {
-          if (!it || !it.id || ui.knownIds.has(it.id)) continue;
+          if (!it || !it.id || it.snoozeUntil || ui.knownIds.has(alertKey(it))) continue;
           if (it.kind === "notice" && it.read) continue;
           if (it.kind !== "notice" && it.status === "done") continue;
           notifyNewItem(it);
         }
       }
       for (const it of nextItems) {
-        if (it && it.id) ui.knownIds.add(it.id);
+        if (it && it.id) ui.knownIds.add(alertKey(it));
       }
       ui.initialized = true;
       ui.items = nextItems;
+      reconcileAlerts(nextItems);
+      window.dispatchEvent(new Event("link:tasks"));
       ui.summary = data.summary || ui.summary;
       if (data.mail) ui.mail = data.mail;
       updateBadges();
@@ -144,6 +146,7 @@
         ui.loading = false;
         refresh.disabled = false;
         if (ui.open && ui.mode === "list") render();
+        revealPending();
       }
     }
   }
@@ -176,6 +179,7 @@
   }
 
   function closeModal() {
+    pendingTarget = null;
     ui.open = false;
     modal.classList.add("hidden");
   }
@@ -243,6 +247,7 @@
 
     // 极简元信息行（纯文本点分隔，不堆砌边框胶囊）
     const metaParts = [];
+    if (it.snoozeUntil) metaParts.push("<span>稍后提醒 · " + esc(formatTs(it.snoozeUntil)) + "</span>");
     if (it.dueAt) metaParts.push(`<span class="todo-meta-due">截止 ${esc(it.dueAt)}</span>`);
     if (src) metaParts.push(`<span>${esc(src)}</span>`);
     if (it.tags && it.tags.length && isExpanded) {
@@ -261,7 +266,7 @@
       ? `<span class="todo-status-dot ${it.read ? "read" : (it.priority === "urgent" ? "urgent" : (it.priority === "warn" ? "warn" : "unread"))}" title="${it.read ? "已读" : "未读"}"></span>`
       : `<button type="button" class="todo-check-btn${isDone ? " checked" : ""}" data-todo-action="toggle-done" title="${isDone ? "重新打开" : "标记完成"}" aria-label="${isDone ? "重新打开" : "标记完成"}">${isDone ? "✓" : ""}</button>`;
 
-    const quickOps = isNotice
+    const quickOps = primarySid ? '<button type="button" class="todo-mini-btn primary" data-todo-action="result">查看结果</button>' : isNotice
       ? `
         ${!it.read ? `<button type="button" class="todo-mini-btn primary" data-todo-action="mark-read">已读</button>` : ""}
         <button type="button" class="todo-mini-btn" data-todo-action="ask-ai">交给 AI</button>
@@ -317,7 +322,11 @@
             ${it.detail ? `<div class="todo-row-detail">${esc(it.detail)}</div>` : `<div class="todo-row-detail muted">无详细说明</div>`}
             ${it.note ? `<div class="todo-row-note">备注：${esc(it.note)}</div>` : ""}
             ${it.mailStatus === "failed" && it.mailError ? `<div class="todo-row-mail-err">邮件失败原因：${esc(it.mailError)}</div>` : ""}
-            <div class="todo-row-ops">${expandedOps}</div>
+            <div class="todo-row-ops">
+              ${primarySid ? '<button type="button" class="todo-op-btn primary" data-todo-action="result">查看结果</button><button type="button" class="todo-op-btn" data-todo-action="reply">补充指令</button>' : ""}
+              ${it.snoozeUntil ? '<button type="button" class="todo-op-btn" data-todo-action="unsnooze">取消稍后提醒</button>' : (!isDone && (!isNotice || !it.read) ? '<button type="button" class="todo-op-btn" data-todo-action="snooze">15 分钟后提醒</button>' : "")}
+              ${expandedOps}
+            </div>
           </div>
         ` : ""}
       </div>
@@ -569,7 +578,7 @@
       if (sid && openFn) {
         closeModal();
         try {
-          await openFn(sid);
+          if (!await openFn(sid)) throw new Error("无法打开该对话");
           bridge()?.focusComposer?.();
         } catch (err) {
           toast(err?.message || "无法打开该对话（可能已被删除）", "error");
@@ -583,7 +592,23 @@
     if (!id || !item) return;
 
     try {
-      if (action === "toggle-done") {
+      if (action === "snooze" || action === "unsnooze") {
+        const snoozeUntil = action === "snooze" ? Date.now()+900000 : 0;
+        await apiJson("/hub/api/todos/"+encodeURIComponent(id),{method:"PATCH",body:JSON.stringify({snoozeUntil})});
+        toast(snoozeUntil ? "15 分钟后再次提醒" : "已取消稍后提醒","success");
+        await refreshTodos(true);
+      } else if (action === "result" || action === "reply") {
+        const sid = action === "result" ? item.sessionId || item.originSessionId : item.originSessionId || item.sessionId;
+        if (!sid) throw new Error("此事项没有关联会话");
+        closeModal();
+        if (!await bridge().openSessionById(sid)) throw new Error("无法打开关联会话，事项已保留");
+        if (action === "reply") bridge().focusComposer();
+        else $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
+        if (item.kind === "notice" && !item.read) {
+          await apiJson("/hub/api/todos/"+encodeURIComponent(id),{method:"PATCH",body:JSON.stringify({read:true})});
+          await refreshTodos(true);
+        }
+      } else if (action === "toggle-done") {
         const nextStatus = item.status === "done" ? "open" : "done";
         await apiJson(`/hub/api/todos/${encodeURIComponent(id)}`, {
           method: "PATCH",
@@ -634,27 +659,20 @@
           ? `处理完后请通过 link-todo read ${item.id} 标为已读（如还有后续事项可转为待办）。`
           : `处理过程中可先用 link-todo start ${item.id} 标为处理中，完成后用 link-todo done ${item.id} --note "<结果摘要>" 结单。`;
         const prompt = `请帮我处理${prefix}《${item.title}》${duePart}${detailPart}。${finishHint}`;
+        const origin = item.originSessionId || item.sessionId;
+        const sid = origin || bridge().getCurrentSessionId();
+        if (!origin && !await bridge().confirmDialog({
+          title:"填入当前对话？", message:"这条事项没有关联会话。处理指令将追加到当前输入框，不会直接发送。", confirmText:"填入"
+        })) return;
         closeModal();
-        const targetSid = item.originSessionId || item.sessionId || "";
-        const openFn = bridge()?.openSessionById || bridge()?.selectSession;
-        let switchedToOrigin = false;
-        if (targetSid && openFn && bridge()?.getCurrentSessionId?.() !== targetSid) {
-          try {
-            await openFn(targetSid);
-            switchedToOrigin = true;
-          } catch {
-            // 原会话不存在时留在当前对话继续
-          }
-        }
-        if (bridge()?.fillComposerAndSend) {
-          await bridge().fillComposerAndSend(prompt, false);
-          toast(
-            switchedToOrigin
-              ? "已切回原对话并填入指令，按回车即可处理"
-              : "已将指令填入输入框，按回车即可处理",
-            "info"
-          );
-        }
+        if (origin && !await bridge().openSessionById(sid)) throw new Error("无法打开关联对话，未填入指令");
+        if (origin && bridge().hasDraft() && !await bridge().confirmDialog({
+          title:"保留原稿并追加处理指令？", message:"当前对话已有草稿。追加后仍由你确认发送。", confirmText:"追加"
+        })) return;
+        if (bridge().getCurrentSessionId() !== sid) throw new Error("会话已切换，未填入指令");
+        window.MeshPilotRDP?.showChat();
+        await bridge().fillComposerAndSend(prompt,false);
+        toast("已填入指令，请确认后发送","info");
       }
     } catch (err) {
       toast(err.message || "操作失败", "error");
@@ -733,20 +751,26 @@
     return stack;
   }
 
-  function openTodoTarget(tab, itemId) {
+  let pendingTarget = null;
+  function openTodoTarget(tab, itemId, action = "") {
     const targetTab = tab === "notice" ? "notice" : (tab === "done" ? "done" : "todo");
+    pendingTarget = itemId ? {itemId,action} : null;
     if (itemId) ui.expanded.add(itemId);
     openModal(targetTab);
-    if (itemId) {
-      setTimeout(() => {
-        const row = bodyEl.querySelector(`.todo-row[data-todo-id="${CSS.escape(itemId)}"]`);
-        if (row) {
-          row.scrollIntoView({ behavior: "smooth", block: "center" });
-          row.classList.add("is-flash");
-          setTimeout(() => row.classList.remove("is-flash"), 1400);
-        }
-      }, 120);
+  }
+  function revealPending() {
+    if (!pendingTarget || !ui.open || ui.mode !== "list" || errorBox.textContent) return;
+    const {itemId,action} = pendingTarget;
+    pendingTarget = null;
+    const row = bodyEl.querySelector(`.todo-row[data-todo-id="${CSS.escape(itemId)}"]`);
+    if (!row) return toast("该事项已处理或不存在","info");
+    if (["result","reply","snooze"].includes(action)) {
+      handleItemAction(action,row);
+      return;
     }
+    row.scrollIntoView({block:"center"});
+    row.classList.add("is-flash");
+    setTimeout(() => row.classList.remove("is-flash"), 1400);
   }
 
   function showPopupBanner(item) {
@@ -760,6 +784,7 @@
 
     const el = document.createElement("div");
     el.className = `todo-live-banner level-${levelCls}`;
+    el.dataset.itemId = item.id;
     el.innerHTML = `
       <span class="todo-live-dot ${levelCls}"></span>
       <div class="todo-live-body">
@@ -768,6 +793,10 @@
           <span class="todo-live-title">${esc(item.title || "")}</span>
         </div>
         ${summaryText ? `<div class="todo-live-desc">${esc(summaryText)}</div>` : ""}
+        <div class="todo-alert-actions">
+          ${item.sessionId || item.originSessionId ? '<button type="button" class="todo-mini-btn primary" data-live="result">查看结果</button><button type="button" class="todo-mini-btn" data-live="reply">补充指令</button>' : '<button type="button" class="todo-mini-btn primary" data-live="">查看详情</button>'}
+          <button type="button" class="todo-mini-btn" data-live="snooze">稍后提醒</button>
+        </div>
       </div>
       <button type="button" class="todo-live-close" aria-label="关闭">×</button>
     `;
@@ -785,7 +814,7 @@
         return;
       }
       dismiss();
-      openTodoTarget(isNotice ? "notice" : "todo", item.id);
+      openTodoTarget(isNotice ? "notice" : "todo", item.id, ev.target.closest("[data-live]")?.dataset.live);
     });
 
     while (stack.children.length >= 2) {
@@ -796,18 +825,29 @@
     setTimeout(dismiss, item.priority === "urgent" ? 12000 : 7500);
   }
 
+  const systemAlerts = new Map();
+  const alertKey = item => item.remindedAt ? item.id + ":" + item.remindedAt : item.id;
+  function reconcileAlerts(items) {
+    const active = new Set(items.filter(it => !it.snoozeUntil && (it.kind === "notice" ? !it.read : it.status !== "done")).map(it => it.id));
+    document.querySelectorAll(".todo-live-banner").forEach(el => { if (!active.has(el.dataset.itemId)) el.remove(); });
+    for (const [id,n] of systemAlerts) if (!active.has(id)) n.close();
+  }
   function notifyNewItem(item) {
-    if (!item || !item.id) return;
-    if (ui.notifiedIds.has(item.id) || ui.localCreatedIds.has(item.id)) return;
-    ui.notifiedIds.add(item.id);
-    ui.knownIds.add(item.id);
+    if (!item?.id || item.snoozeUntil || (item.kind === "notice" ? item.read : item.status === "done")) return;
+    const key = alertKey(item);
+    if (ui.notifiedIds.has(key) || ui.localCreatedIds.has(key)) return;
+    ui.notifiedIds.add(key);
+    ui.knownIds.add(key);
 
     const isNotice = item.kind === "notice";
     const bodyText = (item.detail || (item.dueAt ? `截止 ${item.dueAt}` : "") || shortSource(item.source) || "").trim();
 
     // 1. Android 原生壳：同步推送给原生系统通知通道（原生侧按 item.id 严格去重，不会重复弹）
     try {
-      if (window.AgentHubAndroid?.notifyTodo) {
+      if (window.AgentHubAndroid?.notifyWork) {
+        window.AgentHubAndroid.notifyWork(String(item.id),item.kind,String(item.priority || "normal"),String(item.title || ""),bodyText,
+          String(item.remindedAt || 0),Boolean(item.sessionId || item.originSessionId));
+      } else if (window.AgentHubAndroid?.notifyTodo && !item.remindedAt) {
         window.AgentHubAndroid.notifyTodo(
           String(item.id),
           isNotice ? "notice" : "todo",
@@ -829,6 +869,8 @@
           body: bodyText.slice(0, 140),
           tag: item.id,
         });
+        systemAlerts.set(item.id,n);
+        n.onclose = () => { if (systemAlerts.get(item.id) === n) systemAlerts.delete(item.id); };
         n.onclick = () => {
           try { window.focus(); } catch {}
           openTodoTarget(isNotice ? "notice" : "todo", item.id);
@@ -839,14 +881,15 @@
   }
 
   window.MeshPilotTodos = {
-    open(tab, itemId) {
-      openTodoTarget(tab, itemId);
+    activeItems: () => ui.items.filter(it => !(it.snoozeUntil > Date.now()) && (it.kind === "notice" ? !it.read : it.status !== "done")),
+    open(tab, itemId, action) {
+      openTodoTarget(tab, itemId, action);
     },
   };
 
   window.addEventListener("meshpilot:todos-changed", (ev) => {
     const d = ev?.detail || {};
-    if (d.action === "create" && d.item && d.item.id) {
+    if (["create","remind"].includes(d.action) && d.item && d.item.id) {
       notifyNewItem(d.item);
     }
     refreshTodos(true, d.action === "create" || d.action === "resume");
@@ -855,7 +898,7 @@
   if (window.__pendingOpenTodo && typeof window.__pendingOpenTodo === "object") {
     const pending = window.__pendingOpenTodo;
     window.__pendingOpenTodo = null;
-    setTimeout(() => openTodoTarget(pending.tab, pending.id), 350);
+    openTodoTarget(pending.tab, pending.id, pending.action);
   }
 
   setTimeout(() => refreshTodos(true, false), 400);

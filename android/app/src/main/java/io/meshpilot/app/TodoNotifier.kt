@@ -131,6 +131,12 @@ object TodoNotifier {
         }
     }
 
+    private fun notificationId(id: String) = (id.hashCode() and 0x7fffffff).let { if (it == SERVICE_NOTIF_ID) it + 1 else it }
+
+    fun cancel(context: Context, id: String) {
+        if (id.isNotBlank()) context.getSystemService(NotificationManager::class.java)?.cancel(notificationId(id))
+    }
+
     fun notifyIfNew(
         context: Context,
         id: String,
@@ -138,7 +144,9 @@ object TodoNotifier {
         priority: String,
         title: String,
         detail: String,
-        source: String = ""
+        source: String = "",
+        remindedAt: Long = 0L,
+        hasSession: Boolean = false
     ): Boolean {
         val cleanId = id.trim()
         val cleanTitle = title.trim()
@@ -147,10 +155,11 @@ object TodoNotifier {
         synchronized(lock) {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val seen = loadSeenListLocked(prefs)
-            if (seen.contains(cleanId)) {
+            val key = if (remindedAt > 0) "$cleanId:$remindedAt" else cleanId
+            if (seen.contains(key)) {
                 return false
             }
-            seen.add(cleanId)
+            seen.add(key)
             trimSeenListLocked(seen)
             saveSeenListLocked(prefs, seen, baselineReady = true)
         }
@@ -187,7 +196,7 @@ object TodoNotifier {
             else -> "点击打开 Link 查看详情"
         }
 
-        val notifId = (cleanId.hashCode() and 0x7fffffff).let { if (it == SERVICE_NOTIF_ID) it + 1 else it }
+        val notifId = notificationId(cleanId)
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_OPEN_TODO_TAB, if (isNotice) "notice" else "todo")
@@ -212,6 +221,13 @@ object TodoNotifier {
             .setCategory(if (isNotice) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_REMINDER)
             .setContentIntent(pendingIntent)
 
+        if (hasSession) {
+            for ((action, label) in listOf("result" to "查看结果", "reply" to "补充指令")) {
+                val intent = Intent(openIntent).setAction("link.todo.$action").putExtra(MainActivity.EXTRA_TODO_ACTION, action)
+                val pi = PendingIntent.getActivity(context, notifId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                builder.addAction(Notification.Action.Builder(null, label, pi).build())
+            }
+        }
         if (cleanSource.isNotEmpty()) {
             builder.setSubText(cleanSource)
         }

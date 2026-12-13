@@ -19,6 +19,7 @@
     </div>
     <div id="link-tab-rdp-tools" class="link-tab-rdp-tools hidden">
       <div class="rdp-seg rdp-bar-seg" role="group" aria-label="画质档位">
+        <button type="button" class="rdp-seg-btn" data-rdp-bar-preset="auto" title="按输入确认和画面解码耗时自动调整">自动</button>
         <button type="button" class="rdp-seg-btn" data-rdp-bar-preset="eco" title="960p 省流模式">省流</button>
         <button type="button" class="rdp-seg-btn active" data-rdp-bar-preset="balanced" title="1280p 均衡高帧">均衡</button>
         <button type="button" class="rdp-seg-btn" data-rdp-bar-preset="hd" title="1600p 高清高帧">高清</button>
@@ -70,6 +71,14 @@
       <button id="new-chat-btn" class="new-chat-btn" type="button">
         <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
         <span>开启新对话</span>
+      </button>
+
+      <button id="continue-btn" class="sidebar-nav-btn" type="button" title="跨端继续工作，查看回复和本机草稿">
+        <span class="sidebar-nav-left">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M6 20h6m-3-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5" fill="var(--bg-sidebar)"/></svg>
+          <span>继续工作</span>
+        </span>
+        <span id="continue-badge" class="sidebar-nav-badge hidden">0</span>
       </button>
 
       <button id="automations-btn" class="sidebar-nav-btn" type="button" title="管理云端定时自动化任务（24/7 自动执行）">
@@ -151,9 +160,9 @@
         <div class="rdp-entry">
           <button id="rdp-open-btn" class="icon-btn rdp-open-btn" type="button" aria-label="远程桌面控制" title="远程桌面控制当前电脑">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-            <span id="rdp-target-label" class="desktop-only">远控</span>
+            <span id="rdp-target-label">远控</span>
           </button>
-          <button id="rdp-target-select" type="button" class="icon-btn desktop-only" aria-label="选择远控电脑" title="选择远控电脑，不改变当前对话的工作设备">
+          <button id="rdp-target-select" type="button" class="icon-btn" aria-label="选择远控电脑" title="选择远控电脑，不改变当前对话的工作设备">
             <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </button>
         </div>
@@ -271,6 +280,16 @@
   </div>
 
   <!-- 项目文件夹选择弹窗 -->
+  <div id="continue-modal" class="modal-backdrop hidden" aria-label="继续工作">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title">继续工作</span>
+        <button type="button" class="icon-btn" id="continue-close" aria-label="关闭继续工作">✕</button>
+      </div>
+      <div id="continue-body"></div>
+    </div>
+  </div>
+
   <div id="dir-modal" class="modal-backdrop hidden">
     <div class="modal-card">
       <div class="modal-head">
@@ -565,6 +584,7 @@
         <span class="rdp-divider"></span>
 
         <div class="rdp-seg" role="group" aria-label="画质与省流档位">
+          <button type="button" class="rdp-seg-btn" data-rdp-preset="auto" title="按输入确认和画面解码耗时自动调整">自动</button>
           <button type="button" class="rdp-seg-btn" data-rdp-preset="eco" title="960p 省流模式">省流</button>
           <button type="button" class="rdp-seg-btn active" data-rdp-preset="balanced" title="1280p 均衡高帧">均衡</button>
           <button type="button" class="rdp-seg-btn" data-rdp-preset="hd" title="1600p 高清高帧">高清</button>
@@ -641,6 +661,8 @@
             <button id="rdp-scroll-dir-btn" class="rdp-btn" type="button" title="切换手机端双指滚动方向（自然滚动 / 传统滚动）">双指滚动：自然</button>
             <button id="rdp-keymap-btn" class="rdp-btn desktop-only hidden" type="button" title="用 Windows 键盘控制 Mac 时，将左 Ctrl 自动映射为 Mac Command (⌘)">⌘/Ctrl 映射：开</button>
             <button id="rdp-pop-scale-btn" class="rdp-btn desktop-only" type="button" title="切换自适应铺满 / 1:1 原始像素">画面：自适应</button>
+            <button id="rdp-autohide-btn" class="rdp-btn desktop-only" type="button" title="鼠标移到窗口顶部显示标签栏">自动收起工具栏：关</button>
+            <small class="desktop-only">Ctrl + Alt + 1 / 2 / 3　对话 / Mac / Windows</small>
             <button id="rdp-pop-pause-btn" class="rdp-btn desktop-only" type="button" title="暂停/恢复视频流（暂停时 0 流量）">暂停画面</button>
           </div>
         </div>
@@ -681,6 +703,11 @@
           </label>
         </div>
         <div id="rdp-files-path" class="rdp-files-path">加载目录...</div>
+        <div id="rdp-drop-panel" class="hidden">
+          <span id="rdp-drop-label"></span>
+          <button id="rdp-drop-send" class="rdp-btn rdp-btn-accent" type="button">传到这里</button>
+          <button id="rdp-drop-cancel" class="rdp-btn" type="button">取消</button>
+        </div>
         <div id="rdp-files-list" class="rdp-files-list"></div>
       </div>
     </div>
@@ -755,6 +782,9 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="/diagrams.js"></script>
+  <script src="/focus.js"></script>
+  <script src="/drafts.js"></script>
+  <script src="/continuity.js"></script>
   <script src="/app.js"></script>
   <script src="/rdp.js"></script>
   <script src="/browser-dock.js"></script>

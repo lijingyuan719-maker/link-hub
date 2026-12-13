@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     companion object {
         const val EXTRA_OPEN_TODO_TAB = "open_todo_tab"
         const val EXTRA_OPEN_TODO_ID = "open_todo_id"
+        const val EXTRA_TODO_ACTION = "todo_action"
         private const val REQ_FILE_CHOOSER = 1001
         private const val REQ_POST_NOTIFICATIONS = 1002
     }
@@ -49,6 +50,7 @@ class MainActivity : Activity() {
     private var backCallback: OnBackInvokedCallback? = null
     private var pendingTodoTab: String? = null
     private var pendingTodoId: String? = null
+    private var pendingTodoAction: String? = null
     private val updateInFlight = AtomicBoolean(false)
     @Volatile
     private var pendingInstallAfterPermission = false
@@ -256,6 +258,7 @@ class MainActivity : Activity() {
         if (!tab.isNullOrEmpty() || !id.isNullOrEmpty()) {
             pendingTodoTab = tab ?: "notice"
             pendingTodoId = id ?: ""
+            pendingTodoAction = intent?.getStringExtra(EXTRA_TODO_ACTION)?.takeIf { it == "reply" || it == "result" }
         }
     }
 
@@ -266,13 +269,15 @@ class MainActivity : Activity() {
         pendingTodoId = null
         val qTab = JSONObject.quote(tab)
         val qId = JSONObject.quote(id)
+        val qAction = JSONObject.quote(pendingTodoAction ?: "")
+        pendingTodoAction = null
         val js = """
             (function(){
               var tab = $qTab, id = $qId;
               if (window.MeshPilotTodos && typeof window.MeshPilotTodos.open === 'function') {
-                window.MeshPilotTodos.open(tab, id);
+                window.MeshPilotTodos.open(tab, id, $qAction);
               } else {
-                window.__pendingOpenTodo = { tab: tab, id: id };
+                window.__pendingOpenTodo = { tab: tab, id: id, action: $qAction };
               }
             })();
         """.trimIndent()
@@ -421,6 +426,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) applySystemBarsTheme(dark)
             }
+        }
+
+        @JavascriptInterface
+        fun notifyWork(id: String, kind: String, priority: String, title: String, body: String, at: String, hasSession: Boolean) {
+            TodoNotifier.notifyIfNew(applicationContext, id, kind, priority, title, body, remindedAt = at.toLong(), hasSession = hasSession)
         }
 
         @JavascriptInterface

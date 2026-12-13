@@ -2328,7 +2328,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
   transform: translateX(-50%);
   width: max-content;
   max-width: calc(100vw - 28px);
-  z-index: 150;
+  z-index: 12600;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2641,7 +2641,25 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 
 /* ==================== 远程桌面（Adaptive Dirty-Tile RDP） ==================== */
 
+#continue-modal .modal-card { width: min(560px, 94vw); max-height: 84dvh; }
+#continue-body { overflow-y: auto; padding: 0 14px 14px; overscroll-behavior: contain; }
+#continue-body h3, #continue-body p { font-size: 12px; margin: 14px 8px 5px; color: var(--text-muted); }
+#continue-body button { display: flex; width: 100%; text-align: left; align-items: center; gap: 10px; color: var(--text); background: transparent; padding: 10px; border: 0; border-radius: 10px; cursor: pointer; }
+#continue-body button:hover { background: var(--bg-hover); }
+#continue-body button span { min-width: 0; flex: 1; }
+#continue-body strong, #continue-body small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#continue-body small { color: var(--text-muted); margin-top: 4px; }
+#continue-body em { font-size: 12px; color: var(--accent); font-style: normal; }
+#rdp-drop-panel:not(.hidden) { display:flex; align-items:center; padding:8px; gap:6px; background:rgba(37,99,235,.22); }
+#rdp-drop-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#bfdbfe; font-size:12px; }
+#rdp-overlay.receiving-drop::after { position: absolute; content: "松开选择目标文件夹"; inset: 16px; display:grid; place-items:center; color:white; border:2px dashed #93c5fd; background:#1d4ed844; pointer-events:none; z-index:400; }
 .rdp-entry { display: flex; align-items: center; flex-shrink: 0; }
+@media (max-width: 768px) {
+  .rdp-entry { border: 1px solid var(--border); border-radius: 10px; }
+  .rdp-entry #rdp-open-btn { width: auto; gap: 4px; padding: 0 5px; font-size: 12px; white-space: nowrap; }
+  #rdp-target-select { width: 30px; border-left: 1px solid var(--border); }
+  #rdp-target-select .icon-svg { width: 14px; }
+}
 .rdp-target-caption { padding: 8px 10px; font-size: 12px; color: var(--text-muted); }
 #node-menu button.menu-item { width: 100%; color: var(--text); background: none; border: none; min-height: 40px; }
 #node-menu button.menu-item:hover { background: var(--bg-hover); }
@@ -4063,6 +4081,9 @@ body.rdp-standalone .link-wtab.active {
   body.has-desktop-tabs #rdp-overlay .rdp-canvas {
     max-height: calc(100dvh - 38px);
   }
+  body.has-desktop-tabs.rdp-active.link-autohide .link-tabbar:not(:focus-within) { transform: translateY(-100%); }
+  body.has-desktop-tabs.rdp-active.link-autohide #rdp-overlay { top: 0; }
+  body.has-desktop-tabs.rdp-active.link-autohide #rdp-overlay .rdp-canvas { max-height: 100dvh; }
   body.has-desktop-tabs #rdp-overlay .rdp-multi-grid {
     padding: 8px;
   }
@@ -6004,6 +6025,7 @@ body.diagram-modal-open { overflow: hidden; }
 }
 
 /* ===================== 待办与通知顶部实时弹窗提示横幅 ===================== */
+.todo-alert-actions { margin-top: 7px; display: flex; gap: 5px; flex-wrap: wrap; }
 .todo-live-stack {
   position: fixed;
   top: calc(env(safe-area-inset-top, 0px) + 12px);

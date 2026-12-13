@@ -8,8 +8,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_VERSION="${LINK_APP_VERSION:-1.1.1}"
-APP_BUILD="${LINK_APP_BUILD:-5}"
+APP_VERSION="${LINK_APP_VERSION:-1.1.2}"
+APP_BUILD="${LINK_APP_BUILD:-6}"
 BUNDLE_ID="${LINK_BUNDLE_ID:-io.meshpilot.app}"
 EXEC_NAME="${LINK_EXEC_NAME:-Link}"
 DISPLAY_NAME="${LINK_DISPLAY_NAME:-Link}"

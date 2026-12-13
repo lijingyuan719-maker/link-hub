@@ -355,6 +355,11 @@ func main() {
 	frontendVersion := computeWebVersion(webFS)
 	stagedBin := stagedBinaryPath()
 	mux := http.NewServeMux()
+	work, err := openWorkStore(filepath.Join(filepath.Dir(favPath), "hub-continuity.json"))
+	if err != nil {
+		log.Fatalf("读取工作进度失败: %v", err)
+	}
+	work.register(mux, auth, nodes, brain)
 
 	// 健康检查（不含敏感数据；公开活跃会话数与预发布版本状态供防打断热更新脚本轮询）
 	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -844,6 +849,7 @@ func main() {
 			}
 			list = visible
 		}
+		work.attach(list)
 		writeJSON(w, http.StatusOK, map[string]any{"sessions": list})
 	}))
 	mux.HandleFunc("POST /hub/api/sessions", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {

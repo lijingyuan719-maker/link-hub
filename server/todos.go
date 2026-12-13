@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,15 +18,17 @@ import (
 
 // TodoItem 表示个人待办事项（kind="todo"）或重要通知提醒（kind="notice"）
 type TodoItem struct {
-	ID          string   `json:"id"`
-	Kind        string   `json:"kind"`               // todo | notice
-	Title       string   `json:"title"`              // 事项标题或通知主题
-	Detail      string   `json:"detail,omitempty"`   // 详细说明、背景或处理要点
-	Priority    string   `json:"priority"`           // todo: urgent|high|normal; notice: urgent|warn|info
-	Status      string   `json:"status"`             // open | in_progress | done
-	Read        bool     `json:"read"`               // 通知是否已读（todo 默认 true）
-	DueAt       string   `json:"dueAt,omitempty"`    // 可选截止时间描述
-	Tags        []string `json:"tags,omitempty"`     // 标签列表
+	SnoozeUntil     int64    `json:"snoozeUntil,omitempty"`
+	RemindedAt      int64    `json:"remindedAt,omitempty"`
+	ID              string   `json:"id"`
+	Kind            string   `json:"kind"`                      // todo | notice
+	Title           string   `json:"title"`                     // 事项标题或通知主题
+	Detail          string   `json:"detail,omitempty"`          // 详细说明、背景或处理要点
+	Priority        string   `json:"priority"`                  // todo: urgent|high|normal; notice: urgent|warn|info
+	Status          string   `json:"status"`                    // open | in_progress | done
+	Read            bool     `json:"read"`                      // 通知是否已读（todo 默认 true）
+	DueAt           string   `json:"dueAt,omitempty"`           // 可选截止时间描述
+	Tags            []string `json:"tags,omitempty"`            // 标签列表
 	Source          string   `json:"source,omitempty"`          // 来源：手动添加 / AI 对话 / 自动化任务名
 	SessionID       string   `json:"sessionId,omitempty"`       // 关联执行/产出会话 ID（便于前端一键跳转回原对话继续）
 	OriginSessionID string   `json:"originSessionId,omitempty"` // 派发该自动化任务的父会话 ID（便于跳回派发上下文）
@@ -33,22 +36,23 @@ type TodoItem struct {
 	MailStatus      string   `json:"mailStatus,omitempty"`      // 邮件同步状态：pending | sent | failed
 	MailError       string   `json:"mailError,omitempty"`       // 邮件发送失败时的真实错误信息
 	MailSentAt      int64    `json:"mailSentAt,omitempty"`      // 邮件发送成功时间戳
-	CreatedAt   int64    `json:"createdAt"`
-	UpdatedAt   int64    `json:"updatedAt"`
-	CompletedAt int64    `json:"completedAt,omitempty"`
+	CreatedAt       int64    `json:"createdAt"`
+	UpdatedAt       int64    `json:"updatedAt"`
+	CompletedAt     int64    `json:"completedAt,omitempty"`
 }
 
 // TodoInput 用于创建或局部更新待办/通知
 type TodoInput struct {
-	Kind      *string  `json:"kind,omitempty"`
-	Title     *string  `json:"title,omitempty"`
-	Detail    *string  `json:"detail,omitempty"`
-	Priority  *string  `json:"priority,omitempty"`
-	Status    *string  `json:"status,omitempty"`
-	Read      *bool    `json:"read,omitempty"`
-	DueAt     *string  `json:"dueAt,omitempty"`
-	Tags      []string `json:"tags,omitempty"`
-	HasTags   bool     `json:"-"`
+	SnoozeUntil     *int64   `json:"snoozeUntil,omitempty"`
+	Kind            *string  `json:"kind,omitempty"`
+	Title           *string  `json:"title,omitempty"`
+	Detail          *string  `json:"detail,omitempty"`
+	Priority        *string  `json:"priority,omitempty"`
+	Status          *string  `json:"status,omitempty"`
+	Read            *bool    `json:"read,omitempty"`
+	DueAt           *string  `json:"dueAt,omitempty"`
+	Tags            []string `json:"tags,omitempty"`
+	HasTags         bool     `json:"-"`
 	Source          *string  `json:"source,omitempty"`
 	SessionID       *string  `json:"sessionId,omitempty"`
 	OriginSessionID *string  `json:"originSessionId,omitempty"`
@@ -68,6 +72,7 @@ type TodoSummary struct {
 
 // TodoManager 负责云端持久化管理个人待办与通知，并通过 EventPublisher 实时广播变更
 type TodoManager struct {
+	reminder  *time.Timer
 	storePath string
 	pub       EventPublisher
 	mailer    *NoticeMailer
@@ -101,6 +106,9 @@ func NewTodoManager(storePath string, brain AgentAdapter) (*TodoManager, error) 
 	if err := m.load(); err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	m.armReminderLocked()
+	m.mu.Unlock()
 	return m, nil
 }
 
@@ -244,9 +252,71 @@ func (m *TodoManager) saveLocked() error {
 	return os.Rename(tmp, m.storePath)
 }
 
+func (it *TodoItem) pending() bool {
+	if it.Kind == "notice" {
+		return !it.Read
+	}
+	return it.Status != "done"
+}
+
+// 只维护一个最近到期的计时器；重启后从持久化的时间点重新排程。
+func (m *TodoManager) armReminderLocked() {
+	if m.reminder != nil {
+		m.reminder.Stop()
+		m.reminder = nil
+	}
+	var next int64
+	for _, it := range m.items {
+		if it.pending() && it.SnoozeUntil > 0 && (next == 0 || it.SnoozeUntil < next) {
+			next = it.SnoozeUntil
+		}
+	}
+	if next > 0 {
+		m.reminder = time.AfterFunc(time.Until(time.UnixMilli(next)), m.wakeReminders)
+	}
+}
+
+func (m *TodoManager) wakeReminders() {
+	m.mu.Lock()
+	now := time.Now().UnixMilli()
+	var before, ready []TodoItem
+	for _, it := range m.items {
+		if it.pending() && it.SnoozeUntil > 0 && it.SnoozeUntil <= now {
+			before = append(before, cloneTodoItem(it))
+			it.SnoozeUntil = 0
+			it.RemindedAt = now
+			it.UpdatedAt = now
+			ready = append(ready, cloneTodoItem(it))
+		}
+	}
+	if len(ready) > 0 {
+		if err := m.saveLocked(); err != nil {
+			for _, old := range before {
+				*m.items[old.ID] = old
+			}
+			log.Printf("暂缓提醒未能写入，稍后重试: %v", err)
+			m.reminder = time.AfterFunc(time.Minute, m.wakeReminders)
+			m.mu.Unlock()
+			return
+		}
+	}
+	sum := m.summaryLocked()
+	m.armReminderLocked()
+	m.mu.Unlock()
+	for _, it := range ready {
+		m.publishChanged("remind", it.ID, sum, &it)
+	}
+}
+
 func (m *TodoManager) summaryLocked() TodoSummary {
 	var s TodoSummary
 	for _, it := range m.items {
+		if it.SnoozeUntil > 0 && it.pending() {
+			if it.Kind == "notice" {
+				s.TotalNotices++
+			}
+			continue
+		}
 		if it.Kind == "notice" {
 			s.TotalNotices++
 			if !it.Read {
@@ -338,7 +408,7 @@ func (m *TodoManager) List(kindFilter, statusFilter string, unreadOnly bool) ([]
 		if sf != "" && sf != "all" && it.Kind == "todo" && it.Status != sf {
 			continue
 		}
-		if unreadOnly && (it.Kind != "notice" || it.Read) {
+		if unreadOnly && (it.Kind != "notice" || it.Read || it.SnoozeUntil > 0) {
 			continue
 		}
 		out = append(out, cloneTodoItem(it))
@@ -513,6 +583,17 @@ func (m *TodoManager) Update(id string, in TodoInput) (*TodoItem, TodoSummary, e
 	if in.Read != nil {
 		it.Read = *in.Read
 	}
+	if in.SnoozeUntil != nil {
+		if !it.pending() && *in.SnoozeUntil > 0 {
+			*it = before
+			m.mu.Unlock()
+			return nil, TodoSummary{}, errors.New("事项已处理，无需再次提醒")
+		}
+		it.SnoozeUntil = *in.SnoozeUntil
+	}
+	if !it.pending() {
+		it.SnoozeUntil = 0
+	}
 	if in.DueAt != nil {
 		it.DueAt = strings.TrimSpace(*in.DueAt)
 	}
@@ -540,6 +621,7 @@ func (m *TodoManager) Update(id string, in TodoInput) (*TodoItem, TodoSummary, e
 	}
 	cp := cloneTodoItem(it)
 	sum := m.summaryLocked()
+	m.armReminderLocked()
 	m.mu.Unlock()
 
 	m.publishChanged("update", cp.ID, sum, &cp)
@@ -563,27 +645,30 @@ func (m *TodoManager) ConvertNoticeToTodo(id string) (*TodoItem, TodoSummary, er
 		prio = "high"
 	}
 	todo := &TodoItem{
-		ID:        newTodoID("todo"),
-		Kind:      "todo",
-		Title:     src.Title,
-		Detail:    src.Detail,
-		Priority:  prio,
-		Status:    "open",
-		Read:      true,
-		Tags:      append([]string(nil), src.Tags...),
+		ID:              newTodoID("todo"),
+		Kind:            "todo",
+		Title:           src.Title,
+		Detail:          src.Detail,
+		Priority:        prio,
+		Status:          "open",
+		Read:            true,
+		Tags:            append([]string(nil), src.Tags...),
 		Source:          src.Source,
 		SessionID:       src.SessionID,
 		OriginSessionID: src.OriginSessionID,
-		CreatedAt: now,
-		UpdatedAt: now,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	prevRead := src.Read
+	prevSnooze := src.SnoozeUntil
+	src.SnoozeUntil = 0
 	src.Read = true
 	src.UpdatedAt = now
 	m.items[todo.ID] = todo
 	if err := m.saveLocked(); err != nil {
 		delete(m.items, todo.ID)
 		src.Read = prevRead
+		src.SnoozeUntil = prevSnooze
 		m.mu.Unlock()
 		return nil, TodoSummary{}, err
 	}
@@ -603,6 +688,7 @@ func (m *TodoManager) MarkAllNoticesRead() (int, TodoSummary, error) {
 	for _, it := range m.items {
 		if it.Kind == "notice" && !it.Read {
 			it.Read = true
+			it.SnoozeUntil = 0
 			it.UpdatedAt = now
 			changed++
 		}

@@ -209,6 +209,7 @@ func isCriticalSSEEvent(evType string) bool {
 		"session.execution.failed",
 		"session.execution.interrupted",
 		"session.list.changed",
+		"continuity.changed",
 		"automations.changed",
 		"todos.changed":
 		return true
@@ -252,13 +253,35 @@ func (a *CLIHub) publishSSE(evType string, data map[string]any) {
 	}
 }
 
+// 只有真正完成的末条回复代表新结果；改名、移目录不会制造未读。
+func sessionSummary(rec *cliSessionRecord) HubSession {
+	hs := rec.HubSession
+	if hs.Busy || len(rec.Messages) == 0 {
+		return hs
+	}
+	m := rec.Messages[len(rec.Messages)-1]
+	switch m.Role {
+	case "assistant":
+		hs.Outcome = "succeeded"
+	case "error":
+		hs.Outcome = "failed"
+		if m.Text == "已中止生成" {
+			hs.Outcome = "interrupted"
+		}
+	default:
+		return hs
+	}
+	hs.ResultID = m.ID
+	hs.ResultAt = m.CreatedAt
+	return hs
+}
+
 func (a *CLIHub) ListSessions(ctx context.Context) ([]HubSession, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	out := make([]HubSession, 0, len(a.sessions))
 	for _, rec := range a.sessions {
-		hs := rec.HubSession
-		out = append(out, hs)
+		out = append(out, sessionSummary(rec))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt
@@ -343,7 +366,7 @@ func (a *CLIHub) GetSession(ctx context.Context, id string) (*HubSession, error)
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
 	}
-	hs := rec.HubSession
+	hs := sessionSummary(rec)
 	return &hs, nil
 }
 

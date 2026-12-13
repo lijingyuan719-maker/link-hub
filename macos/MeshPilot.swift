@@ -683,7 +683,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.userContentController.add(self, name: "agentHubTheme")
-        let nativeInfoJS = "window.__LINK_NATIVE_APP__ = { platform: 'macos', version: '\(appVersion)', build: \(appBuild), supportsSelfUpdate: true, unifiedNode: true };"
+        // 本机标识只用于区分远端设备，不把节点口令传入网页。
+        var proof = "null"
+        if supervisor.isEnabled,
+           let data = FileManager.default.contents(atPath: supervisor.config.mcpConfigPath),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let proxy = json["mcpProxy"] as? [String: Any],
+           let options = proxy["options"] as? [String: Any],
+           let tokens = options["authTokens"] as? [String],
+           let token = tokens.first?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            let nonce = UUID().uuidString
+            let mac = HMAC<SHA256>.authenticationCode(for: Data("link-node:v1:\(nonce)".utf8), using: SymmetricKey(data: Data(token.utf8)))
+            let hex = mac.map { String(format: "%02x", $0) }.joined()
+            proof = "{nonce:'\(nonce)',proof:'\(hex)'}"
+        }
+        let hub = String(decoding: try! JSONEncoder().encode(hubURL.absoluteString), as: UTF8.self)
+        let nativeInfoJS = "if (location.origin === new URL(\(hub)).origin) window.__LINK_NATIVE_APP__ = { platform: 'macos', version: '\(appVersion)', build: \(appBuild), supportsSelfUpdate: true, unifiedNode: true, nodeProof: \(proof) };"
         cfg.userContentController.addUserScript(WKUserScript(source: nativeInfoJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = self

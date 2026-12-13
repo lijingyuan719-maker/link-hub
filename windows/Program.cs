@@ -21,8 +21,8 @@ namespace MeshPilot;
 // Link (link-hub) Windows 一体化原生桌面端：主界面 + 内嵌 mcp-proxy/MeshPilotRdp/meshpilot-p2p/SSH 隧道看门狗 + 作业树零残留回收 + 一键自更新
 internal static class Program
 {
-    public const string AppVersion = "1.1.0";
-    public const int AppBuild = 4;
+    public const string AppVersion = "1.1.1";
+    public const int AppBuild = 5;
 
     private const string MutexName = @"Local\MeshPilot_Win_SingleInstance_v1";
     private const string ActivateEventName = @"Local\MeshPilot_Win_Activate_v1";
@@ -970,6 +970,29 @@ internal sealed class HubForm : Form
         Application.Exit();
     }
 
+    // 仅在可信主文档中提供节点签名，子窗口不可发起客户端升级。
+    private string NativeInfoScript(bool supportsSelfUpdate)
+    {
+        object? nodeProof = null;
+        if (_supervisor.IsEnabled)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(_supervisor.Config.McpConfigPath, Encoding.UTF8));
+                var token = doc.RootElement.GetProperty("mcpProxy").GetProperty("options").GetProperty("authTokens")[0].GetString()?.Trim();
+                if (!string.IsNullOrEmpty(token))
+                {
+                    var nonce = Guid.NewGuid().ToString();
+                    var digest = HMACSHA256.HashData(Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes("link-node:v1:" + nonce));
+                    nodeProof = new { nonce, proof = Convert.ToHexString(digest).ToLowerInvariant() };
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine("无法读取节点标识：" + ex.GetType().Name); }
+        }
+        var info = JsonSerializer.Serialize(new { platform = "windows", version = Program.AppVersion, build = Program.AppBuild, supportsSelfUpdate, unifiedNode = true, nodeProof });
+        return $"if (window.top === window && location.origin === new URL({JsonSerializer.Serialize(_hubUrl)}).origin) window.__LINK_NATIVE_APP__ = {info};";
+    }
+
     private async Task InitWebViewAsync()
     {
         try
@@ -997,9 +1020,7 @@ internal sealed class HubForm : Form
                     });
                 }
             };
-            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                $"window.__LINK_NATIVE_APP__ = {{ platform: 'windows', version: '{Program.AppVersion}', build: {Program.AppBuild}, supportsSelfUpdate: true, unifiedNode: true }};"
-            );
+            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(NativeInfoScript(true));
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
                 var msg = e.TryGetWebMessageAsString();
@@ -1400,6 +1421,7 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
         try
         {
             await childView.EnsureCoreWebView2Async(env);
+            await childView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(NativeInfoScript(false));
             childView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             childView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             childView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.1";
