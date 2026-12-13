@@ -77,7 +77,11 @@
   }
 
   function shortNodeName(nodeId) {
-    const nodes = bridge()?.getNodes?.() || [];
+    const b = bridge();
+    if (b?.getNodeDisplayName) {
+      return b.getNodeDisplayName(nodeId);
+    }
+    const nodes = b?.getNodes?.() || [];
     const hit = nodes.find((n) => n.id === nodeId);
     if (hit && hit.name) return hit.name;
     if (nodeId === "mac") return "Mac";
@@ -383,9 +387,10 @@
       { id: "cloud", name: "云端 Linux", defaultDir: "/opt/remote-agent-hub/workspace" },
     ];
     const models = bridge()?.getModels?.() || [];
-    const nodeOpts = nodes.map((n) =>
-      `<option value="${esc(n.id)}" ${n.id === d.nodeId ? "selected" : ""}>${esc(n.name || n.id)}</option>`
-    ).join("");
+    const nodeOpts = nodes.map((n) => {
+      const label = bridge()?.getNodeDisplayName?.(n.id) || n.name || n.id;
+      return `<option value="${esc(n.id)}" ${n.id === d.nodeId ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
     const modelOpts = `<option value="">默认模型</option>` + models.map((m) =>
       `<option value="${esc(m.id)}" ${m.id === d.modelId ? "selected" : ""}>${esc(m.name || m.id)}</option>`
     ).join("");

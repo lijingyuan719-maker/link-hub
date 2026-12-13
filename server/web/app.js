@@ -1,6 +1,22 @@
 (() => {
   "use strict";
 
+  // 识别当前客户端所在本机电脑（仅桌面端生效：支持 Mac/Windows 原生客户端及桌面浏览器；手机端严格返回 null，保持原样）
+  const CLIENT_UA = navigator.userAgent || "";
+  const IS_MOBILE_CLIENT = /LinkAndroid|AgentHubAndroid|Android|iPhone|iPad|iPod|Mobile/i.test(CLIENT_UA);
+  const NATIVE_DESKTOP_NODE_ID = (() => {
+    if (/LinkWindows|MeshPilotWindows|AgentHubWindows/i.test(CLIENT_UA)) return "win";
+    if (/LinkMac|MeshPilotMac|AgentHubMac/i.test(CLIENT_UA)) return "mac";
+    return null;
+  })();
+  const LOCAL_CLIENT_NODE_ID = (() => {
+    if (IS_MOBILE_CLIENT) return null;
+    if (NATIVE_DESKTOP_NODE_ID) return NATIVE_DESKTOP_NODE_ID;
+    if (/Windows NT/i.test(CLIENT_UA)) return "win";
+    if (/Macintosh|Mac OS X/i.test(CLIENT_UA)) return "mac";
+    return null;
+  })();
+
   const state = {
     authenticated: false,
     nodes: [],
@@ -23,7 +39,7 @@
     toolDetailsCache: new Map(), // 按需拉取的工具详情缓存
     historyLimits: new Map(),
     readingPositions: new Map(),
-    draftNodeId: "mac",
+    draftNodeId: LOCAL_CLIENT_NODE_ID || "mac",
     draftProjectDir: "",
     draftModel: { providerID: "", id: "" },
     drafts: new Map(), // 按会话保存未发送的输入框草稿
@@ -1112,13 +1128,28 @@
     return fam.variants[0];
   }
 
-  // 识别当前页面是否运行在本机原生桌面客户端中（用于识别“本机即目标节点”并联动自愈）
-  const LOCAL_CLIENT_NODE_ID = (() => {
-    const ua = navigator.userAgent || "";
-    if (/LinkWindows|MeshPilotWindows|AgentHubWindows/i.test(ua)) return "win";
-    if (/LinkMac|MeshPilotMac|AgentHubMac/i.test(ua)) return "mac";
-    return null;
-  })();
+  function isLocalClientNode(nodeId) {
+    return Boolean(LOCAL_CLIENT_NODE_ID && nodeId && nodeId === LOCAL_CLIENT_NODE_ID);
+  }
+
+  function isNativeLocalClientNode(nodeId) {
+    return Boolean(NATIVE_DESKTOP_NODE_ID && nodeId && nodeId === NATIVE_DESKTOP_NODE_ID);
+  }
+
+  // 获取可远控的目标电脑列表：桌面端自动排除本机（避免自己远控自己套娃），手机端保留全部可远控设备
+  function getRemoteControlNodes() {
+    return state.nodes.filter((n) => n.supportsRdp && !isLocalClientNode(n.id));
+  }
+
+  // 解析顶部“远控”按钮默认目标：当前对话设备允许远控则优先选它，否则自动指向其他可远控电脑
+  function resolveDefaultRdpTarget() {
+    const allowed = getRemoteControlNodes();
+    if (!allowed.length) return null;
+    const curId = activeNodeId();
+    const curAllowed = allowed.find((n) => n.id === curId);
+    if (curAllowed) return curAllowed;
+    return allowed.find((n) => n.rdpOnline) || allowed.find((n) => n.online) || allowed[0];
+  }
 
   const nodeRecoverState = {
     inFlight: new Map(),
@@ -1189,7 +1220,7 @@
       nodeRecoverState.lastAutoAt.set(nodeId, now);
     }
     const task = (async () => {
-      if (nodeId === LOCAL_CLIENT_NODE_ID) {
+      if (isNativeLocalClientNode(nodeId)) {
         notifyDesktopReconnectNode();
       }
       renderTopContext();
@@ -1238,6 +1269,7 @@
 
   function compactNodeLabel(node) {
     if (!node) return "Mac";
+    if (isLocalClientNode(node.id)) return "本地电脑";
     if (node.id === "mac") return "Mac";
     if (node.id === "win") return "Win";
     if (node.id === "cloud") return "云端";
@@ -1247,10 +1279,26 @@
   function renderTopContext() {
     const node = findNode(activeNodeId());
     const isMobile = window.innerWidth <= 768;
-    $("rdp-target-label").textContent = node.supportsRdp ? "远控 " + compactNodeLabel(node) : "选择远控";
-    const targetHint = node.supportsRdp ? "远控 " + node.name : "选择远控电脑";
-    $("rdp-open-btn").title = targetHint;
-    $("rdp-open-btn").setAttribute("aria-label", targetHint);
+    const rdpTarget = resolveDefaultRdpTarget();
+    const rdpNodes = getRemoteControlNodes();
+    const rdpOpenBtn = $("rdp-open-btn");
+    const rdpSelectBtn = $("rdp-target-select");
+    if (rdpTarget) {
+      $("rdp-target-label").textContent = "远控 " + (rdpTarget.id === "mac" ? "Mac" : rdpTarget.id === "win" ? "Win" : (rdpTarget.name || rdpTarget.id));
+      const targetHint = "远控 " + (rdpTarget.name || rdpTarget.id);
+      rdpOpenBtn.title = targetHint;
+      rdpOpenBtn.setAttribute("aria-label", targetHint);
+      rdpOpenBtn.disabled = false;
+    } else {
+      $("rdp-target-label").textContent = "无远控设备";
+      rdpOpenBtn.title = "当前没有其他可远控电脑";
+      rdpOpenBtn.setAttribute("aria-label", "当前没有其他可远控电脑");
+      rdpOpenBtn.disabled = true;
+    }
+    if (rdpSelectBtn) {
+      // 只有 1 台可远控电脑时仍保留菜单入口，若 0 台则禁用
+      rdpSelectBtn.disabled = rdpNodes.length === 0;
+    }
     const sess = currentSession();
     const mobileTitle = $("mobile-topbar-title");
     $("chat-index-btn").disabled = !state.currentSessionId;
@@ -1269,7 +1317,14 @@
     }
     const dot = $("pill-node-dot");
     dot.className = "dot " + (node.online ? "online" : "offline");
-    $("pill-node-text").textContent = isMobile ? compactNodeLabel(node) : (node.name || node.id);
+    const baseNodeName = node.name || node.id;
+    const pillNodeLabel = isLocalClientNode(node.id)
+      ? "本地电脑"
+      : (isMobile ? compactNodeLabel(node) : baseNodeName);
+    $("pill-node-text").textContent = pillNodeLabel;
+    $("pill-node").title = isLocalClientNode(node.id)
+      ? `本地电脑 · ${baseNodeName}（点击切换目标设备）`
+      : `${baseNodeName}（点击切换目标设备）`;
 
     const dir = activeProjectDir();
     $("pill-dir-text").textContent = dir ? shortDir(dir) : "选择项目目录";
@@ -1328,17 +1383,30 @@
     const bar = $("node-status-bar");
     bar.innerHTML = state.nodes
       .filter((n) => n.hasLocalMcp)
-      .map((n) => `<span class="node-mini" title="${esc(n.statusText)}"><span class="dot ${n.online ? "online" : "offline"}"></span>${esc(n.id === "mac" ? "Mac" : "Win")}</span>`)
+      .map((n) => {
+        const isSelf = isLocalClientNode(n.id);
+        const label = isSelf ? "本机" : (n.id === "mac" ? "Mac" : "Win");
+        const tip = isSelf ? `本地电脑 (${n.name || n.id}) · ${n.statusText}` : `${n.name || n.id} · ${n.statusText}`;
+        return `<span class="node-mini" title="${esc(tip)}"><span class="dot ${n.online ? "online" : "offline"}"></span>${esc(label)}</span>`;
+      })
       .join("");
   }
 
-  function nodeDisplayName(nodeId) {
+  function rawNodeName(nodeId) {
     const n = findNode(nodeId);
     if (n && n.name && n.name !== nodeId) return n.name;
     if (nodeId === "win") return "Windows (Li)";
     if (nodeId === "cloud") return "腾讯云";
     if (nodeId === "mac") return "MacBook Air";
     return nodeId;
+  }
+
+  function nodeDisplayName(nodeId) {
+    const base = rawNodeName(nodeId);
+    if (isLocalClientNode(nodeId)) {
+      return `本地电脑 (${base})`;
+    }
+    return base;
   }
 
   function ensureSessionGroupExpanded(id) {
@@ -3828,8 +3896,8 @@
     if (wasOpen) return;
     menu.dataset.anchor = anchor;
     if (remoteOnly) {
-      const nodes = state.nodes.filter((n) => n.supportsRdp);
-      if (!nodes.length) return showToast("当前没有可远控的电脑", "warn");
+      const nodes = getRemoteControlNodes();
+      if (!nodes.length) return showToast("当前没有其他可远控的电脑", "warn");
       menu.innerHTML = '<div class="rdp-target-caption">仅打开远控，不切换对话设备</div>' + nodes.map((n) =>
         `<button type="button" class="menu-item" data-open-rdp="${esc(n.id)}">
           <span><span class="dot ${n.rdpOnline ? "online" : "offline"}"></span> ${esc(n.name)}</span>
@@ -3840,15 +3908,27 @@
       return;
     }
     const cur = activeNodeId();
-    menu.innerHTML = state.nodes.map((n) => `
+    // 桌面端将本地电脑排在最前并明确标注，且本机行不显示「远程桌面」按钮（手机端 LOCAL_CLIENT_NODE_ID 为 null，完全照旧）
+    const orderedNodes = state.nodes.slice().sort((a, b) => {
+      const aLocal = isLocalClientNode(a.id) ? 0 : 1;
+      const bLocal = isLocalClientNode(b.id) ? 0 : 1;
+      return aLocal - bLocal;
+    });
+    menu.innerHTML = orderedNodes.map((n) => {
+      const isSelf = isLocalClientNode(n.id);
+      const labelHtml = isSelf
+        ? `本地电脑 <span class="menu-item-sub">· ${esc(n.name || n.id)}</span>`
+        : esc(n.name || n.id);
+      const canRemote = n.supportsRdp && !isSelf;
+      return `
       <div class="menu-item ${n.id === cur ? "active" : ""}" data-pick-node="${esc(n.id)}">
-        <span><span class="dot ${n.online ? "online" : "offline"}"></span> ${esc(n.name)}</span>
+        <span><span class="dot ${n.online ? "online" : "offline"}"></span> ${labelHtml}</span>
         <span class="node-menu-right">
-          ${n.supportsRdp ? `<button type="button" class="node-rdp-chip ${n.rdpOnline ? "online" : ""}" data-open-rdp="${esc(n.id)}" title="打开 ${esc(n.name)} 远程桌面">远程桌面</button>` : ""}
+          ${canRemote ? `<button type="button" class="node-rdp-chip ${n.rdpOnline ? "online" : ""}" data-open-rdp="${esc(n.id)}" title="打开 ${esc(n.name)} 远程桌面">远程桌面</button>` : ""}
           <span class="menu-item-sub">${esc(n.online ? "在线" : "离线")}</span>
         </span>
-      </div>
-    `).join("");
+      </div>`;
+    }).join("");
     $("pill-node").classList.add("menu-open");
     menu.classList.remove("hidden");
     positionMenu($("pill-node"), menu);
@@ -4979,10 +5059,10 @@
   });
   $("rdp-open-btn").addEventListener("click", (e) => {
     e.stopPropagation();
-    const node = findNode(activeNodeId());
-    if (!node.supportsRdp) return openNodeMenu(true);
+    const target = resolveDefaultRdpTarget();
+    if (!target) return showToast("当前没有其他可远控的电脑", "warn");
     closeMenus();
-    window.MeshPilotRDP.openFromChat(node.id);
+    window.MeshPilotRDP.openFromChat(target.id);
   });
   $("pill-model").addEventListener("click", (e) => { e.stopPropagation(); openModelMenu(); });
   if ($("pill-effort")) {
@@ -5638,6 +5718,10 @@
   // 向独立模块（如远程桌面 rdp.js、悬浮浏览器、自动化管理）暴露安全桥接接口
   window.MeshPilotBridge = {
     getNodes: () => state.nodes,
+    getLocalClientNodeId: () => LOCAL_CLIENT_NODE_ID,
+    isLocalClientNode: (nodeId) => isLocalClientNode(nodeId),
+    getNodeDisplayName: (nodeId) => nodeDisplayName(nodeId),
+    getRemoteControlNodes: () => getRemoteControlNodes(),
     getModels: () => state.models,
     getCurrentModel: () => state.currentModel,
     getActiveNodeId: () => activeNodeId(),

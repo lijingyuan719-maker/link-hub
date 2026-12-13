@@ -267,9 +267,19 @@
     }
   }
 
-  function getRdpCapableNodes() {
+  function isLocalHostNode(nodeId) {
+    return Boolean(nodeId && bridge()?.isLocalClientNode?.(nodeId));
+  }
+
+  // 全部支持文件传输/隧道的电脑（用于跨机文件互传，含本机）
+  function getFileCapableNodes() {
     const all = bridge()?.getNodes?.() || [];
     return all.filter((n) => n.supportsRdp);
+  }
+
+  // 允许远程桌面控制的电脑：桌面端排除本机（避免自己远控自己），手机端保留全部可远控设备
+  function getRdpCapableNodes() {
+    return getFileCapableNodes().filter((n) => !isLocalHostNode(n.id));
   }
 
   function pickDefaultNodeId(preferred) {
@@ -1940,8 +1950,11 @@
   }
 
   function open(nodeId, opts = {}) {
+    if (nodeId && isLocalHostNode(nodeId)) {
+      return toast("当前就在这台电脑上，无需远程控制本机", "info");
+    }
     const target = pickDefaultNodeId(nodeId);
-    if (!target) return toast("目标设备的远控信息不可用，请刷新设备列表后重试", "warn");
+    if (!target) return toast("当前没有其他可远控的电脑，请刷新设备列表后重试", "warn");
     $("rdp-return-bar").classList.add("hidden");
     if (state.open) releaseAllInputs();
     if (state.nodeId !== target) {
@@ -2271,10 +2284,11 @@
     filesUpBtn.disabled = true;
     filesPathEl.textContent = targetPath || "正在加载…";
     state.filesNodeId = nodeId;
-    const nodes = getRdpCapableNodes();
-    filesNodeTabs.innerHTML = nodes.map((n) =>
-      `<button type="button" class="rdp-seg-btn ${n.id === nodeId ? "active" : ""}" data-fnode="${esc(n.id)}">${esc(n.name || n.id)}</button>`
-    ).join("");
+    const nodes = getFileCapableNodes();
+    filesNodeTabs.innerHTML = nodes.map((n) => {
+      const label = isLocalHostNode(n.id) ? `本地电脑 (${n.id === "mac" ? "Mac" : n.id === "win" ? "Win" : (n.name || n.id)})` : (n.name || n.id);
+      return `<button type="button" class="rdp-seg-btn ${n.id === nodeId ? "active" : ""}" data-fnode="${esc(n.id)}">${esc(label)}</button>`;
+    }).join("");
     filesListEl.innerHTML = `<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">正在读取目录...</div>`;
 
     try {
@@ -2305,9 +2319,11 @@
             </div>
           `;
         }
-        const xferBtns = otherNodes.map((o) =>
-          `<button type="button" class="rdp-file-op xfer" data-xfer-path="${esc(it.path)}" data-xfer-to="${esc(o.id)}" title="直接流式传输到 ${esc(o.name)} 的 Downloads 文件夹">⇄ 传给${esc(o.id === "mac" ? "Mac" : "Win")}</button>`
-        ).join("");
+        const xferBtns = otherNodes.map((o) => {
+          const dstShort = isLocalHostNode(o.id) ? "本机" : (o.id === "mac" ? "Mac" : "Win");
+          const dstTitle = isLocalHostNode(o.id) ? `本地电脑 (${o.name || o.id})` : (o.name || o.id);
+          return `<button type="button" class="rdp-file-op xfer" data-xfer-path="${esc(it.path)}" data-xfer-to="${esc(o.id)}" title="直接流式传输到 ${esc(dstTitle)} 的 Downloads 文件夹">⇄ 传给${esc(dstShort)}</button>`;
+        }).join("");
         return `
           <div class="rdp-file-row">
             <span class="rdp-file-name" title="${esc(it.name)}">📄 <span>${esc(it.name)}</span></span>
