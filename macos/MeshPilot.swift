@@ -179,9 +179,60 @@ private final class EmbeddedNodeSupervisor {
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
+            self.reapOrphanHelpers()
             self.ensureLocalToolsIfNeeded()
             self.startManagedLoops(generation: gen)
         }
+    }
+
+    // 清理因 macOS 系统设置「退出并重新打开」(SIGKILL) 或强制退出遗留的 PPID=1 孤儿辅助进程，防止端口占用循环报错
+    private func reapOrphanHelpers() {
+        let macosDir = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS").path
+        let helperPrefixes = [
+            "\(macosDir)/mcp-proxy",
+            "\(macosDir)/LinkRDP",
+            "\(macosDir)/link-p2p"
+        ]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axo", "pid=,ppid=,args="]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return }
+
+        var orphanPids: [Int32] = []
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            let parts = line.split(maxSplits: 2, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 3, let pid = Int32(parts[0]), let ppid = Int32(parts[1]), ppid == 1 else { continue }
+            let cmd = String(parts[2])
+            let isHelper = helperPrefixes.contains(where: { cmd.contains($0) })
+            let isOurTunnel = !config.sshTarget.isEmpty && !config.sshForwards.isEmpty
+                && cmd.contains("/usr/bin/ssh")
+                && cmd.contains(config.sshTarget)
+                && config.sshForwards.allSatisfy({ cmd.contains($0) })
+            if isHelper || isOurTunnel {
+                orphanPids.append(pid)
+            }
+        }
+        guard !orphanPids.isEmpty else { return }
+        for pid in orphanPids {
+            let pk = Process()
+            pk.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pk.arguments = ["-TERM", "-P", "\(pid)"]
+            try? pk.run()
+            pk.waitUntilExit()
+            kill(pid, SIGTERM)
+        }
+        Thread.sleep(forTimeInterval: 0.6)
+        for pid in orphanPids where kill(pid, 0) == 0 {
+            kill(pid, SIGKILL)
+        }
+        Thread.sleep(forTimeInterval: 0.2)
     }
 
     func restartTunnel() {
