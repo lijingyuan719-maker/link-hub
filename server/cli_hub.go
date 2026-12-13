@@ -209,7 +209,8 @@ func isCriticalSSEEvent(evType string) bool {
 		"session.execution.failed",
 		"session.execution.interrupted",
 		"session.list.changed",
-		"automations.changed":
+		"automations.changed",
+		"todos.changed":
 		return true
 	default:
 		return false

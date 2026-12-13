@@ -1,0 +1,261 @@
+package io.meshpilot.app
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
+import android.os.Build
+import android.util.Log
+import org.json.JSONArray
+
+// 原生待办与通知弹窗管理器：负责注册系统高优弹窗渠道、持久化去重以及点击直达对应条目
+object TodoNotifier {
+    const val CHANNEL_NOTICE = "link_notices"
+    const val CHANNEL_TODO = "link_todos"
+    const val CHANNEL_SERVICE = "link_bg_sync"
+    const val SERVICE_NOTIF_ID = 10001
+
+    private const val PREFS_NAME = "meshpilot_notify"
+    private const val KEY_SEEN_IDS = "seen_ids_json"
+    private const val KEY_BASELINE_READY = "baseline_ready"
+    private const val MAX_SEEN_IDS = 400
+    private val lock = Any()
+
+    fun ensureChannels(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        val noticeChannel = NotificationChannel(
+            CHANNEL_NOTICE,
+            "重要通知",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Link 云端重要通知与紧急告警（支持顶部横幅弹出与声音提醒）"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 180, 100, 180)
+            setSound(soundUri, audioAttrs)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setShowBadge(true)
+        }
+
+        val todoChannel = NotificationChannel(
+            CHANNEL_TODO,
+            "新增待办",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Link 新增待办事项实时提醒"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 140)
+            setSound(soundUri, audioAttrs)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setShowBadge(true)
+        }
+
+        val serviceChannel = NotificationChannel(
+            CHANNEL_SERVICE,
+            "后台消息通道",
+            NotificationManager.IMPORTANCE_MIN
+        ).apply {
+            description = "保持与 Link 云端实时连接，用于后台接收待办与通知提醒"
+            setShowBadge(false)
+            enableLights(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+
+        nm.createNotificationChannel(noticeChannel)
+        nm.createNotificationChannel(todoChannel)
+        nm.createNotificationChannel(serviceChannel)
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                return false
+            }
+        }
+        val nm = context.getSystemService(NotificationManager::class.java)
+        return nm?.areNotificationsEnabled() ?: true
+    }
+
+    fun buildServiceNotification(context: Context): Notification {
+        ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            SERVICE_NOTIF_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(context, CHANNEL_SERVICE)
+            .setSmallIcon(R.drawable.ic_stat_link)
+            .setContentTitle("Link 消息通道运行中")
+            .setContentText("正在实时接收云端待办与通知提醒")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    fun isBaselineReady(context: Context): Boolean {
+        synchronized(lock) {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_BASELINE_READY, false)
+        }
+    }
+
+    // 首次同步只把历史条目写入去重基线，避免一装上就把旧消息全部弹屏
+    fun markBaseline(context: Context, ids: Collection<String>) {
+        synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val list = loadSeenListLocked(prefs)
+            for (id in ids) {
+                if (id.isNotBlank() && !list.contains(id)) {
+                    list.add(id)
+                }
+            }
+            trimSeenListLocked(list)
+            saveSeenListLocked(prefs, list, baselineReady = true)
+        }
+    }
+
+    fun notifyIfNew(
+        context: Context,
+        id: String,
+        kind: String,
+        priority: String,
+        title: String,
+        detail: String,
+        source: String = ""
+    ): Boolean {
+        val cleanId = id.trim()
+        val cleanTitle = title.trim()
+        if (cleanId.isEmpty() || cleanTitle.isEmpty()) return false
+
+        synchronized(lock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val seen = loadSeenListLocked(prefs)
+            if (seen.contains(cleanId)) {
+                return false
+            }
+            seen.add(cleanId)
+            trimSeenListLocked(seen)
+            saveSeenListLocked(prefs, seen, baselineReady = true)
+        }
+
+        if (!hasNotificationPermission(context)) {
+            Log.w("LinkNotify", "未获得系统通知权限，跳过弹窗 id=$cleanId")
+            return false
+        }
+
+        ensureChannels(context)
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+        val isNotice = kind == "notice"
+        val channelId = if (isNotice) CHANNEL_NOTICE else CHANNEL_TODO
+
+        val prefix = if (isNotice) {
+            when (priority) {
+                "urgent" -> "紧急通知 · "
+                "warn" -> "重要提醒 · "
+                else -> "新通知 · "
+            }
+        } else {
+            when (priority) {
+                "urgent" -> "紧急待办 · "
+                "high" -> "重要待办 · "
+                else -> "新待办 · "
+            }
+        }
+
+        val cleanDetail = detail.trim()
+        val cleanSource = source.trim().removePrefix("自动化:").removePrefix("自动化：").trim()
+        val bodyText = when {
+            cleanDetail.isNotEmpty() -> cleanDetail
+            cleanSource.isNotEmpty() -> "来源：$cleanSource"
+            else -> "点击打开 Link 查看详情"
+        }
+
+        val notifId = (cleanId.hashCode() and 0x7fffffff).let { if (it == SERVICE_NOTIF_ID) it + 1 else it }
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_OPEN_TODO_TAB, if (isNotice) "notice" else "todo")
+            putExtra(MainActivity.EXTRA_OPEN_TODO_ID, cleanId)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = Notification.Builder(context, channelId)
+            .setSmallIcon(R.drawable.ic_stat_link)
+            .setContentTitle(prefix + cleanTitle)
+            .setContentText(bodyText.replace('\n', ' '))
+            .setStyle(Notification.BigTextStyle().bigText(bodyText))
+            .setAutoCancel(true)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(if (isNotice) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_REMINDER)
+            .setContentIntent(pendingIntent)
+
+        if (cleanSource.isNotEmpty()) {
+            builder.setSubText(cleanSource)
+        }
+
+        return try {
+            nm.notify(notifId, builder.build())
+            true
+        } catch (e: SecurityException) {
+            Log.w("LinkNotify", "发送系统通知被权限拦截: ${e.message}")
+            false
+        }
+    }
+
+    private fun loadSeenListLocked(prefs: android.content.SharedPreferences): MutableList<String> {
+        val raw = prefs.getString(KEY_SEEN_IDS, "") ?: ""
+        val out = ArrayList<String>()
+        if (raw.isBlank()) return out
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "")
+                if (s.isNotEmpty()) out.add(s)
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun trimSeenListLocked(list: MutableList<String>) {
+        while (list.size > MAX_SEEN_IDS) {
+            list.removeAt(0)
+        }
+    }
+
+    private fun saveSeenListLocked(
+        prefs: android.content.SharedPreferences,
+        list: List<String>,
+        baselineReady: Boolean
+    ) {
+        val arr = JSONArray()
+        for (id in list) arr.put(id)
+        prefs.edit()
+            .putString(KEY_SEEN_IDS, arr.toString())
+            .putBoolean(KEY_BASELINE_READY, baselineReady)
+            .apply()
+    }
+}

@@ -31,6 +31,10 @@
     testingMail: false,
     items: [],
     expanded: new Set(),
+    knownIds: new Set(),
+    notifiedIds: new Set(),
+    localCreatedIds: new Set(),
+    initialized: false,
     mail: { enabled: false, to: "", lastSentAt: 0, lastError: "" },
     summary: { openTodos: 0, inProgressTodos: 0, doneTodos: 0, unreadNotices: 0, totalNotices: 0, urgentActive: 0, totalBadge: 0 },
     editingId: "",
@@ -104,7 +108,7 @@
   search.addEventListener("input", () => { render(); bodyEl.scrollTop = 0; });
   refresh.addEventListener("click", () => refreshTodos(false));
 
-  async function refreshTodos(silent = false) {
+  async function refreshTodos(silent = false, allowPopup = false) {
     const seq = ++requestSeq;
     if (!silent) {
       ui.loading = true;
@@ -115,7 +119,20 @@
       const data = await apiJson("/hub/api/todos");
       if (seq !== requestSeq) return;
       errorBox.textContent = "";
-      ui.items = Array.isArray(data.items) ? data.items : [];
+      const nextItems = Array.isArray(data.items) ? data.items : [];
+      if (ui.initialized && allowPopup) {
+        for (const it of nextItems) {
+          if (!it || !it.id || ui.knownIds.has(it.id)) continue;
+          if (it.kind === "notice" && it.read) continue;
+          if (it.kind !== "notice" && it.status === "done") continue;
+          notifyNewItem(it);
+        }
+      }
+      for (const it of nextItems) {
+        if (it && it.id) ui.knownIds.add(it.id);
+      }
+      ui.initialized = true;
+      ui.items = nextItems;
       ui.summary = data.summary || ui.summary;
       if (data.mail) ui.mail = data.mail;
       updateBadges();
@@ -495,10 +512,14 @@
         toast("已保存", "success");
       } else {
         payload.source = "手动添加";
-        await apiJson("/hub/api/todos", {
+        const created = await apiJson("/hub/api/todos", {
           method: "POST",
           body: JSON.stringify(payload),
         });
+        if (created?.item?.id) {
+          ui.localCreatedIds.add(created.item.id);
+          ui.knownIds.add(created.item.id);
+        }
         toast(d.kind === "notice" ? "已添加通知（正同步邮件）" : "已添加待办", "success");
         ui.tab = d.kind === "notice" ? "notice" : "todo";
       }
@@ -701,9 +722,141 @@
     else closeModal();
   });
 
-  window.addEventListener("meshpilot:todos-changed", () => {
-    refreshTodos(true);
+  function ensureLiveBannerStack() {
+    let stack = document.getElementById("todo-live-stack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "todo-live-stack";
+      stack.className = "todo-live-stack";
+      document.body.appendChild(stack);
+    }
+    return stack;
+  }
+
+  function openTodoTarget(tab, itemId) {
+    const targetTab = tab === "notice" ? "notice" : (tab === "done" ? "done" : "todo");
+    if (itemId) ui.expanded.add(itemId);
+    openModal(targetTab);
+    if (itemId) {
+      setTimeout(() => {
+        const row = bodyEl.querySelector(`.todo-row[data-todo-id="${CSS.escape(itemId)}"]`);
+        if (row) {
+          row.scrollIntoView({ behavior: "smooth", block: "center" });
+          row.classList.add("is-flash");
+          setTimeout(() => row.classList.remove("is-flash"), 1400);
+        }
+      }, 120);
+    }
+  }
+
+  function showPopupBanner(item) {
+    const stack = ensureLiveBannerStack();
+    const isNotice = item.kind === "notice";
+    const levelCls = item.priority === "urgent" ? "urgent" : ((item.priority === "warn" || item.priority === "high") ? "warn" : "info");
+    const kindLabel = isNotice
+      ? (item.priority === "urgent" ? "紧急通知" : (item.priority === "warn" ? "重要提醒" : "新通知"))
+      : (item.priority === "urgent" ? "紧急待办" : "新待办");
+    const summaryText = (item.detail || (item.dueAt ? `截止 ${item.dueAt}` : "") || shortSource(item.source) || "点击查看详情").trim();
+
+    const el = document.createElement("div");
+    el.className = `todo-live-banner level-${levelCls}`;
+    el.innerHTML = `
+      <span class="todo-live-dot ${levelCls}"></span>
+      <div class="todo-live-body">
+        <div class="todo-live-head">
+          <span class="todo-live-kind">${esc(kindLabel)}</span>
+          <span class="todo-live-title">${esc(item.title || "")}</span>
+        </div>
+        ${summaryText ? `<div class="todo-live-desc">${esc(summaryText)}</div>` : ""}
+      </div>
+      <button type="button" class="todo-live-close" aria-label="关闭">×</button>
+    `;
+
+    const dismiss = () => {
+      if (!el.parentNode) return;
+      el.classList.add("is-leaving");
+      setTimeout(() => el.remove(), 180);
+    };
+
+    el.addEventListener("click", (ev) => {
+      if (ev.target.closest(".todo-live-close")) {
+        ev.stopPropagation();
+        dismiss();
+        return;
+      }
+      dismiss();
+      openTodoTarget(isNotice ? "notice" : "todo", item.id);
+    });
+
+    while (stack.children.length >= 2) {
+      stack.firstElementChild?.remove();
+    }
+    stack.appendChild(el);
+    requestAnimationFrame(() => el.classList.add("is-visible"));
+    setTimeout(dismiss, item.priority === "urgent" ? 12000 : 7500);
+  }
+
+  function notifyNewItem(item) {
+    if (!item || !item.id) return;
+    if (ui.notifiedIds.has(item.id) || ui.localCreatedIds.has(item.id)) return;
+    ui.notifiedIds.add(item.id);
+    ui.knownIds.add(item.id);
+
+    const isNotice = item.kind === "notice";
+    const bodyText = (item.detail || (item.dueAt ? `截止 ${item.dueAt}` : "") || shortSource(item.source) || "").trim();
+
+    // 1. Android 原生壳：同步推送给原生系统通知通道（原生侧按 item.id 严格去重，不会重复弹）
+    try {
+      if (window.AgentHubAndroid?.notifyTodo) {
+        window.AgentHubAndroid.notifyTodo(
+          String(item.id),
+          isNotice ? "notice" : "todo",
+          String(item.priority || "normal"),
+          String(item.title || ""),
+          bodyText
+        );
+      }
+    } catch {}
+
+    // 2. 应用内顶部可点击消息提示横幅（手机端与桌面端均即时可见）
+    showPopupBanner(item);
+
+    // 3. 普通浏览器后台兜底：若已授予系统通知权限，弹出标准 Web Notification
+    try {
+      if (!window.AgentHubAndroid && typeof Notification !== "undefined" && Notification.permission === "granted" && document.hidden) {
+        const prefix = isNotice ? (item.priority === "urgent" ? "[紧急通知] " : "[通知] ") : "[新待办] ";
+        const n = new Notification(prefix + (item.title || ""), {
+          body: bodyText.slice(0, 140),
+          tag: item.id,
+        });
+        n.onclick = () => {
+          try { window.focus(); } catch {}
+          openTodoTarget(isNotice ? "notice" : "todo", item.id);
+          n.close();
+        };
+      }
+    } catch {}
+  }
+
+  window.MeshPilotTodos = {
+    open(tab, itemId) {
+      openTodoTarget(tab, itemId);
+    },
+  };
+
+  window.addEventListener("meshpilot:todos-changed", (ev) => {
+    const d = ev?.detail || {};
+    if (d.action === "create" && d.item && d.item.id) {
+      notifyNewItem(d.item);
+    }
+    refreshTodos(true, d.action === "create" || d.action === "resume");
   });
 
-  setTimeout(() => refreshTodos(true), 400);
+  if (window.__pendingOpenTodo && typeof window.__pendingOpenTodo === "object") {
+    const pending = window.__pendingOpenTodo;
+    window.__pendingOpenTodo = null;
+    setTimeout(() => openTodoTarget(pending.tab, pending.id), 350);
+  }
+
+  setTimeout(() => refreshTodos(true, false), 400);
 })();

@@ -1,8 +1,10 @@
 package io.meshpilot.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -21,18 +23,27 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-// MeshPilot Android 客户端主页面：原生 WebView 外壳 + 服务端配置 + 持久 Cookie + 文件上传 + 状态栏主题桥接
+// Link Android 客户端主页面：原生 WebView 外壳 + 服务端配置 + 持久 Cookie + 文件上传 + 原生通知栏推送与直达跳转
 class MainActivity : Activity() {
+
+    companion object {
+        const val EXTRA_OPEN_TODO_TAB = "open_todo_tab"
+        const val EXTRA_OPEN_TODO_ID = "open_todo_id"
+        private const val REQ_FILE_CHOOSER = 1001
+        private const val REQ_POST_NOTIFICATIONS = 1002
+    }
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
-    private val fileChooserReqCode = 1001
     private var backCallback: OnBackInvokedCallback? = null
+    private var pendingTodoTab: String? = null
+    private var pendingTodoId: String? = null
 
     private fun prefs() = getSharedPreferences("meshpilot", MODE_PRIVATE)
 
@@ -50,11 +61,14 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        TodoNotifier.ensureChannels(this)
+        captureTodoTargetFromIntent(intent)
+
         webView = WebView(this)
         setContentView(webView)
         applySystemBarsTheme(false)
 
-        webView.addJavascriptInterface(AndroidThemeBridge(), "AgentHubAndroid")
+        webView.addJavascriptInterface(AndroidBridge(), "AgentHubAndroid")
         webView.addJavascriptInterface(SetupBridge(), "MeshPilotSetup")
 
         val cm = CookieManager.getInstance()
@@ -111,6 +125,10 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 CookieManager.getInstance().flush()
+                if (url != null && configuredHubUrl().isNotEmpty() && url.startsWith(configuredHubUrl())) {
+                    HubNotificationService.ensureStarted(this@MainActivity)
+                    flushPendingTodoTarget()
+                }
             }
         }
 
@@ -137,10 +155,9 @@ class MainActivity : Activity() {
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    // 若只选图片，优先弹出系统选择器（支持相册直选与文件管理双入口）
                     val chooser = Intent.createChooser(intent, "选择图片或文件")
                     @Suppress("DEPRECATION")
-                    startActivityForResult(chooser, fileChooserReqCode)
+                    startActivityForResult(chooser, REQ_FILE_CHOOSER)
                     true
                 } catch (_: Exception) {
                     this@MainActivity.filePathCallback = null
@@ -155,13 +172,70 @@ class MainActivity : Activity() {
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 backCallback!!
             )
+            requestNotificationPermissionIfNeeded()
         }
 
         val hub = configuredHubUrl()
         if (hub.isEmpty()) {
             showSetupPage()
         } else {
+            HubNotificationService.ensureStarted(this)
             autoLoginAndLoad(hub, configuredPassword())
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureTodoTargetFromIntent(intent)
+        flushPendingTodoTarget()
+    }
+
+    private fun captureTodoTargetFromIntent(intent: Intent?) {
+        val tab = intent?.getStringExtra(EXTRA_OPEN_TODO_TAB)?.trim()
+        val id = intent?.getStringExtra(EXTRA_OPEN_TODO_ID)?.trim()
+        if (!tab.isNullOrEmpty() || !id.isNullOrEmpty()) {
+            pendingTodoTab = tab ?: "notice"
+            pendingTodoId = id ?: ""
+        }
+    }
+
+    private fun flushPendingTodoTarget() {
+        val tab = pendingTodoTab ?: return
+        val id = pendingTodoId ?: ""
+        pendingTodoTab = null
+        pendingTodoId = null
+        val qTab = JSONObject.quote(tab)
+        val qId = JSONObject.quote(id)
+        val js = """
+            (function(){
+              var tab = $qTab, id = $qId;
+              if (window.MeshPilotTodos && typeof window.MeshPilotTodos.open === 'function') {
+                window.MeshPilotTodos.open(tab, id);
+              } else {
+                window.__pendingOpenTodo = { tab: tab, id: id };
+              }
+            })();
+        """.trimIndent()
+        webView.post { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS && configuredHubUrl().isNotEmpty()) {
+            HubNotificationService.ensureStarted(this)
         }
     }
 
@@ -208,7 +282,7 @@ class MainActivity : Activity() {
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 }
-                val body = """{"password":"$password"}""".toByteArray(Charsets.UTF_8)
+                val body = JSONObject().put("password", password).toString().toByteArray(Charsets.UTF_8)
                 conn.outputStream.use { it.write(body) }
 
                 if (conn.responseCode in 200..299) {
@@ -262,12 +336,10 @@ class MainActivity : Activity() {
 
     @Deprecated("文件选择结果回调")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == fileChooserReqCode) {
+        if (requestCode == REQ_FILE_CHOOSER) {
             val res: Array<Uri>? = if (resultCode == RESULT_OK && data != null) {
                 val clip = data.clipData
                 if (clip != null && clip.itemCount > 0) {
-                    // 三星/安卓相册多选（即便只勾选 1 张）通常走 clipData 而 data.data 为空，
-                    // 原生 FileChooserParams.parseResult 会忽略 clipData 导致选图无反应
                     Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
                 } else if (data.data != null) {
                     arrayOf(data.data!!)
@@ -284,11 +356,30 @@ class MainActivity : Activity() {
         }
     }
 
-    private inner class AndroidThemeBridge {
+    private inner class AndroidBridge {
         @JavascriptInterface
         fun setTheme(dark: Boolean) {
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) applySystemBarsTheme(dark)
+            }
+        }
+
+        @JavascriptInterface
+        fun notifyTodo(id: String, kind: String, priority: String, title: String, body: String) {
+            TodoNotifier.notifyIfNew(
+                context = applicationContext,
+                id = id,
+                kind = kind,
+                priority = priority,
+                title = title,
+                detail = body
+            )
+        }
+
+        @JavascriptInterface
+        fun ensureNotificationService() {
+            if (configuredHubUrl().isNotEmpty()) {
+                HubNotificationService.ensureStarted(this@MainActivity)
             }
         }
     }
@@ -301,7 +392,10 @@ class MainActivity : Activity() {
             val normalized = if (clean.endsWith("/")) clean else "$clean/"
             prefs().edit().putString("hub_url", normalized).apply()
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) webView.loadUrl(normalized)
+                if (!isFinishing && !isDestroyed) {
+                    HubNotificationService.ensureStarted(this@MainActivity)
+                    webView.loadUrl(normalized)
+                }
             }
         }
 
@@ -330,9 +424,11 @@ class MainActivity : Activity() {
         }
     }
 
-    // 分屏切换和系统弹窗不一定触发网页可见性事件，显式通知远控端松键、暂停和恢复。
     override fun onResume() {
         super.onResume()
+        if (configuredHubUrl().isNotEmpty()) {
+            HubNotificationService.ensureStarted(this)
+        }
         webView.evaluateJavascript("window.dispatchEvent(new Event('link:resume'))", null)
     }
 

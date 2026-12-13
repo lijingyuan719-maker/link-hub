@@ -276,15 +276,19 @@ func (m *TodoManager) summaryLocked() TodoSummary {
 	return s
 }
 
-func (m *TodoManager) publishChanged(action, id string, summary TodoSummary) {
+func (m *TodoManager) publishChanged(action, id string, summary TodoSummary, item *TodoItem) {
 	if m.pub == nil {
 		return
 	}
-	m.pub.PublishEvent("todos.changed", map[string]any{
+	payload := map[string]any{
 		"action":  action,
 		"id":      id,
 		"summary": summary,
-	})
+	}
+	if item != nil {
+		payload["item"] = *item
+	}
+	m.pub.PublishEvent("todos.changed", payload)
 }
 
 func priorityRank(it TodoItem) int {
@@ -453,7 +457,7 @@ func (m *TodoManager) Create(in TodoInput) (*TodoItem, TodoSummary, error) {
 	mailer := m.mailer
 	m.mu.Unlock()
 
-	m.publishChanged("create", cp.ID, sum)
+	m.publishChanged("create", cp.ID, sum, &cp)
 	if autoMail && mailer != nil {
 		go m.dispatchNoticeMail(cp.ID, mailer)
 	}
@@ -538,7 +542,7 @@ func (m *TodoManager) Update(id string, in TodoInput) (*TodoItem, TodoSummary, e
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 
-	m.publishChanged("update", cp.ID, sum)
+	m.publishChanged("update", cp.ID, sum, &cp)
 	return &cp, sum, nil
 }
 
@@ -587,7 +591,7 @@ func (m *TodoManager) ConvertNoticeToTodo(id string) (*TodoItem, TodoSummary, er
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 
-	m.publishChanged("convert", cp.ID, sum)
+	m.publishChanged("convert", cp.ID, sum, &cp)
 	return &cp, sum, nil
 }
 
@@ -612,7 +616,7 @@ func (m *TodoManager) MarkAllNoticesRead() (int, TodoSummary, error) {
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 	if changed > 0 {
-		m.publishChanged("mark_all_read", "", sum)
+		m.publishChanged("mark_all_read", "", sum, nil)
 	}
 	return changed, sum, nil
 }
@@ -635,7 +639,7 @@ func (m *TodoManager) Delete(id string) (TodoSummary, error) {
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 
-	m.publishChanged("delete", cleanID, sum)
+	m.publishChanged("delete", cleanID, sum, nil)
 	return sum, nil
 }
 
@@ -668,10 +672,11 @@ func (m *TodoManager) dispatchNoticeMail(id string, mailer *NoticeMailer) {
 		cur.MailSentAt = now
 	}
 	_ = m.saveLocked()
+	cp := cloneTodoItem(cur)
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 
-	m.publishChanged("mail_status", id, sum)
+	m.publishChanged("mail_status", id, sum, &cp)
 }
 
 // ResendNoticeMail 对指定通知重新触发一次同步邮件发送
@@ -699,7 +704,7 @@ func (m *TodoManager) ResendNoticeMail(id string) (*TodoItem, error) {
 	sum := m.summaryLocked()
 	m.mu.Unlock()
 
-	m.publishChanged("mail_status", cleanID, sum)
+	m.publishChanged("mail_status", cleanID, sum, &cp)
 	go m.dispatchNoticeMail(cleanID, mailer)
 	return &cp, nil
 }
