@@ -523,9 +523,15 @@ func cleanGeneratedTitle(raw string) string {
 		break
 	}
 	picked = strings.TrimLeft(picked, "#*-•0123456789.、) ")
+	for _, prefix := range []string{"建议标题：", "建议标题:", "标题：", "标题:", "Title:", "title:"} {
+		if strings.HasPrefix(picked, prefix) {
+			picked = strings.TrimSpace(strings.TrimPrefix(picked, prefix))
+			break
+		}
+	}
 	picked = strings.Trim(picked, "\"'“”‘’《》【】「」『』`")
 	picked = strings.TrimRight(picked, "。！？.!?：:；;")
-	picked = strings.TrimSpace(picked)
+	picked = strings.Join(strings.Fields(picked), " ")
 	r := []rune(picked)
 	if len(r) > 26 {
 		picked = string(r[:26])
@@ -533,7 +539,27 @@ func cleanGeneratedTitle(raw string) string {
 	return strings.TrimSpace(picked)
 }
 
-// AutoTitleSession 基于整段对话实际讨论与完成内容，调用轻量模型生成精准中文标题
+// buildAutoTitlePrompt 构造面向左侧会话列表快速检索的高密度名词短语命名提示词
+func buildAutoTitlePrompt(oldTitle, transcript string) string {
+	refLine := ""
+	if ot := strings.TrimSpace(oldTitle); ot != "" && ot != "新对话" {
+		refLine = fmt.Sprintf("参考旧标题（若含口水词或已偏题请直接舍弃）：%s\n", ot)
+	}
+	return fmt.Sprintf(
+		"请根据以下对话的真实核心对象与主题（若后期主题发生偏移，以后期核心事项为准），生成一个便于在侧边栏一眼定位的中文标题。\n"+
+			"命名规则（务必严格遵守）：\n"+
+			"1. 名词优先：以 2～4 个高信息密度的核心名词/专有名词组合命名（如系统、项目、设备、模型、模块、文件或业务实体名，英文专有名词保留原样）。\n"+
+			"2. 大幅降低非名词含量：尽量少用或不用动词、虚词、介词、修饰语和口语填充词（禁止出现“关于/如何/怎么/帮我/一下/问题/讨论/记录/进行”等废词）；仅在确需区分用途时可在末尾保留极短的 2 字名词化尾词（如 压测/迁移/账单/审批/卡片）。\n"+
+			"3. 简短清晰：名词词组间用单个空格或“·”分隔，或紧凑直连；总长度控制在 6～18 个字符左右。\n"+
+			"4. 风格示例（好）：AICP7 GLM-5.3-Flash 压测 | TokenHub 渠道单价与成本覆盖 | Link 执行节点卡片 | OA 物料归还与 Teams 提醒\n"+
+			"5. 风格示例（避免）：帮我查看一下 AICP7 模型下载进度并讨论部署方案 | 关于优化前端界面展示效果的探讨\n"+
+			"%s"+
+			"输出格式：只输出最终标题本身，不要引号、不要前缀、不要序号、不要解释、不要末尾标点。\n\n对话摘录：\n%s",
+		refLine, transcript,
+	)
+}
+
+// AutoTitleSession 基于整段对话实际讨论与完成内容，调用轻量模型生成高密度名词定位标题
 func (a *CLIHub) AutoTitleSession(ctx context.Context, id string) (string, error) {
 	a.mu.Lock()
 	rec, ok := a.sessions[id]
@@ -579,12 +605,7 @@ func (a *CLIHub) AutoTitleSession(ctx context.Context, id string) (string, error
 		return "", errors.New("该对话缺少可摘要文本内容")
 	}
 
-	prompt := fmt.Sprintf(
-		"请根据以下对话的真实主题与后续实际完成的任务（若后期主题发生偏移，以后期核心任务为准），生成一个精准简洁的中文标题。\n"+
-			"当前旧标题：%s\n"+
-			"严格要求：只输出标题本身，不要引号、不要前缀、不要解释、不要末尾标点，长度控制在 8 到 18 个汉字以内。\n\n对话摘录：\n%s",
-		oldTitle, transcript.String(),
-	)
+	prompt := buildAutoTitlePrompt(oldTitle, transcript.String())
 
 	model, engine, err := a.resolveModel(fallbackModel)
 	if err != nil {

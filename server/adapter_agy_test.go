@@ -51,14 +51,30 @@ func TestAGYAutonomousPromptWithAndWithoutSkills(t *testing.T) {
 
 func TestCleanGeneratedTitle(t *testing.T) {
 	cases := map[string]string{
-		"「远程桌面首帧卡死修复」":           "远程桌面首帧卡死修复",
+		"「远程桌面首帧卡死修复」":               "远程桌面首帧卡死修复",
 		"Fetching...\n1. 侧边栏样式与表格滚动优化。": "侧边栏样式与表格滚动优化",
-		"\"Link 远程桌面与对话整理升级\"":     "Link 远程桌面与对话整理升级",
+		"\"Link 远程桌面与对话整理升级\"":         "Link 远程桌面与对话整理升级",
+		"标题：AICP7   GLM-5.3-Flash 压测。": "AICP7 GLM-5.3-Flash 压测",
+		"建议标题:「TokenHub 渠道单价」":         "TokenHub 渠道单价",
 	}
 	for in, want := range cases {
 		if got := cleanGeneratedTitle(in); got != want {
 			t.Fatalf("cleanGeneratedTitle(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestBuildAutoTitlePrompt_NounFocused(t *testing.T) {
+	p1 := buildAutoTitlePrompt("新对话", "用户：查一下 AICP7 模型下载")
+	if !strings.Contains(p1, "名词优先") || !strings.Contains(p1, "大幅降低非名词含量") {
+		t.Fatalf("自动命名提示词缺少核心名词约束: %s", p1)
+	}
+	if strings.Contains(p1, "参考旧标题") {
+		t.Fatalf("默认「新对话」不应作为参考旧标题注入提示词")
+	}
+	p2 := buildAutoTitlePrompt("旧草稿标题", "用户：整理 TokenHub 成本口径")
+	if !strings.Contains(p2, "参考旧标题") || !strings.Contains(p2, "旧草稿标题") {
+		t.Fatalf("有效旧标题应保留在参考行中")
 	}
 }
 
