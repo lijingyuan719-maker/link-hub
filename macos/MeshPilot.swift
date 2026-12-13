@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import CoreGraphics
 import CryptoKit
 import WebKit
 
@@ -43,7 +45,400 @@ private final class MacUpdateDownloader: NSObject, URLSessionDownloadDelegate {
     }
 }
 
-// Link (link-hub) macOS 原生桌面客户端（窗口尺寸记忆 + WKWebView + 菜单栏节点/隧道守护 + 持久签名一键自更新）
+// 一体化节点运行配置：描述内嵌 mcp-proxy、LinkRDP (+ link-p2p) 与统一 SSH 多端口反向隧道参数
+private struct EmbeddedNodeConfig {
+    let enabled: Bool
+    let mcpConfigPath: String
+    let mcpProxyFallbackBin: String
+    let workingDir: String
+    let rdpPort: Int
+    let p2pPort: Int
+    let sshTarget: String
+    let sshKeyPath: String
+    let sshForwards: [String]
+    let autoInstallTools: Bool
+    let toolsDir: String
+
+    static func load() -> EmbeddedNodeConfig {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let env = ProcessInfo.processInfo.environment
+        let nodeCfgPath = env["MESHPILOT_NODE_CONFIG"] ?? "\(home)/.config/meshpilot/node.json"
+
+        var obj: [String: Any] = [:]
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: nodeCfgPath)),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            obj = parsed
+        }
+
+        func str(_ key: String, envKey: String? = nil, defaultVal: String = "") -> String {
+            if let ek = envKey, let ev = env[ek]?.trimmingCharacters(in: .whitespacesAndNewlines), !ev.isEmpty {
+                return (ev as NSString).expandingTildeInPath
+            }
+            if let v = obj[key] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (v.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
+            }
+            return defaultVal.isEmpty ? "" : (defaultVal as NSString).expandingTildeInPath
+        }
+
+        func intVal(_ key: String, defaultVal: Int) -> Int {
+            if let v = obj[key] as? Int, v > 0 { return v }
+            return defaultVal
+        }
+
+        let defaultMcpConfig = ""
+        let defaultWorkingDir = "\(home)/.local/state/link-hub"
+        let defaultSshTarget = ""
+        let defaultSshKey = ""
+        let defaultForwards: [String] = []
+        let defaultToolsDir = "\(home)/Library/Application Support/Link/tools"
+
+        let mcpConfig = str("mcpConfig", envKey: "MESHPILOT_MCP_CONFIG", defaultVal: defaultMcpConfig)
+        let mcpFallback = str("mcpProxyBin", defaultVal: "")
+        let workDir = str("workingDir", defaultVal: defaultWorkingDir)
+        let rdpPort = intVal("rdpPort", defaultVal: 18091)
+        let p2pPort = intVal("p2pPort", defaultVal: 18093)
+        let sshTarget = str("sshTarget", envKey: "MESHPILOT_SSH_TARGET", defaultVal: defaultSshTarget)
+        let sshKey = str("sshKey", envKey: "MESHPILOT_SSH_KEY", defaultVal: defaultSshKey)
+        let forwards: [String] = {
+            if let arr = obj["sshForwards"] as? [String], !arr.isEmpty { return arr }
+            return defaultForwards
+        }()
+        let autoInstall = (obj["autoInstallTools"] as? Bool) ?? true
+        let toolsDir = str("toolsDir", defaultVal: defaultToolsDir)
+
+        let explicitEnabled = obj["enabled"] as? Bool
+        let hasConfigFile = !mcpConfig.isEmpty && FileManager.default.fileExists(atPath: mcpConfig)
+        let enabled = explicitEnabled ?? hasConfigFile
+
+        return EmbeddedNodeConfig(
+            enabled: enabled && hasConfigFile,
+            mcpConfigPath: mcpConfig,
+            mcpProxyFallbackBin: mcpFallback,
+            workingDir: workDir.isEmpty ? home : workDir,
+            rdpPort: rdpPort,
+            p2pPort: p2pPort,
+            sshTarget: sshTarget,
+            sshKeyPath: sshKey,
+            sshForwards: forwards,
+            autoInstallTools: autoInstall,
+            toolsDir: toolsDir
+        )
+    }
+}
+
+// 内嵌本机节点服务看门狗：由 Link.app 统一拉起并守护 mcp-proxy、LinkRDP (+ link-p2p) 与单条多端口 SSH 反向隧道，
+// 所有后台子进程均隶属于 Link.app 进程树，macOS 录屏/辅助功能/目录访问权限全部统一归口至 Link。
+private final class EmbeddedNodeSupervisor {
+    let config: EmbeddedNodeConfig
+    private let lock = NSLock()
+    private var stopped = false
+    private var generation = 0
+    private var procs: [String: Process] = [:]
+    private let logDir: String
+
+    init(config: EmbeddedNodeConfig) {
+        self.config = config
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        self.logDir = "\(home)/.local/state/link-hub/logs"
+        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+    }
+
+    var isEnabled: Bool { config.enabled }
+
+    var isTunnelRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return procs["ssh-tunnel"]?.isRunning ?? false
+    }
+
+    var isRdpRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return procs["link-rdp"]?.isRunning ?? false
+    }
+
+    var isMcpRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return procs["mcp-proxy"]?.isRunning ?? false
+    }
+
+    private func helperBinaryPath(_ name: String) -> String? {
+        let dir = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS")
+        let candidate = dir.appendingPathComponent(name).path
+        return FileManager.default.isExecutableFile(atPath: candidate) ? candidate : nil
+    }
+
+    func start() {
+        guard config.enabled else { return }
+        lock.lock()
+        stopped = false
+        generation += 1
+        let gen = generation
+        lock.unlock()
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            self.ensureLocalToolsIfNeeded()
+            self.startManagedLoops(generation: gen)
+        }
+    }
+
+    func restartTunnel() {
+        guard config.enabled else { return }
+        lock.lock()
+        let proc = procs["ssh-tunnel"]
+        lock.unlock()
+        if let proc, proc.isRunning {
+            terminateTree(proc)
+        }
+    }
+
+    func restartAll() {
+        guard config.enabled else { return }
+        stopAll()
+        Thread.sleep(forTimeInterval: 0.4)
+        start()
+    }
+
+    func stopAll() {
+        lock.lock()
+        stopped = true
+        generation += 1
+        let active = Array(procs.values)
+        procs.removeAll()
+        lock.unlock()
+
+        for p in active {
+            terminateTree(p)
+        }
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            if active.allSatisfy({ !$0.isRunning }) { break }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        for p in active where p.isRunning {
+            killTreeHard(p)
+        }
+    }
+
+    private func startManagedLoops(generation gen: Int) {
+        // 1. 内嵌 mcp-proxy 网关（聚合 desktop-commander / peekaboo / chrome-devtools）
+        let mcpBin = helperBinaryPath("mcp-proxy") ?? (FileManager.default.isExecutableFile(atPath: config.mcpProxyFallbackBin) ? config.mcpProxyFallbackBin : nil)
+        if let mcpBin {
+            spawnLoop(
+                name: "mcp-proxy",
+                generation: gen,
+                backoffSeconds: 3.0,
+                executable: mcpBin,
+                arguments: ["-config", config.mcpConfigPath],
+                workingDir: config.workingDir,
+                extraEnv: [:]
+            )
+        }
+
+        // 2. 内嵌 LinkRDP（启动后自动托管同目录 link-p2p）
+        if let rdpBin = helperBinaryPath("LinkRDP") {
+            spawnLoop(
+                name: "link-rdp",
+                generation: gen,
+                backoffSeconds: 3.0,
+                executable: rdpBin,
+                arguments: [],
+                workingDir: config.workingDir,
+                extraEnv: [
+                    "MESHPILOT_MCP_CONFIG": config.mcpConfigPath,
+                    "MESHPILOT_RDP_PORT": "\(config.rdpPort)",
+                    "MESHPILOT_P2P_PORT": "\(config.p2pPort)"
+                ]
+            )
+        }
+
+        // 3. 统一单连接 SSH 多端口反向隧道（一条连接同时转发 MCP 与远控端口）
+        if !config.sshTarget.isEmpty && !config.sshKeyPath.isEmpty && !config.sshForwards.isEmpty && FileManager.default.fileExists(atPath: config.sshKeyPath) {
+            var sshArgs = [
+                "-i", config.sshKeyPath,
+                "-N", "-T",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ConnectionAttempts=3",
+                "-o", "ConnectTimeout=10"
+            ]
+            for fwd in config.sshForwards {
+                sshArgs.append("-R")
+                sshArgs.append(fwd)
+            }
+            sshArgs.append(config.sshTarget)
+            spawnLoop(
+                name: "ssh-tunnel",
+                generation: gen,
+                backoffSeconds: 5.0,
+                executable: "/usr/bin/ssh",
+                arguments: sshArgs,
+                workingDir: config.workingDir,
+                extraEnv: [:]
+            )
+        }
+    }
+
+    private func openRollingLogHandle(_ name: String) -> FileHandle? {
+        let path = "\(logDir)/\(name).log"
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: path),
+           let size = attrs[.size] as? UInt64,
+           size > 10 * 1024 * 1024 {
+            try? Data().write(to: URL(fileURLWithPath: path))
+        }
+        if !fm.fileExists(atPath: path) {
+            fm.createFile(atPath: path, contents: nil)
+        }
+        guard let fh = FileHandle(forWritingAtPath: path) else { return nil }
+        _ = try? fh.seekToEnd()
+        return fh
+    }
+
+    private func spawnLoop(
+        name: String,
+        generation gen: Int,
+        backoffSeconds: TimeInterval,
+        executable: String,
+        arguments: [String],
+        workingDir: String,
+        extraEnv: [String: String]
+    ) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            while let self {
+                self.lock.lock()
+                let cancelled = self.stopped || self.generation != gen
+                self.lock.unlock()
+                if cancelled { return }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = arguments
+                if FileManager.default.fileExists(atPath: workingDir) {
+                    proc.currentDirectoryURL = URL(fileURLWithPath: workingDir)
+                }
+                var env = ProcessInfo.processInfo.environment
+                for (k, v) in extraEnv { env[k] = v }
+                proc.environment = env
+
+                let logHandle = self.openRollingLogHandle(name)
+                if let logHandle {
+                    proc.standardOutput = logHandle
+                    proc.standardError = logHandle
+                }
+
+                do {
+                    try proc.run()
+                    self.lock.lock()
+                    if self.stopped || self.generation != gen {
+                        self.lock.unlock()
+                        self.terminateTree(proc)
+                        try? logHandle?.close()
+                        return
+                    }
+                    self.procs[name] = proc
+                    self.lock.unlock()
+
+                    proc.waitUntilExit()
+                } catch {
+                    if let logHandle, let data = "[\(name)] 启动失败: \(error)\n".data(using: .utf8) {
+                        logHandle.write(data)
+                    }
+                }
+                try? logHandle?.close()
+
+                self.lock.lock()
+                if self.procs[name] === proc {
+                    self.procs.removeValue(forKey: name)
+                }
+                let shouldExit = self.stopped || self.generation != gen
+                self.lock.unlock()
+                if shouldExit { return }
+
+                Thread.sleep(forTimeInterval: backoffSeconds)
+            }
+        }
+    }
+
+    // 面向新安装机器：若配置开启自动装插件且 Node MCP 工具包缺失，自动拉起一次 npm install
+    private func ensureLocalToolsIfNeeded() {
+        guard config.autoInstallTools, !config.toolsDir.isEmpty else { return }
+        let fm = FileManager.default
+        let marker = "\(config.toolsDir)/node_modules/@wonderwhy-er/desktop-commander/package.json"
+        if fm.fileExists(atPath: marker) { return }
+
+        guard let npmPath = findNpmExecutable() else { return }
+        try? fm.createDirectory(atPath: config.toolsDir, withIntermediateDirectories: true)
+        let pkgPath = "\(config.toolsDir)/package.json"
+        if !fm.fileExists(atPath: pkgPath) {
+            let initPkg = "{\"name\":\"link-local-tools\",\"version\":\"1.0.0\",\"private\":true}\n"
+            try? initPkg.write(toFile: pkgPath, atomically: true, encoding: .utf8)
+        }
+        let logHandle = openRollingLogHandle("tools-install")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: npmPath)
+        proc.arguments = ["install", "--no-audit", "--no-fund", "@wonderwhy-er/desktop-commander", "chrome-devtools-mcp"]
+        proc.currentDirectoryURL = URL(fileURLWithPath: config.toolsDir)
+        var env = ProcessInfo.processInfo.environment
+        let npmDir = URL(fileURLWithPath: npmPath).deletingLastPathComponent().path
+        env["PATH"] = "\(npmDir):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        proc.environment = env
+        if let logHandle {
+            proc.standardOutput = logHandle
+            proc.standardError = logHandle
+        }
+        try? proc.run()
+        proc.waitUntilExit()
+        try? logHandle?.close()
+    }
+
+    private func findNpmExecutable() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var candidates = ["/opt/homebrew/bin/npm", "/usr/local/bin/npm", "/usr/bin/npm"]
+        let nvmDir = "\(home)/.nvm/versions/node"
+        if let vers = try? fm.contentsOfDirectory(atPath: nvmDir) {
+            for v in vers.sorted().reversed() {
+                candidates.insert("\(nvmDir)/\(v)/bin/npm", at: 0)
+            }
+        }
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
+    }
+
+    private func terminateTree(_ proc: Process) {
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            let pk = Process()
+            pk.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pk.arguments = ["-TERM", "-P", "\(pid)"]
+            try? pk.run()
+            pk.waitUntilExit()
+        }
+        if proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func killTreeHard(_ proc: Process) {
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            let pk = Process()
+            pk.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            pk.arguments = ["-KILL", "-P", "\(pid)"]
+            try? pk.run()
+            pk.waitUntilExit()
+            kill(pid, SIGKILL)
+        }
+    }
+}
+
+// Link (link-hub) macOS 一体化原生桌面客户端：主界面 + 内嵌 LinkRDP/link-p2p/mcp-proxy/SSH 隧道守护 + 统一 TCC 权限 + 持久签名自更新
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -52,20 +447,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var fallbackCheckedViews: Set<ObjectIdentifier> = []
     private var statusItem: NSStatusItem!
     private var nodeStatusMenuItem: NSMenuItem!
+    private var permStatusMenuItem: NSMenuItem!
     private var probeTimer: Timer?
-    private var startupAutoChecked = false
     private var restartingNode = false
     private var lastAutoReconnect = Date.distantPast
     private var updateInFlight = false
     private var updateDownloader: MacUpdateDownloader?
     private var updateSession: URLSession?
+    private var supervisor: EmbeddedNodeSupervisor!
+    private let startInBackground: Bool
+
+    init(startInBackground: Bool) {
+        self.startInBackground = startInBackground
+        super.init()
+    }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "1.0.2"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "1.1.0"
     }
 
     private var appBuild: Int {
-        Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "") ?? 3
+        Int((Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "") ?? 4
     }
 
     private let configPath = FileManager.default.homeDirectoryForCurrentUser
@@ -94,25 +496,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private var loginURL: URL { hubURL.appendingPathComponent("hub/api/auth/login") }
 
-    private var restartScript: String {
-        ProcessInfo.processInfo.environment["MESHPILOT_RESTART_SCRIPT"]
-            ?? loadLocalConfig()["restartScript"]
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/meshpilot/restart.sh").path
-    }
-
-    private var tunnelLabel: String {
-        ProcessInfo.processInfo.environment["MESHPILOT_TUNNEL_LABEL"]
-            ?? loadLocalConfig()["tunnelLabel"]
-            ?? "io.meshpilot.ssh-tunnel"
+    private var rdpHealthURL: URL {
+        URL(string: "http://127.0.0.1:\(supervisor.config.rdpPort)/_health")!
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        supervisor = EmbeddedNodeSupervisor(config: EmbeddedNodeConfig.load())
+        supervisor.start()
+
         setupMainMenu()
         setupStatusBar()
         setupWindow()
+        refreshPermissionStatus()
         probeLocalNode()
         probeTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+            self?.refreshPermissionStatus()
             self?.probeLocalNode()
         }
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -123,6 +522,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         )
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        probeTimer?.invalidate()
+        supervisor?.stopAll()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return true
@@ -130,7 +534,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     @objc private func handleSystemWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            self?.probeLocalNode(triggerAutoReconnect: true)
+            guard let self else { return }
+            if self.supervisor.isEnabled {
+                self.supervisor.restartTunnel()
+            }
+            self.probeLocalNode()
         }
     }
 
@@ -144,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         appMenu.addItem(checkUpdItem)
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "隐藏窗口", action: #selector(hideMainWindow), keyEquivalent: "w"))
-        appMenu.addItem(NSMenuItem(title: "退出 Link", action: #selector(quitApp), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "退出 Link（停止本机节点）", action: #selector(quitApp), keyEquivalent: "q"))
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -173,13 +581,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Link")
-            if btn.image == nil { btn.title = "MP" }
-            btn.toolTip = "Link · Mac 节点状态"
+            if btn.image == nil { btn.title = "Link" }
+            btn.toolTip = "Link · Mac 一体化节点"
         }
         let menu = NSMenu()
         nodeStatusMenuItem = NSMenuItem(title: "本机节点：检测中...", action: nil, keyEquivalent: "")
         nodeStatusMenuItem.isEnabled = false
         menu.addItem(nodeStatusMenuItem)
+
+        permStatusMenuItem = NSMenuItem(title: "系统权限：检测中...", action: #selector(requestAndOpenPrivacySettings), keyEquivalent: "")
+        permStatusMenuItem.target = self
+        menu.addItem(permStatusMenuItem)
+
         menu.addItem(.separator())
         for (title, sel) in [
             ("打开 Link", #selector(showMainWindow)),
@@ -187,17 +600,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             ("刷新对话界面", #selector(reloadPage)),
             ("检查客户端更新…", #selector(checkForUpdates)),
             ("重启本机节点与隧道", #selector(restartLocalNode)),
-            ("打开系统录屏与辅助功能设置", #selector(openPrivacySettings)),
+            ("注册并打开录屏 / 辅助功能设置", #selector(requestAndOpenPrivacySettings)),
         ] {
             let item = NSMenuItem(title: title, action: sel, keyEquivalent: "")
             item.target = self
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "退出 Link", action: #selector(quitApp), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: "退出 Link（停止本机节点）", action: #selector(quitApp), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
         statusItem.menu = menu
+    }
+
+    private func refreshPermissionStatus() {
+        let screenOK = CGPreflightScreenCaptureAccess()
+        let axOK = AXIsProcessTrusted()
+        let sMark = screenOK ? "✓" : "未授权"
+        let aMark = axOK ? "✓" : "未授权"
+        permStatusMenuItem?.title = "系统权限：录屏 \(sMark) · 辅助功能 \(aMark)"
     }
 
     private func computeDefaultWindowRect() -> NSRect {
@@ -211,14 +632,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.userContentController.add(self, name: "agentHubTheme")
-        let nativeInfoJS = "window.__LINK_NATIVE_APP__ = { platform: 'macos', version: '\(appVersion)', build: \(appBuild), supportsSelfUpdate: true };"
+        let nativeInfoJS = "window.__LINK_NATIVE_APP__ = { platform: 'macos', version: '\(appVersion)', build: \(appBuild), supportsSelfUpdate: true, unifiedNode: true };"
         cfg.userContentController.addUserScript(WKUserScript(source: nativeInfoJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.setValue(false, forKey: "drawsBackground")
-        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) LinkMac/1.0"
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) LinkMac/1.1"
 
         let initialRect = computeDefaultWindowRect()
         window = NSWindow(contentRect: initialRect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -237,8 +658,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.contentView = webView
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if !startInBackground {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
         autoLoginAndLoad()
     }
 
@@ -300,10 +723,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         guard message.name == "agentHubTheme", let msg = message.body as? String else { return }
         if msg == "reconnect-node" {
             DispatchQueue.main.async { [weak self] in
-                guard let self, !self.restartingNode, Date().timeIntervalSince(self.lastAutoReconnect) >= 20 else { return }
+                guard let self, !self.restartingNode, Date().timeIntervalSince(self.lastAutoReconnect) >= 15 else { return }
                 self.lastAutoReconnect = Date()
-                self.nodeStatusMenuItem.title = "本机节点：页面触发重连，正在重启隧道..."
-                self.runRestartScript()
+                self.nodeStatusMenuItem.title = "本机节点：正在重启隧道与服务..."
+                self.restartLocalNode()
             }
             return
         }
@@ -343,7 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
-    // macOS 原生一键自更新：携带登录 Cookie 流式下载 ZIP -> SHA-256 校验 -> 解压 -> 沿用本机持久代码签名证书重签 -> 原子替换并重启
+    // macOS 一体化自更新：携带登录 Cookie 流式下载 ZIP -> SHA-256 校验 -> 解压 -> 由内向外沿用持久证书重签 -> 优雅停内嵌服务后原子替换并重启
     private func startNativeUpdate(rawURL: String, expectedSHA256: String, targetVersion: String) {
         guard !updateInFlight else { return }
         let bundlePath = Bundle.main.bundlePath
@@ -371,7 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             guard let self else { return }
             self.webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 var req = URLRequest(url: downloadURL)
-                req.timeoutInterval = 120
+                req.timeoutInterval = 180
                 let matched = cookies.filter { c in
                     guard let host = downloadURL.host else { return false }
                     let dom = c.domain.hasPrefix(".") ? String(c.domain.dropFirst()) : c.domain
@@ -421,7 +844,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     private func detectPersistentSignIdentity(forAppPath appPath: String) -> String {
-        // 1. 优先沿用当前运行中 .app 的非 ad-hoc 证书 Authority，确保 macOS TCC 权限永久复用
         let p1 = Process()
         p1.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         p1.arguments = ["-dvv", appPath]
@@ -441,7 +863,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 }
             }
         }
-        // 2. 兜底扫描本机钥匙串中已配置的持久代码签名证书（优先 Link Local Code Signing）
         let p2 = Process()
         p2.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p2.arguments = ["find-identity", "-v", "-p", "codesigning"]
@@ -464,6 +885,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             if !fallback.isEmpty { return fallback }
         }
         return ""
+    }
+
+    // 由内向外使用持久证书重签全部内嵌辅助二进制与主 .app，保证 macOS TCC 权限不失效
+    private func resignAppBundleInsideOut(appURL: URL, signIdentity: String, bundleId: String) {
+        let fm = FileManager.default
+        let macosDir = appURL.appendingPathComponent("Contents/MacOS")
+        let mainExec = (NSDictionary(contentsOf: appURL.appendingPathComponent("Contents/Info.plist"))?["CFBundleExecutable"] as? String) ?? ""
+        if let files = try? fm.contentsOfDirectory(at: macosDir, includingPropertiesForKeys: nil) {
+            for f in files where f.lastPathComponent != mainExec {
+                let cs = Process()
+                cs.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+                cs.arguments = ["--force", "--sign", signIdentity, "--identifier", "\(bundleId).\(f.lastPathComponent)", f.path]
+                try? cs.run()
+                cs.waitUntilExit()
+            }
+        }
+        let outer = Process()
+        outer.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        outer.arguments = ["--force", "--sign", signIdentity, "--identifier", bundleId, appURL.path]
+        try? outer.run()
+        outer.waitUntilExit()
     }
 
     private func verifyAndInstallMacZip(zipURL: URL, expectedHash: String, targetBundlePath: String, targetVersion: String) {
@@ -499,15 +941,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                 throw NSError(domain: "LinkUpdate", code: 2, userInfo: [NSLocalizedDescriptionKey: "更新包内未找到 .app 应用包"])
             }
 
-            // 沿用本机持久代码签名证书 + 当前 Bundle ID 重签新包，避免 macOS TCC 权限跨版本失效
             let signIdentity = detectPersistentSignIdentity(forAppPath: targetBundlePath)
             let bundleId = Bundle.main.bundleIdentifier ?? "io.meshpilot.app"
             if !signIdentity.isEmpty {
-                let cs = Process()
-                cs.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-                cs.arguments = ["--force", "--deep", "--sign", signIdentity, "--identifier", bundleId, newAppURL.path]
-                try? cs.run()
-                cs.waitUntilExit()
+                resignAppBundleInsideOut(appURL: newAppURL, signIdentity: signIdentity, bundleId: bundleId)
             }
 
             let pid = ProcessInfo.processInfo.processIdentifier
@@ -524,8 +961,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             EXTRACT_DIR='\(escExtract)'
             BACKUP="${TARGET}.bak.${OLD_PID}"
             i=0
-            while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 60 ]; do
-              sleep 0.2
+            while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 80 ]; do
+              sleep 0.25
               i=$((i + 1))
             done
             rm -rf "$BACKUP"
@@ -536,7 +973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             fi
             rm -rf "$BACKUP" "$EXTRACT_DIR"
             /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-            /usr/bin/open -n "$TARGET"
+            /usr/bin/open -n "$TARGET" --args --wait-pid "$OLD_PID"
             rm -f "$0"
             """
             try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
@@ -672,23 +1109,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    @objc private func openPrivacySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
+    @objc private func requestAndOpenPrivacySettings() {
+        _ = CGRequestScreenCaptureAccess()
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        refreshPermissionStatus()
+        let urlStr = CGPreflightScreenCaptureAccess()
+            ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        if let url = URL(string: urlStr) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
-    @objc private func restartLocalNode() { runRestartScript() }
-
-    private func runRestartScript() {
-        guard !restartingNode, FileManager.default.fileExists(atPath: restartScript) else { return }
+    @objc private func restartLocalNode() {
+        guard !restartingNode, supervisor.isEnabled else { return }
         restartingNode = true
+        nodeStatusMenuItem.title = "本机节点：正在重启内嵌服务与隧道..."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-            proc.arguments = [self.restartScript]
-            try? proc.run()
-            proc.waitUntilExit()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            self.supervisor.restartAll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.restartingNode = false
                 self.probeLocalNode()
             }
@@ -703,44 +1144,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         panel.begin { resp in completionHandler(resp == .OK ? panel.urls : nil) }
     }
 
-    private func probeLocalNode(triggerAutoReconnect: Bool = false) {
-        let task = URLSession.shared.dataTask(with: localReadyURL) { [weak self] data, resp, err in
-            let httpOK = (resp as? HTTPURLResponse)?.statusCode == 200
-            var count = 0
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let sc = obj["serverCount"] as? Int { count = sc }
-            let tunnelUp = Self.isLaunchAgentRunning(self?.tunnelLabel ?? "")
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let healthy = (err == nil && httpOK && tunnelUp)
-                if err != nil || !httpOK {
-                    self.nodeStatusMenuItem.title = "本机节点：mcp-proxy 离线"
-                    self.statusItem.button?.title = "!"
-                } else if !tunnelUp {
-                    self.nodeStatusMenuItem.title = "本机节点：仅本地 (\(count) MCP · 隧道断开)"
-                    self.statusItem.button?.title = "!"
-                } else {
-                    self.nodeStatusMenuItem.title = "本机节点：在线 (\(count) MCP · 隧道正常)"
-                    self.statusItem.button?.title = ""
-                }
-                let shouldTry = triggerAutoReconnect || !self.startupAutoChecked || !healthy
-                self.startupAutoChecked = true
-                if !healthy && shouldTry && !self.restartingNode && Date().timeIntervalSince(self.lastAutoReconnect) >= 60 {
-                    self.lastAutoReconnect = Date()
-                    self.runRestartScript()
+    private func probeLocalNode() {
+        guard supervisor.isEnabled else {
+            nodeStatusMenuItem.title = "本机节点：仅控制端模式"
+            statusItem.button?.title = ""
+            return
+        }
+
+        let group = DispatchGroup()
+        var mcpOK = false
+        var mcpCount = 0
+        var rdpOK = false
+
+        group.enter()
+        URLSession.shared.dataTask(with: localReadyURL) { data, resp, err in
+            if err == nil && (resp as? HTTPURLResponse)?.statusCode == 200 {
+                mcpOK = true
+                if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let sc = obj["serverCount"] as? Int {
+                    mcpCount = sc
                 }
             }
-        }
-        task.resume()
-    }
+            group.leave()
+        }.resume()
 
-    private static func isLaunchAgentRunning(_ label: String) -> Bool {
-        guard !label.isEmpty else { return false }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["list", label]
-        p.standardOutput = Pipe()
-        p.standardError = Pipe()
-        do { try p.run(); p.waitUntilExit(); return p.terminationStatus == 0 } catch { return false }
+        group.enter()
+        URLSession.shared.dataTask(with: rdpHealthURL) { _, resp, err in
+            if err == nil && (resp as? HTTPURLResponse)?.statusCode == 200 {
+                rdpOK = true
+            }
+            group.leave()
+        }.resume()
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            let tunnelUp = self.supervisor.isTunnelRunning
+            let rdpText = rdpOK ? "远控" : "远控启动中"
+            if !mcpOK {
+                self.nodeStatusMenuItem.title = "本机节点：mcp-proxy 启动中/离线"
+                self.statusItem.button?.title = "!"
+            } else if !tunnelUp {
+                self.nodeStatusMenuItem.title = "本机节点：仅本地 (\(mcpCount) MCP · \(rdpText) · 隧道重连中)"
+                self.statusItem.button?.title = "!"
+            } else {
+                self.nodeStatusMenuItem.title = "本机节点：在线 (\(mcpCount) MCP · \(rdpText) · 隧道正常)"
+                self.statusItem.button?.title = ""
+            }
+        }
     }
 }
 
@@ -748,7 +1197,29 @@ private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
+// 启动前解析 --wait-pid 与 --background，保证自更新交接端口干净且开机可静默进菜单栏
+let cliArgs = CommandLine.arguments
+if let idx = cliArgs.firstIndex(of: "--wait-pid"), idx + 1 < cliArgs.count, let oldPid = Int32(cliArgs[idx + 1]), oldPid > 0 {
+    let deadline = Date().addingTimeInterval(12.0)
+    while Date() < deadline && kill(oldPid, 0) == 0 {
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+}
+let startInBackground = cliArgs.contains("--background")
+
+// 单实例防重复拉起：若已有同 BundleID 实例存活，直接激活旧窗口并退出，避免重复启动内嵌服务
+if let bid = Bundle.main.bundleIdentifier {
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+        .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    if let existing = others.first {
+        if !startInBackground {
+            existing.activate(options: [.activateIgnoringOtherApps])
+        }
+        exit(0)
+    }
+}
+
 let app = NSApplication.shared
-let delegate = AppDelegate()
+let delegate = AppDelegate(startInBackground: startInBackground)
 app.delegate = delegate
 app.run()

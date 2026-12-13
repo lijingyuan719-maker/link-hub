@@ -150,7 +150,7 @@ final class MeshPilotRdpMac {
                 if !CGPreflightScreenCaptureAccess() {
                     let denied = jsonResponse(403, [
                         "error": "permission_denied",
-                        "message": "MacBook Air 尚未授予「录屏与系统录音」权限。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选 LinkRDP 后重试。"
+                        "message": "MacBook Air 尚未授予「录屏与系统录音」权限。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」勾选 Link 后重试。"
                     ])
                     _ = writeHTTPResponse(fd: fd, status: denied.status, contentType: denied.contentType, body: denied.body, keepAlive: false)
                     return
@@ -450,7 +450,7 @@ final class MeshPilotRdpMac {
         if !hasAx {
             hintParts.append("尚未授予「辅助功能」权限（无法远程点击/输入）")
         }
-        let hint = hintParts.isEmpty ? "" : (hintParts.joined(separator: "；") + "。请在 Mac 上打开「系统设置 → 隐私与安全性」勾选 LinkRDP 并重新连接。")
+        let hint = hintParts.isEmpty ? "" : (hintParts.joined(separator: "；") + "。请在 Mac 上打开「系统设置 → 隐私与安全性」勾选 Link 并重新连接。")
 
         let mainId = CGMainDisplayID()
         let ids = listActiveDisplays()
@@ -508,7 +508,7 @@ final class MeshPilotRdpMac {
         if !CGPreflightScreenCaptureAccess() {
             return jsonResponse(403, [
                 "error": "permission_denied",
-                "message": "MacBook Air 尚未授予「屏幕录制」权限。请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 LinkRDP 后重试。"
+                "message": "MacBook Air 尚未授予「屏幕录制」权限。请在 Mac 上打开「系统设置 → 隐私与安全性 → 屏幕录制」勾选 Link 后重试。"
             ])
         }
 
@@ -751,7 +751,7 @@ final class MeshPilotRdpMac {
         if !AXIsProcessTrusted() {
             return jsonResponse(403, [
                 "error": "permission_denied",
-                "message": "MacBook Air 尚未授予「辅助功能」权限，无法响应远程键鼠。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 LinkRDP。"
+                "message": "MacBook Air 尚未授予「辅助功能」权限，无法响应远程键鼠。请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Link。"
             ])
         }
         guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
@@ -1609,7 +1609,7 @@ final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
                     let ms = Int(Date().timeIntervalSince(t0) * 1000)
                     await MainActor.run {
                         self.logMsg("sc_shareable_err elapsed_ms=\(ms) err=\(error)")
-                        self.statusLabel.stringValue = "若列表未自动出现 LinkRDP，请直接从右侧 Finder 把高亮的 LinkRDP 拖进列表即可。"
+                        self.statusLabel.stringValue = "若列表未自动出现 Link，请直接从右侧 Finder 把高亮的 Link 拖进列表即可。"
                         self.refreshStatus()
                     }
                 }
@@ -1620,8 +1620,8 @@ final class PermissionPromptAppDelegate: NSObject, NSApplicationDelegate {
     private func refreshStatus() {
         let s = CGPreflightScreenCaptureAccess()
         let a = AXIsProcessTrusted()
-        screenLabel.stringValue = s ? "1. 录屏与系统录音：✅ 已开启" : "1. 录屏与系统录音：⏳ 待开启（勾选 LinkRDP）"
-        axLabel.stringValue = a ? "2. 辅助功能：✅ 已开启" : "2. 辅助功能：⏳ 待开启（勾选 LinkRDP）"
+        screenLabel.stringValue = s ? "1. 录屏与系统录音：✅ 已开启" : "1. 录屏与系统录音：⏳ 待开启（勾选 Link）"
+        axLabel.stringValue = a ? "2. 辅助功能：✅ 已开启" : "2. 辅助功能：⏳ 待开启（勾选 Link）"
         if s && a {
             statusLabel.stringValue = "✅ 两项权限已全部就绪，3 秒后自动关闭此窗口。"
             timer?.invalidate()

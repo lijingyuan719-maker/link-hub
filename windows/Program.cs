@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -17,11 +18,11 @@ using Microsoft.Win32;
 
 namespace MeshPilot;
 
-// Link (link-hub) Windows 原生桌面端（单实例互斥 + High-DPI 记忆窗口 + WebView2 + 托盘守护 + 软件内一键自更新）
+// Link (link-hub) Windows 一体化原生桌面端：主界面 + 内嵌 mcp-proxy/MeshPilotRdp/meshpilot-p2p/SSH 隧道看门狗 + 作业树零残留回收 + 一键自更新
 internal static class Program
 {
-    public const string AppVersion = "1.0.2";
-    public const int AppBuild = 3;
+    public const string AppVersion = "1.1.0";
+    public const int AppBuild = 4;
 
     private const string MutexName = @"Local\MeshPilot_Win_SingleInstance_v1";
     private const string ActivateEventName = @"Local\MeshPilot_Win_Activate_v1";
@@ -29,10 +30,14 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        // 若由自更新脚本带 --wait-pid 重启，先等待旧实例彻底退出后再抢单实例互斥锁
-        for (int i = 0; i < args.Length - 1; i++)
+        bool startInBackground = false;
+        for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--wait-pid" && int.TryParse(args[i + 1], out int oldPid) && oldPid > 0)
+            if (string.Equals(args[i], "--background", StringComparison.OrdinalIgnoreCase))
+            {
+                startInBackground = true;
+            }
+            else if (args[i] == "--wait-pid" && i + 1 < args.Length && int.TryParse(args[i + 1], out int oldPid) && oldPid > 0)
             {
                 try
                 {
@@ -47,14 +52,570 @@ internal static class Program
         using var activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
         if (!createdNew)
         {
-            // 已有运行中实例：唤醒其主窗口并立刻退出，避免产生多个托盘图标
-            try { activateEvent.Set(); } catch { }
+            // 已有运行中实例：非静默拉起时唤醒主窗口并退出，避免重复启动内嵌服务
+            if (!startInBackground)
+            {
+                try { activateEvent.Set(); } catch { }
+            }
             return;
         }
 
         ApplicationConfiguration.Initialize();
-        using var form = new HubForm(activateEvent);
+        using var form = new HubForm(activateEvent, startInBackground);
         Application.Run(form);
+    }
+}
+
+// Windows Job Object 封装：启用 KILL_ON_JOB_CLOSE，确保主进程退出或自更新时连同子孙进程彻底释放文件锁
+internal sealed class ProcessJobGroup : IDisposable
+{
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private IntPtr _handle;
+    private readonly object _lock = new();
+
+    public ProcessJobGroup()
+    {
+        _handle = CreateJobObjectW(IntPtr.Zero, null);
+        if (_handle != IntPtr.Zero)
+        {
+            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            info.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+            SetInformationJobObject(_handle, JobObjectExtendedLimitInformation, ref info, (uint)Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>());
+        }
+    }
+
+    public void Assign(Process proc)
+    {
+        lock (_lock)
+        {
+            if (_handle == IntPtr.Zero) return;
+            try { AssignProcessToJobObject(_handle, proc.Handle); } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_handle != IntPtr.Zero)
+            {
+                CloseHandle(_handle);
+                _handle = IntPtr.Zero;
+            }
+        }
+    }
+}
+
+internal sealed class EmbeddedNodeConfig
+{
+    public bool Enabled { get; init; }
+    public string McpConfigPath { get; init; } = "";
+    public string McpProxyFallbackBin { get; init; } = "";
+    public string WorkingDir { get; init; } = "";
+    public string LogDir { get; init; } = "";
+    public int RdpPort { get; init; } = 18092;
+    public int P2pPort { get; init; } = 18094;
+    public string FfmpegPath { get; init; } = "";
+    public string SshTarget { get; init; } = "";
+    public string SshKeyPath { get; init; } = "";
+    public List<string> SshForwards { get; init; } = new();
+    public bool AutoInstallTools { get; init; } = true;
+    public string ToolsDir { get; init; } = "";
+
+    public static EmbeddedNodeConfig Load(string appDataDir)
+    {
+        var cfgPath = Environment.GetEnvironmentVariable("MESHPILOT_NODE_CONFIG");
+        if (string.IsNullOrWhiteSpace(cfgPath))
+        {
+            cfgPath = Path.Combine(appDataDir, "node.json");
+        }
+
+        JsonDocument? doc = null;
+        try
+        {
+            if (File.Exists(cfgPath))
+            {
+                doc = JsonDocument.Parse(File.ReadAllText(cfgPath, Encoding.UTF8));
+            }
+        }
+        catch { }
+
+        string ReadStr(string key, string? envKey, string fallback)
+        {
+            if (!string.IsNullOrEmpty(envKey))
+            {
+                var ev = Environment.GetEnvironmentVariable(envKey)?.Trim();
+                if (!string.IsNullOrEmpty(ev)) return ev;
+            }
+            if (doc != null && doc.RootElement.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.String)
+            {
+                var v = p.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(v)) return v;
+            }
+            return fallback;
+        }
+
+        int ReadInt(string key, int fallback)
+        {
+            if (doc != null && doc.RootElement.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out int v) && v > 0)
+            {
+                return v;
+            }
+            return fallback;
+        }
+
+        bool? ReadBool(string key)
+        {
+            if (doc != null && doc.RootElement.TryGetProperty(key, out var p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False))
+            {
+                return p.GetBoolean();
+            }
+            return null;
+        }
+
+        // 开源默认空节点参数（按需通过 node.json 启用被控节点模式）
+        const string defaultMcpConfig = "";
+        string defaultWorkDir = appDataDir;
+        string defaultLogDir = Path.Combine(appDataDir, "logs");
+        const string defaultFfmpeg = "";
+        const string defaultSshTarget = "";
+        const string defaultSshKey = "";
+        string[] defaultForwards = Array.Empty<string>();
+        string defaultToolsDir = Path.Combine(appDataDir, "local-tools");
+
+        var mcpCfg = ReadStr("mcpConfig", "MESHPILOT_MCP_CONFIG", defaultMcpConfig);
+        var mcpFallback = ReadStr("mcpProxyBin", null, "");
+        var workDir = ReadStr("workingDir", null, defaultWorkDir);
+        var logDir = ReadStr("logDir", null, defaultLogDir);
+        var rdpPort = ReadInt("rdpPort", 18092);
+        var p2pPort = ReadInt("p2pPort", 18094);
+        var ffmpegPath = ReadStr("ffmpegPath", "MESHPILOT_FFMPEG_PATH", defaultFfmpeg);
+        var sshTarget = ReadStr("sshTarget", "MESHPILOT_SSH_TARGET", defaultSshTarget);
+        var sshKey = ReadStr("sshKey", "MESHPILOT_SSH_KEY", defaultSshKey);
+        var toolsDir = ReadStr("toolsDir", null, defaultToolsDir);
+        var autoInstall = ReadBool("autoInstallTools") ?? true;
+
+        var forwards = new List<string>();
+        if (doc != null && doc.RootElement.TryGetProperty("sshForwards", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var s = item.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(s)) forwards.Add(s);
+                }
+            }
+        }
+        if (forwards.Count == 0)
+        {
+            forwards.AddRange(defaultForwards);
+        }
+
+        var explicitEnabled = ReadBool("enabled");
+        bool hasCfg = !string.IsNullOrWhiteSpace(mcpCfg) && File.Exists(mcpCfg);
+        bool enabled = (explicitEnabled ?? hasCfg) && hasCfg;
+
+        doc?.Dispose();
+        return new EmbeddedNodeConfig
+        {
+            Enabled = enabled,
+            McpConfigPath = mcpCfg,
+            McpProxyFallbackBin = mcpFallback,
+            WorkingDir = string.IsNullOrWhiteSpace(workDir) ? appDataDir : workDir,
+            LogDir = string.IsNullOrWhiteSpace(logDir) ? Path.Combine(appDataDir, "logs") : logDir,
+            RdpPort = rdpPort,
+            P2pPort = p2pPort,
+            FfmpegPath = ffmpegPath,
+            SshTarget = sshTarget,
+            SshKeyPath = sshKey,
+            SshForwards = forwards,
+            AutoInstallTools = autoInstall,
+            ToolsDir = toolsDir,
+        };
+    }
+}
+
+// 内嵌本机节点服务看门狗：在单一进程内托管 mcp-proxy.exe、MeshPilotRdp.exe、meshpilot-p2p.exe 与统一多端口 SSH 反向隧道
+internal sealed class EmbeddedNodeSupervisor : IDisposable
+{
+    public EmbeddedNodeConfig Config { get; }
+    private readonly object _lock = new();
+    private readonly Dictionary<string, Process> _procs = new();
+    private ProcessJobGroup? _job;
+    private CancellationTokenSource? _cts;
+
+    public EmbeddedNodeSupervisor(EmbeddedNodeConfig config)
+    {
+        Config = config;
+        try { Directory.CreateDirectory(Config.LogDir); } catch { }
+    }
+
+    public bool IsEnabled => Config.Enabled;
+
+    public bool IsTunnelRunning
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _procs.TryGetValue("ssh-tunnel", out var p) && !p.HasExited;
+            }
+        }
+    }
+
+    private string? ResolveServiceExe(string exeName, string? fallbackPath = null)
+    {
+        var bundled = Path.Combine(AppContext.BaseDirectory, "services", exeName);
+        if (File.Exists(bundled)) return bundled;
+        var rootSame = Path.Combine(AppContext.BaseDirectory, exeName);
+        if (File.Exists(rootSame)) return rootSame;
+        if (!string.IsNullOrWhiteSpace(fallbackPath) && File.Exists(fallbackPath)) return fallbackPath;
+        return null;
+    }
+
+    public void Start()
+    {
+        if (!Config.Enabled) return;
+        CancellationToken token;
+        lock (_lock)
+        {
+            if (_cts != null) return;
+            _job = new ProcessJobGroup();
+            _cts = new CancellationTokenSource();
+            token = _cts.Token;
+        }
+
+        _ = Task.Run(() =>
+        {
+            EnsureLocalToolsIfNeeded(token);
+            if (token.IsCancellationRequested) return;
+            LaunchAllLoops(token);
+        }, token);
+    }
+
+    public void RestartTunnel()
+    {
+        if (!Config.Enabled) return;
+        Process? p;
+        lock (_lock)
+        {
+            _procs.TryGetValue("ssh-tunnel", out p);
+        }
+        if (p != null)
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        }
+    }
+
+    public async Task RestartAllAsync()
+    {
+        if (!Config.Enabled) return;
+        StopAll();
+        await Task.Delay(500);
+        Start();
+    }
+
+    public void StopAll()
+    {
+        CancellationTokenSource? oldCts;
+        ProcessJobGroup? oldJob;
+        List<Process> active;
+        lock (_lock)
+        {
+            oldCts = _cts;
+            _cts = null;
+            oldJob = _job;
+            _job = null;
+            active = new List<Process>(_procs.Values);
+            _procs.Clear();
+        }
+        try { oldCts?.Cancel(); } catch { }
+        foreach (var p in active)
+        {
+            try { if (!p.HasExited) p.Kill(entireProcessTree: true); } catch { }
+        }
+        // 关闭 Job Object 句柄：由 Windows 内核立刻清理全部关联子进程与孙进程
+        try { oldJob?.Dispose(); } catch { }
+        try { oldCts?.Dispose(); } catch { }
+    }
+
+    public void Dispose() => StopAll();
+
+    private void LaunchAllLoops(CancellationToken token)
+    {
+        // 1. 内嵌 mcp-proxy.exe（聚合 desktop-commander / agent-desktop / chrome-devtools）
+        var mcpExe = ResolveServiceExe("mcp-proxy.exe", Config.McpProxyFallbackBin);
+        if (!string.IsNullOrEmpty(mcpExe))
+        {
+            StartServiceLoop(
+                name: "mcp-proxy",
+                exePath: mcpExe,
+                args: new[] { "-config", Config.McpConfigPath },
+                workingDir: Config.WorkingDir,
+                extraEnv: null,
+                retrySeconds: 3,
+                token: token
+            );
+        }
+
+        // 2. 内嵌远程桌面代理 MeshPilotRdp.exe
+        var rdpExe = ResolveServiceExe("MeshPilotRdp.exe");
+        if (!string.IsNullOrEmpty(rdpExe))
+        {
+            var rdpEnv = new Dictionary<string, string>
+            {
+                ["MESHPILOT_MCP_CONFIG"] = Config.McpConfigPath,
+                ["MESHPILOT_RDP_PORT"] = Config.RdpPort.ToString(),
+            };
+            if (!string.IsNullOrWhiteSpace(Config.FfmpegPath))
+            {
+                rdpEnv["MESHPILOT_FFMPEG_PATH"] = Config.FfmpegPath;
+            }
+            StartServiceLoop(
+                name: "rdp-agent",
+                exePath: rdpExe,
+                args: Array.Empty<string>(),
+                workingDir: Path.GetDirectoryName(rdpExe) ?? Config.WorkingDir,
+                extraEnv: rdpEnv,
+                retrySeconds: 3,
+                token: token
+            );
+        }
+
+        // 3. 内嵌远程桌面 P2P 加速服务 meshpilot-p2p.exe
+        var p2pExe = ResolveServiceExe("meshpilot-p2p.exe");
+        if (!string.IsNullOrEmpty(p2pExe))
+        {
+            var p2pEnv = new Dictionary<string, string>
+            {
+                ["MESHPILOT_MCP_CONFIG"] = Config.McpConfigPath,
+                ["MESHPILOT_P2P_PORT"] = Config.P2pPort.ToString(),
+                ["MESHPILOT_RDP_BASE"] = $"http://127.0.0.1:{Config.RdpPort}",
+            };
+            StartServiceLoop(
+                name: "rdp-p2p",
+                exePath: p2pExe,
+                args: Array.Empty<string>(),
+                workingDir: Path.GetDirectoryName(p2pExe) ?? Config.WorkingDir,
+                extraEnv: p2pEnv,
+                retrySeconds: 5,
+                token: token
+            );
+        }
+
+        // 4. 统一单连接 SSH 多端口反向隧道（一条连接同时转发 MCP 与远控端口）
+        var sshExe = @"C:\WINDOWS\System32\OpenSSH\ssh.exe";
+        if (!File.Exists(sshExe)) sshExe = "ssh.exe";
+        if (!string.IsNullOrWhiteSpace(Config.SshTarget) &&
+            !string.IsNullOrWhiteSpace(Config.SshKeyPath) &&
+            File.Exists(Config.SshKeyPath) &&
+            Config.SshForwards.Count > 0)
+        {
+            var sshArgs = new List<string>
+            {
+                "-i", Config.SshKeyPath,
+                "-N", "-T",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ConnectionAttempts=3",
+                "-o", "ConnectTimeout=10",
+            };
+            foreach (var fwd in Config.SshForwards)
+            {
+                sshArgs.Add("-R");
+                sshArgs.Add(fwd);
+            }
+            sshArgs.Add(Config.SshTarget);
+            StartServiceLoop(
+                name: "ssh-tunnel",
+                exePath: sshExe,
+                args: sshArgs,
+                workingDir: Config.WorkingDir,
+                extraEnv: null,
+                retrySeconds: 5,
+                token: token
+            );
+        }
+    }
+
+    private void StartServiceLoop(
+        string name,
+        string exePath,
+        IEnumerable<string> args,
+        string workingDir,
+        Dictionary<string, string>? extraEnv,
+        int retrySeconds,
+        CancellationToken token)
+    {
+        _ = Task.Run(async () =>
+        {
+            var argList = new List<string>(args);
+            var logPath = Path.Combine(Config.LogDir, $"link-{name}.log");
+
+            while (!token.IsCancellationRequested)
+            {
+                Process? proc = null;
+                StreamWriter? logWriter = null;
+                try
+                {
+                    if (File.Exists(logPath) && new FileInfo(logPath).Length > 10 * 1024 * 1024)
+                    {
+                        try { File.WriteAllText(logPath, ""); } catch { }
+                    }
+                    logWriter = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8) { AutoFlush = true };
+
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = exePath,
+                        WorkingDirectory = Directory.Exists(workingDir) ? workingDir : AppContext.BaseDirectory,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
+                    foreach (var a in argList) psi.ArgumentList.Add(a);
+                    if (extraEnv != null)
+                    {
+                        foreach (var kv in extraEnv) psi.Environment[kv.Key] = kv.Value;
+                    }
+
+                    proc = new Process { StartInfo = psi };
+                    var writerRef = logWriter;
+                    proc.OutputDataReceived += (_, e) => { if (e.Data != null) { try { writerRef.WriteLine(e.Data); } catch { } } };
+                    proc.ErrorDataReceived += (_, e) => { if (e.Data != null) { try { writerRef.WriteLine(e.Data); } catch { } } };
+
+                    if (proc.Start())
+                    {
+                        lock (_lock)
+                        {
+                            if (token.IsCancellationRequested || _job == null)
+                            {
+                                try { proc.Kill(entireProcessTree: true); } catch { }
+                                return;
+                            }
+                            _job.Assign(proc);
+                            _procs[name] = proc;
+                        }
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+                        await proc.WaitForExitAsync(token);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    try { logWriter?.WriteLine($"[{DateTime.Now:HH:mm:ss}] [{name}] 启动异常: {ex.Message}"); } catch { }
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        if (proc != null && _procs.TryGetValue(name, out var cur) && ReferenceEquals(cur, proc))
+                        {
+                            _procs.Remove(name);
+                        }
+                    }
+                    try { proc?.Dispose(); } catch { }
+                    try { logWriter?.Dispose(); } catch { }
+                }
+
+                if (token.IsCancellationRequested) break;
+                try { await Task.Delay(TimeSpan.FromSeconds(retrySeconds), token); } catch { break; }
+            }
+        }, token);
+    }
+
+    // 面向新安装机器：若配置开启自动装插件且 Node MCP 工具包缺失，自动拉起一次 npm install
+    private void EnsureLocalToolsIfNeeded(CancellationToken token)
+    {
+        if (!Config.AutoInstallTools || string.IsNullOrWhiteSpace(Config.ToolsDir)) return;
+        var marker = Path.Combine(Config.ToolsDir, "node_modules", "@wonderwhy-er", "desktop-commander", "package.json");
+        if (File.Exists(marker)) return;
+
+        var npmCmd = @"C:\Program Files\nodejs\npm.cmd";
+        if (!File.Exists(npmCmd)) npmCmd = "npm.cmd";
+        try
+        {
+            Directory.CreateDirectory(Config.ToolsDir);
+            var pkgJson = Path.Combine(Config.ToolsDir, "package.json");
+            if (!File.Exists(pkgJson))
+            {
+                File.WriteAllText(pkgJson, "{\"name\":\"link-local-tools\",\"version\":\"1.0.0\",\"private\":true}\n", Encoding.UTF8);
+            }
+            using var p = Process.Start(new ProcessStartInfo
+            {
+                FileName = npmCmd,
+                Arguments = "install --no-audit --no-fund @wonderwhy-er/desktop-commander chrome-devtools-mcp",
+                WorkingDirectory = Config.ToolsDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            if (p != null)
+            {
+                p.WaitForExitAsync(token).GetAwaiter().GetResult();
+            }
+        }
+        catch { }
     }
 }
 
@@ -73,12 +634,12 @@ internal sealed class HubForm : Form
     private readonly string _hubUrl;
     private readonly string _loginUrl;
     private readonly string _hubPassword;
-    private readonly string _restartScript;
-    private readonly string _tunnelPidFile;
     private const string LocalReadyUrl = "http://127.0.0.1:18080/_readyz";
+    private readonly string _rdpHealthUrl;
 
     private readonly EventWaitHandle _activateEvent;
     private readonly ManualResetEventSlim _stopWaitEvent = new(false);
+    private readonly EmbeddedNodeSupervisor _supervisor;
     private WebView2 _webView = new();
     private readonly NotifyIcon _trayIcon = new();
     private readonly ToolStripMenuItem _nodeStatusItem = new("本机节点：检测中...") { Enabled = false };
@@ -86,12 +647,13 @@ internal sealed class HubForm : Form
     private readonly System.Windows.Forms.Timer _probeTimer = new() { Interval = 10000 };
     private readonly System.Windows.Forms.Timer _saveBoundsTimer = new() { Interval = 400 };
 
+    private bool _allowVisible;
+    private bool _webViewStarted;
     private bool _reallyExit;
     private bool _webFallbackDone;
     private bool _windowReady;
     private bool _wasMaximized;
     private bool _isDarkTheme;
-    private bool _startupAutoChecked;
     private volatile bool _restartingNode;
     private volatile bool _updatingApp;
     private bool _recoveringWebView;
@@ -105,6 +667,17 @@ internal sealed class HubForm : Form
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+    protected override void SetVisibleCore(bool value)
+    {
+        if (!_allowVisible && value)
+        {
+            if (!IsHandleCreated) CreateHandle();
+            base.SetVisibleCore(false);
+            return;
+        }
+        base.SetVisibleCore(value);
+    }
+
     private void ApplyTitleBarTheme(bool dark)
     {
         _isDarkTheme = dark;
@@ -116,7 +689,6 @@ internal sealed class HubForm : Form
         }
         if (!IsHandleCreated) return;
         int val = dark ? 1 : 0;
-        // DWMWA_USE_IMMERSIVE_DARK_MODE (Windows 11 / 10 20H1+)
         _ = DwmSetWindowAttribute(Handle, 20, ref val, Marshal.SizeOf<int>());
     }
 
@@ -158,9 +730,10 @@ internal sealed class HubForm : Form
         return fallback;
     }
 
-    public HubForm(EventWaitHandle activateEvent)
+    public HubForm(EventWaitHandle activateEvent, bool startInBackground)
     {
         _activateEvent = activateEvent;
+        _allowVisible = !startInBackground;
         Directory.CreateDirectory(AppDataDir);
 
         var rawUrl = Environment.GetEnvironmentVariable("MESHPILOT_URL");
@@ -168,8 +741,10 @@ internal sealed class HubForm : Form
         _hubUrl = rawUrl.EndsWith('/') ? rawUrl : rawUrl + "/";
         _loginUrl = _hubUrl + "hub/api/auth/login";
         _hubPassword = Environment.GetEnvironmentVariable("MESHPILOT_PASSWORD") ?? ReadConfigValue("password", "");
-        _restartScript = Environment.GetEnvironmentVariable("MESHPILOT_RESTART_SCRIPT") ?? ReadConfigValue("restartScript", "");
-        _tunnelPidFile = Environment.GetEnvironmentVariable("MESHPILOT_TUNNEL_PID_FILE") ?? ReadConfigValue("tunnelPidFile", "");
+
+        _supervisor = new EmbeddedNodeSupervisor(EmbeddedNodeConfig.Load(AppDataDir));
+        _rdpHealthUrl = $"http://127.0.0.1:{_supervisor.Config.RdpPort}/_health";
+        _supervisor.Start();
 
         Text = "Link";
         MinimumSize = new Size(760, 540);
@@ -215,7 +790,11 @@ internal sealed class HubForm : Form
         {
             _windowReady = true;
             SaveWindowBounds();
-            await InitWebViewAsync();
+            if (!_webViewStarted)
+            {
+                _webViewStarted = true;
+                await InitWebViewAsync();
+            }
         };
 
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -333,7 +912,8 @@ internal sealed class HubForm : Form
         _ = Task.Run(async () =>
         {
             await Task.Delay(3000);
-            await TryAutoReconnectAsync("sleep-resume");
+            _supervisor.RestartTunnel();
+            await ProbeLocalNodeAsync();
         });
     }
 
@@ -366,12 +946,12 @@ internal sealed class HubForm : Form
                 _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__linkCheckClientUpdate && window.__linkCheckClientUpdate(true);");
             }
         });
-        menu.Items.Add("重启本机节点与隧道", null, (_, _) => _ = RestartLocalNodeAsync(silent: false));
+        menu.Items.Add("重启本机节点与隧道", null, (_, _) => _ = RestartLocalNodeAsync());
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出 Link", null, (_, _) => ExitApp());
+        menu.Items.Add("退出 Link（停止本机节点）", null, (_, _) => ExitApp());
 
         _trayIcon.Icon = Icon ?? SystemIcons.Application;
-        _trayIcon.Text = "Link · Windows 节点";
+        _trayIcon.Text = "Link · Windows 一体化节点";
         _trayIcon.ContextMenuStrip = menu;
         _trayIcon.MouseClick += (_, e) =>
         {
@@ -385,6 +965,7 @@ internal sealed class HubForm : Form
     {
         _reallyExit = true;
         SaveWindowBounds();
+        _supervisor.StopAll();
         _trayIcon.Visible = false;
         Application.Exit();
     }
@@ -399,7 +980,7 @@ internal sealed class HubForm : Form
             await _webView.EnsureCoreWebView2Async(env);
             _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-            _webView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
+            _webView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.1";
             _webView.CoreWebView2.ProcessFailed += (_, args) =>
             {
                 if (IsDisposed || _reallyExit) return;
@@ -417,7 +998,7 @@ internal sealed class HubForm : Form
                 }
             };
             await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                $"window.__LINK_NATIVE_APP__ = {{ platform: 'windows', version: '{Program.AppVersion}', build: {Program.AppBuild}, supportsSelfUpdate: true }};"
+                $"window.__LINK_NATIVE_APP__ = {{ platform: 'windows', version: '{Program.AppVersion}', build: {Program.AppBuild}, supportsSelfUpdate: true, unifiedNode: true }};"
             );
             _webView.CoreWebView2.WebMessageReceived += (_, e) =>
             {
@@ -430,7 +1011,11 @@ internal sealed class HubForm : Form
                 }
                 else if (msg == "reconnect-node")
                 {
-                    _ = Task.Run(() => TryAutoReconnectAsync("web-request", forceRestart: true));
+                    if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds >= 15)
+                    {
+                        _lastAutoReconnectUtc = DateTime.UtcNow;
+                        _ = RestartLocalNodeAsync();
+                    }
                 }
                 else if (msg != null && msg.StartsWith("update:start:", StringComparison.Ordinal))
                 {
@@ -499,7 +1084,6 @@ internal sealed class HubForm : Form
         }
     }
 
-    // WebView2 主进程异常退出时自动重建容器，防止长时间挂机白屏
     private async Task RecoverWebViewAfterBrowserCrashAsync()
     {
         if (_recoveringWebView || IsDisposed || _reallyExit) return;
@@ -557,7 +1141,7 @@ internal sealed class HubForm : Form
         catch { }
     }
 
-    // Windows 原生一键自更新：携带 WebView2 Cookie 流式下载 ZIP -> 校验 SHA-256 -> 解压 -> 后台脚本等待退出后覆盖目录并重启
+    // Windows 一体化自更新：流式下载 ZIP -> 校验 SHA-256 -> 解压 -> 停止内嵌作业树释放全部文件锁 -> 覆盖目录并重启
     private async Task StartNativeUpdateAsync(string jsonPayload)
     {
         if (_updatingApp) return;
@@ -681,7 +1265,6 @@ internal sealed class HubForm : Form
             var stagedExe = Path.Combine(stageDir, exeName);
             if (!File.Exists(stagedExe))
             {
-                // 兼容 ZIP 内多包一层子目录的情况
                 var subDirs = Directory.GetDirectories(stageDir);
                 if (subDirs.Length == 1 && File.Exists(Path.Combine(subDirs[0], exeName)))
                 {
@@ -706,9 +1289,9 @@ for ($i = 0; $i -lt 80; $i++) {{
     if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 250
 }}
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 500
 $copied = $false
-for ($try = 0; $try -lt 20; $try++) {{
+for ($try = 0; $try -lt 25; $try++) {{
     try {{
         Copy-Item -Path '{escStage}\*' -Destination '{escInstall}' -Recurse -Force
         $copied = $true
@@ -760,7 +1343,6 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
         return fallback;
     }
 
-    // 拆出原生独立窗口（对话或远控标签页均可拖出，复用同一 WebView2 登录 Cookie，绝不弹外部浏览器）
     private async void OpenDetachedRdpWindow(Uri uri, CoreWebView2Environment env)
     {
         bool isChat = uri.Query.Contains("mode=chat", StringComparison.OrdinalIgnoreCase);
@@ -820,8 +1402,7 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
             await childView.EnsureCoreWebView2Async(env);
             childView.CoreWebView2.Settings.IsStatusBarEnabled = false;
             childView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
-            childView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.0";
-            // 同步主窗口 Cookie 到独立窗口，避免重复登录
+            childView.CoreWebView2.Settings.UserAgent += " LinkWindows/1.1";
             bool hasSessionCookie = false;
             try
             {
@@ -919,7 +1500,6 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 
-    // 启动时若配置了口令则自动换取 30 天 HttpOnly Cookie 并写入 WebView2 CookieStore
     private async Task AutoLoginCookieAsync(CoreWebView2CookieManager? targetMgr = null)
     {
         if (string.IsNullOrEmpty(_hubPassword)) return;
@@ -946,12 +1526,7 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
                     continue;
                 }
                 var val = firstPart.Substring(prefix.Length);
-                var cookie = mgr.CreateCookie(
-                    "agenthub_session",
-                    val,
-                    host,
-                    "/"
-                );
+                var cookie = mgr.CreateCookie("agenthub_session", val, host, "/");
                 cookie.IsHttpOnly = true;
                 cookie.IsSecure = true;
                 cookie.SameSite = CoreWebView2CookieSameSiteKind.Lax;
@@ -959,14 +1534,12 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
                 mgr.AddOrUpdateCookie(cookie);
             }
         }
-        catch
-        {
-            // 网络离线时不阻塞页面打开，由工作台提示当前连接状态
-        }
+        catch { }
     }
 
     private void ShowMainWindow()
     {
+        _allowVisible = true;
         if (!Visible)
         {
             Show();
@@ -1002,100 +1575,24 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
         _probeTimer.Stop();
         _saveBoundsTimer.Stop();
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        _supervisor.Dispose();
         _stopWaitEvent.Set();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
     }
 
-    private bool IsTunnelAlive()
+    private async Task RestartLocalNodeAsync()
     {
-        if (string.IsNullOrEmpty(_tunnelPidFile)) return true;
-        try
-        {
-            if (!File.Exists(_tunnelPidFile)) return false;
-            var raw = File.ReadAllText(_tunnelPidFile).Trim();
-            if (!int.TryParse(raw, out int pid) || pid <= 0) return false;
-            using var proc = Process.GetProcessById(pid);
-            return !proc.HasExited && proc.ProcessName.Contains("ssh", StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private async Task<(bool mcpOk, int count, bool tunnelOk)> CheckHealthOnceAsync()
-    {
-        bool tunnelOk = IsTunnelAlive();
-        try
-        {
-            using var resp = await _http.GetAsync(LocalReadyUrl);
-            var txt = await resp.Content.ReadAsStringAsync();
-            int count = 0;
-            if (!string.IsNullOrWhiteSpace(txt))
-            {
-                using var doc = JsonDocument.Parse(txt);
-                if (doc.RootElement.TryGetProperty("serverCount", out var sc))
-                {
-                    count = sc.GetInt32();
-                }
-            }
-            return (resp.IsSuccessStatusCode, count, tunnelOk);
-        }
-        catch
-        {
-            return (false, 0, tunnelOk);
-        }
-    }
-
-    private async Task TryAutoReconnectAsync(string reason, bool forceRestart = false)
-    {
-        if (_restartingNode || string.IsNullOrEmpty(_restartScript)) return;
-        int cooldownSec = forceRestart ? 20 : 60;
-        if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds < cooldownSec) return;
-        if (!forceRestart)
-        {
-            var (mcpOk, _, tunnelOk) = await CheckHealthOnceAsync();
-            if (mcpOk && tunnelOk) return;
-        }
-
-        _lastAutoReconnectUtc = DateTime.UtcNow;
+        if (_restartingNode || !_supervisor.IsEnabled) return;
+        _restartingNode = true;
         if (IsHandleCreated && !IsDisposed)
         {
-            BeginInvoke(() => _nodeStatusItem.Text = $"本机节点：检测到离线({reason})，正在自动重连...");
+            BeginInvoke(() => _nodeStatusItem.Text = "本机节点：正在重启内嵌服务与隧道...");
         }
-        await RestartLocalNodeAsync(silent: true);
-    }
-
-    private async Task RestartLocalNodeAsync(bool silent)
-    {
-        if (_restartingNode) return;
-        if (string.IsNullOrEmpty(_restartScript) || !File.Exists(_restartScript))
-        {
-            if (!silent)
-            {
-                MessageBox.Show("请在 config.json 中配置 restartScript 路径", "Link", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            return;
-        }
-        _restartingNode = true;
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{_restartScript}\"",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            });
-            if (proc != null)
-            {
-                await proc.WaitForExitAsync();
-            }
-        }
-        catch
-        {
-            // 探测定时任务会如实反映节点状态
+            await _supervisor.RestartAllAsync();
+            await Task.Delay(1500);
         }
         finally
         {
@@ -1106,37 +1603,60 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
 
     private async Task ProbeLocalNodeAsync()
     {
-        var (mcpOk, count, tunnelOk) = await CheckHealthOnceAsync();
+        if (!_supervisor.IsEnabled)
+        {
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke(() => _nodeStatusItem.Text = "本机节点：仅控制端模式");
+            }
+            return;
+        }
+
+        bool mcpOk = false;
+        int count = 0;
+        bool rdpOk = false;
+        try
+        {
+            using var resp = await _http.GetAsync(LocalReadyUrl);
+            var txt = await resp.Content.ReadAsStringAsync();
+            if (resp.IsSuccessStatusCode && !string.IsNullOrWhiteSpace(txt))
+            {
+                mcpOk = true;
+                using var doc = JsonDocument.Parse(txt);
+                if (doc.RootElement.TryGetProperty("serverCount", out var sc))
+                {
+                    count = sc.GetInt32();
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var resp = await _http.GetAsync(_rdpHealthUrl);
+            rdpOk = resp.IsSuccessStatusCode;
+        }
+        catch { }
+
+        bool tunnelOk = _supervisor.IsTunnelRunning;
+        string rdpText = rdpOk ? "远控" : "远控启动中";
         string status;
         if (!mcpOk)
         {
-            status = "本机节点：mcp-proxy 离线";
+            status = "本机节点：mcp-proxy 启动中/离线";
         }
         else if (!tunnelOk)
         {
-            status = $"本机节点：仅本地 ({count} MCP · 隧道断开)";
+            status = $"本机节点：仅本地 ({count} MCP · {rdpText} · 隧道重连中)";
         }
         else
         {
-            status = $"本机节点：在线 ({count} MCP · 隧道正常)";
+            status = $"本机节点：在线 ({count} MCP · {rdpText} · 隧道正常)";
         }
 
         if (IsHandleCreated && !IsDisposed)
         {
             BeginInvoke(() => _nodeStatusItem.Text = status);
-        }
-
-        if (!_startupAutoChecked)
-        {
-            _startupAutoChecked = true;
-            if (!mcpOk || !tunnelOk)
-            {
-                _ = TryAutoReconnectAsync("startup");
-            }
-        }
-        else if (!mcpOk || !tunnelOk)
-        {
-            _ = TryAutoReconnectAsync("periodic-probe");
         }
     }
 }
