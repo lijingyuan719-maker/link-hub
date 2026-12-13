@@ -130,7 +130,10 @@
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
         </button>
 
-        <div id="mobile-topbar-title" class="topbar-title">Link</div>
+        <button type="button" class="topbar-title" id="chat-index-btn" aria-haspopup="dialog" aria-label="打开对话目录" disabled>
+          <span id="mobile-topbar-title">Link</span>
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
 
         <div id="topbar-live-pill" class="topbar-live-pill hidden" title="当前对话正在云端运行">
           <span class="live-bars mini" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -139,23 +142,46 @@
         </div>
         <button id="browser-dock-btn" class="icon-btn browser-dock-btn" type="button" aria-label="浏览器调试悬浮窗" title="打开可堆叠浏览器调试悬浮窗（共享桌面 Chrome 登录态与 Cookie）">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>
+          <span class="desktop-only">浏览器</span>
           <span id="browser-dock-badge" class="browser-dock-badge hidden">0</span>
         </button>
-        <button id="rdp-open-btn" class="icon-btn rdp-open-btn" type="button" aria-label="远程桌面控制" title="远程桌面控制当前电脑">
-          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-        </button>
+        <div class="rdp-entry">
+          <button id="rdp-open-btn" class="icon-btn rdp-open-btn" type="button" aria-label="远程桌面控制" title="远程桌面控制当前电脑">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span id="rdp-target-label" class="desktop-only">远控</span>
+          </button>
+          <button id="rdp-target-select" type="button" class="icon-btn desktop-only" aria-label="选择远控电脑" title="选择远控电脑，不改变当前对话的工作设备">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
         <button id="mobile-new-chat-btn" class="icon-btn mobile-only" type="button" aria-label="开启新对话" title="开启新对话">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         <div id="topbar-stream-bar" class="topbar-stream-bar" aria-hidden="true"></div>
       </header>
 
+      <div id="rdp-return-bar" class="rdp-return-bar hidden">
+        <button id="rdp-return-btn" type="button"></button>
+        <button id="rdp-return-close" type="button">断开</button>
+      </div>
       <!-- 离线或版本更新轻提示条 -->
       <div id="banner-notice" class="banner-notice hidden"></div>
       <div id="update-notice" class="update-notice hidden">
-        <span>发现新版界面，草稿已保留</span>
+        <span>有新版本，刷新前请处理未发送的草稿</span>
         <button id="update-reload-btn" class="update-reload-btn" type="button">立即更新</button>
       </div>
+
+      <dialog id="chat-index" aria-labelledby="chat-index-label">
+        <div class="chat-index-header">
+          <strong id="chat-index-label">对话目录</strong>
+          <button id="chat-index-latest" type="button">回到最新</button>
+          <button id="chat-index-close" class="icon-btn" type="button" aria-label="关闭对话目录">✕</button>
+        </div>
+        <input type="search" id="chat-index-search" placeholder="查找已加载的提问和回复" aria-label="查找已加载的提问和回复" autocomplete="off" />
+        <div id="chat-index-summary" aria-live="polite"></div>
+        <div id="chat-index-list"></div>
+        <button id="chat-index-more" type="button">加载更早的记录</button>
+      </dialog>
 
       <!-- 对话滚动区域 -->
       <section id="chat-scroll" class="chat-scroll">
@@ -168,14 +194,14 @@
         <div id="messages-wrap" class="messages-wrap"></div>
       </section>
 
-      <!-- 回到底部悬浮按钮（用 .visible 平滑过渡显隐） -->
-      <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" title="回到底部" aria-hidden="true">
-        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
-        <span>回到底部</span>
-      </button>
-
-      <!-- 底部双层精致输入卡 -->
       <footer class="composer-area">
+        <!-- 按钮跟随输入区上沿，不遮挡多行文字和附件。 -->
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" type="button" title="回到底部" aria-hidden="true">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M19 12l-7 7-7-7"/></svg>
+          <span>回到底部</span>
+        </button>
+
+        <!-- 底部双层精致输入卡 -->
         <div id="mobile-context-slot" class="mobile-context-slot mobile-only"></div>
         <div id="attachment-bar" class="attachment-bar hidden"></div>
         <div class="composer-box">
@@ -521,6 +547,8 @@
     </button>
 
     <!-- 顶部悬浮毛玻璃控制栏 -->
+    <div id="rdp-menu-dismiss" aria-hidden="true"></div>
+    <button id="rdp-exit-fullscreen" type="button" class="rdp-btn">退出全屏</button>
     <div id="rdp-hud-top" class="rdp-hud-top">
       <div class="rdp-glass-pill rdp-top-pill">
         <button id="rdp-device-btn" class="rdp-pill-trigger" type="button" title="切换远程设备、编码与显示器">
@@ -543,6 +571,7 @@
 
         <span class="rdp-divider rdp-hide-xs"></span>
 
+        <button id="rdp-chat-btn" type="button" class="rdp-icon-btn" aria-label="暂停远控，返回对话">回对话</button>
         <button id="rdp-more-mobile" type="button" class="rdp-icon-btn" aria-label="更多远控操作" aria-expanded="false">•••</button>
         <div class="rdp-icon-group">
           <button id="rdp-audio-btn" class="rdp-icon-btn" type="button" title="开启/静音远端电脑声音回传" aria-label="远端音频">
@@ -693,7 +722,8 @@
         </div>
         <span class="rdp-divider"></span>
         <button id="rdp-right-click-btn" class="rdp-key-btn" type="button" title="触发右键">右键</button>
-        <button id="rdp-kbd-toggle-btn" class="rdp-key-btn rdp-key-primary" type="button" title="打开中英文输入框">输中文</button>
+        <button id="rdp-zoom-btn" class="rdp-key-btn" type="button" title="放大画面，可单指平移、双指缩放">放大</button>
+        <button id="rdp-kbd-toggle-btn" class="rdp-key-btn rdp-key-primary" type="button" title="打开中英文输入框">输入</button>
         <button id="rdp-vkbd-toggle-btn" class="rdp-key-btn" type="button" title="展开完整虚拟键盘与系统指令">⌨ 键盘</button>
         <div id="rdp-quick-keys" class="rdp-quick-keys"></div>
       </div>

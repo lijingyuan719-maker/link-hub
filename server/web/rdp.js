@@ -6,7 +6,6 @@
   if (!overlay) return;
 
   // ==================== DOM 引用 ====================
-  const openBtn = $("rdp-open-btn");
   const closeBtn = $("rdp-close-btn");
   const deviceBtn = $("rdp-device-btn");
   const deviceLabel = $("rdp-device-label");
@@ -945,6 +944,7 @@
               canvas.height = fh;
               state.streamW = fw;
               state.streamH = fh;
+              fitRemoteFrame();
             }
             ctx.drawImage(frame, 0, 0, fw, fh);
             frame.close();
@@ -1048,6 +1048,7 @@
         canvas.height = height;
         state.streamW = width;
         state.streamH = height;
+        fitRemoteFrame();
       }
       for (let i = 0; i < bitmaps.length; i++) {
         const t = tiles[i];
@@ -1888,6 +1889,7 @@
   function open(nodeId, opts = {}) {
     const target = pickDefaultNodeId(nodeId);
     if (!target) return toast("目标设备的远控信息不可用，请刷新设备列表后重试", "warn");
+    $("rdp-return-bar").classList.add("hidden");
     if (state.open) releaseAllInputs();
     if (state.nodeId !== target) {
       textInput.value = "";
@@ -1940,6 +1942,7 @@
 
   function close() {
     if (!state.open) return;
+    $("rdp-return-bar").classList.add("hidden");
     cancelScrollMomentum();
     flushTouchWheel();
     hideGestureBadge();
@@ -1992,7 +1995,21 @@
   }
 
   // ==================== 缩放、光标与涟漪 ====================
+  function fitRemoteFrame() {
+    if (!state.open || !stage.clientWidth || !stage.clientHeight || !canvas.width || !canvas.height) return;
+    // 只调整显示大小，不改变解码像素；点击坐标仍以完整画面的实际边界为准。
+    const native = state.scaleNative && isDesktopViewport() && !state.pipMode;
+    const ratio = native ? 1 : Math.min(stage.clientWidth / canvas.width, stage.clientHeight / canvas.height);
+    canvas.style.width = (canvas.width * ratio) + "px";
+    canvas.style.height = (canvas.height * ratio) + "px";
+    applyViewportTransform();
+  }
+  new ResizeObserver(fitRemoteFrame).observe(stage);
+
   function applyViewportTransform() {
+    const zoomBtn = $("rdp-zoom-btn");
+    zoomBtn.textContent = state.zoom <= 1.01 ? "放大" : "还原";
+    zoomBtn.setAttribute("aria-pressed", String(state.zoom > 1.01));
     if (state.zoom <= 1.01) {
       state.zoom = 1;
       state.panX = 0;
@@ -2000,10 +2017,9 @@
       viewport.style.transform = "";
       resetZoomBtn.classList.add("hidden");
     } else {
-      const sw = stage.clientWidth || 360;
-      const sh = stage.clientHeight || 480;
-      const maxX = (sw * (state.zoom - 1)) / 2 + 120;
-      const maxY = (sh * (state.zoom - 1)) / 2 + 120;
+      // 按画面尺寸限制平移；竖屏的黑边不是桌面，不允许把画面整个推走。
+      const maxX = Math.max(0, (canvas.offsetWidth * state.zoom - stage.clientWidth) / 2);
+      const maxY = Math.max(0, (canvas.offsetHeight * state.zoom - stage.clientHeight) / 2 + (state.hudCollapsed ? 0 : 90));
       state.panX = clamp(state.panX, -maxX, maxX);
       state.panY = clamp(state.panY, -maxY, maxY);
       viewport.style.transform = `translate3d(${state.panX.toFixed(1)}px, ${state.panY.toFixed(1)}px, 0) scale(${state.zoom.toFixed(3)})`;
@@ -2022,9 +2038,10 @@
     virtualCursor.style.top = `${(state.cursorY * ch).toFixed(1)}px`;
   }
 
-  function clientPointToNormalized(clientX, clientY) {
+  function clientPointToNormalized(clientX, clientY, insideOnly = false) {
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
+    if (insideOnly && (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom)) return null;
     return {
       nx: clamp((clientX - rect.left) / rect.width, 0, 1),
       ny: clamp((clientY - rect.top) / rect.height, 0, 1),
@@ -2495,7 +2512,50 @@
   }
 
   // ==================== 顶栏与功能按钮事件绑定 ====================
-  if (openBtn) openBtn.addEventListener("click", () => open());
+  function returnToChat() {
+    if (!state.open || state.standalone) return;
+    releaseAllInputs();
+    closePopovers();
+    textCloseBtn.click();
+    vkbdClose.click();
+    clearConnectWatchdog();
+    state.paused = true;
+    setStreamsPaused(true);
+    overlay.classList.add("hidden");
+    document.body.classList.remove("rdp-active");
+    $("rdp-return-btn").textContent = "返回 " + shortNodeTitle(state.nodeId) + " 远控 · 屏幕 " + (state.display + 1);
+    $("rdp-return-bar").classList.remove("hidden");
+    bridge()?.resyncChat?.();
+  }
+
+  function resumeDesktop() {
+    $("rdp-return-bar").classList.add("hidden");
+    overlay.classList.remove("hidden");
+    document.body.classList.add("rdp-active");
+    if (!hasControlChannel() || state.hasExplicitError) connect();
+    else {
+      state.paused = false;
+      state.autoPausedByHide = false;
+      invalidateFrame();
+      setStreamLabel("恢复中", "");
+      showStatus("正在恢复远程桌面", "等待新画面", { loading: true });
+      startConnectWatchdog(state.ws);
+      setStreamsPaused(false);
+    }
+    syncDesktopTabsOnOpen();
+    stage.focus({ preventScroll: true });
+  }
+  $("rdp-chat-btn").addEventListener("click", () => {
+    if (state.desktopTabsReady) activateWorkspaceTab("chat");
+    else returnToChat();
+  });
+  $("rdp-return-btn").addEventListener("click", resumeDesktop);
+  $("rdp-return-close").addEventListener("click", close);
+  function openFromChat(id) {
+    if (state.open && state.nodeId === id && overlay.classList.contains("hidden")) resumeDesktop();
+    else if (state.pipMode && state.nodeId === id) setPipMode(false);
+    else open(id);
+  }
   closeBtn.addEventListener("click", close);
   retryBtn.addEventListener("click", () => connect(false));
   transportBadge.addEventListener("click", () => attemptP2PDirect(true));
@@ -2787,6 +2847,8 @@
   scaleBtn.addEventListener("click", () => {
     state.scaleNative = !state.scaleNative;
     overlay.classList.toggle("scale-native", state.scaleNative);
+    fitRemoteFrame();
+    closePopovers();
     scaleBtn.classList.toggle("active", state.scaleNative);
     if (popScaleBtn) {
       popScaleBtn.textContent = state.scaleNative ? "画面：1:1 原尺寸" : "画面：自适应";
@@ -2824,12 +2886,26 @@
   });
 
   resetZoomBtn.addEventListener("click", () => { state.zoom = 1; state.panX = 0; state.panY = 0; applyViewportTransform(); });
+  $("rdp-zoom-btn").addEventListener("click", () => {
+    if (state.zoom > 1.01) return resetZoomBtn.click();
+    if (!state.hasFrame) return;
+    state.zoom = 2;
+    if (state.touchMode === "trackpad") {
+      state.panX = (0.5 - state.cursorX) * canvas.offsetWidth * state.zoom;
+      state.panY = (0.5 - state.cursorY) * canvas.offsetHeight * state.zoom;
+    }
+    applyViewportTransform();
+    showGestureBadge(state.touchMode === "trackpad" ? "双指缩放 · 随指针移动" : "单指平移 · 双指缩放", 1700);
+  });
   if (fullscreenBtn) {
     fullscreenBtn.addEventListener("click", () => {
-      if (document.fullscreenElement === overlay) document.exitFullscreen?.().catch(() => {});
-      else overlay.requestFullscreen?.().catch(() => {});
+      closePopovers();
+      if (document.fullscreenElement === overlay) document.exitFullscreen().catch(() => toast("未能退出全屏", "warn"));
+      else if (overlay.requestFullscreen) overlay.requestFullscreen().catch(() => toast("浏览器未允许全屏", "warn"));
+      else toast("当前浏览器不支持全屏", "warn");
     });
   }
+  $("rdp-exit-fullscreen").addEventListener("click", () => fullscreenBtn.click());
 
   overlay.querySelectorAll("[data-rdp-touch]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2884,11 +2960,16 @@
     if (!hidden) {
       vkbdPanel.classList.add("hidden");
       vkbdToggleBtn.classList.remove("active");
-      setTimeout(() => textInput.focus(), 40);
+      textInput.focus({ preventScroll: true });
     }
     syncMobilePanelState();
     syncVisualViewportOffset();
   });
+  for (const btn of [textSendBtn, textEnterBtn]) {
+    btn.addEventListener("pointerdown", (e) => {
+      if (document.activeElement === textInput) e.preventDefault();
+    });
+  }
   textSendBtn.addEventListener("click", () => sendTextBarContent(false));
   textEnterBtn.addEventListener("click", () => sendTextBarContent(true));
   textCloseBtn.addEventListener("click", () => {
@@ -2903,10 +2984,13 @@
     else if (e.key === "Escape") { textBar.classList.add("hidden"); syncMobilePanelState(); stage.focus(); }
   });
 
-  stage.addEventListener("pointerdown", () => closePopovers());
+  $("rdp-menu-dismiss").addEventListener("click", () => {
+    closePopovers();
+    stage.focus({ preventScroll: true });
+  });
 
   // ==================== 桌面端键鼠精准透传（支持原生拖动、跨屏拖动、跨窗交接与全键盘修饰键） ====================
-  let lastTouchEventAt = 0;
+  let lastTouchEventAt = -Infinity;
   function isRecentTouch() { return (performance.now() - lastTouchEventAt) < 500; }
   function mapMouseButton(btn) { return btn === 2 ? "right" : (btn === 1 ? "middle" : "left"); }
   function buttonBit(btn) { return btn === 2 ? 2 : (btn === 1 ? 4 : 1); }
@@ -3192,7 +3276,7 @@
 
   window.addEventListener("keydown", (e) => {
     if (!canControl() || e.defaultPrevented) return;
-    if ([devicePopover, clipPopover, filesPopover].some((el) => !el.classList.contains("hidden"))) return;
+    if (moreMobile.getAttribute("aria-expanded") === "true" || [devicePopover, clipPopover, filesPopover].some((el) => !el.classList.contains("hidden"))) return;
     const tag = (document.activeElement?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.isComposing || e.keyCode === 229) return;
@@ -3356,6 +3440,13 @@
     hideGestureBadge();
   }
 
+  // 和桌面鼠标一致，每次轻点只产生一对按下和松开；由受控端识别连续点击。
+  function tapPrimary(nx, ny) {
+    flushPendingMouseMove();
+    sendMouse("down", nx, ny, { button: "left", buttons: 1 });
+    sendMouse("up", nx, ny, { button: "left", buttons: 0 });
+  }
+
   function syncVisualViewportOffset() {
     if (!state.open || isDesktopViewport()) {
       overlay.style.setProperty("--rdp-kb-offset", "0px");
@@ -3459,6 +3550,11 @@
       // 如果仍处于多指手势后的锁定态，绝不降级为单指点击或移动
       if (touchState?.hadMultiTouch) return;
       const t = e.touches[0];
+      // 直点不能把画面外的黑边映射到远端屏幕边缘；触控板仍能在整个舞台移动指针。
+      if (state.touchMode === "direct" && !clientPointToNormalized(t.clientX, t.clientY, true)) {
+        lastTapTime = 0;
+        return;
+      }
       const recentMulti = (perfNow - lastMultiTouchEndAt) < 220;
       const isDoubleWindow = !recentMulti
         && (now - lastTapTime < 280)
@@ -3576,6 +3672,8 @@
         const fastTrackpadBypass = isTrackpad && !touchState.recentMulti && totalDist > 30;
 
         if (totalDist < slopPx) return;
+        // 快速划过后在容错窗内松手，也不应把它当作轻点。
+        touchState.moved = true;
         if (elapsed < graceMs && !fastTrackpadBypass) {
           // 仍处于双指落手容错窗内，仅取消长按定时器，绝不提前发任何 mouse down/move！
           clearLongPress();
@@ -3743,17 +3841,19 @@
     if ((touchState.phase === "single_pending" || touchState.phase === "single_active") && !touchState.hadMultiTouch && e.touches.length === 0) {
       if (touchState.draggingRemote) {
         finishRemoteTouchDrag(touchState.lastX, touchState.lastY);
-      } else if (touchState.phase === "single_pending" && !touchState.moved && !touchState.longPressed) {
+      } else if (touchState.phase === "single_pending" && !touchState.moved && !touchState.longPressed && canControl()) {
         const now = Date.now();
         const isDouble = touchState.pendingDoubleHold
           || (!touchState.recentMulti && (now - lastTapTime < 280) && Math.hypot(touchState.startX - lastTapX, touchState.startY - lastTapY) < 32);
-        lastTapTime = isDouble ? 0 : now;
+        const x = isDouble ? lastTapX : touchState.startX;
+        const y = isDouble ? lastTapY : touchState.startY;
+        lastTapTime = isDouble || state.rightClickArmed ? 0 : now;
         lastTapX = touchState.startX;
         lastTapY = touchState.startY;
         if (state.touchMode === "trackpad") {
-          sendMouse(isDouble ? "dblclick" : "click", state.cursorX, state.cursorY, { button: "left" });
+          tapPrimary(state.cursorX, state.cursorY);
         } else {
-          const pt = clientPointToNormalized(touchState.startX, touchState.startY);
+          const pt = clientPointToNormalized(x, y, true);
           if (pt) {
             if (state.rightClickArmed) {
               state.rightClickArmed = false;
@@ -3761,7 +3861,7 @@
               sendMouse("click", pt.nx, pt.ny, { button: "right" });
               showTapRipple(touchState.startX, touchState.startY, true);
             } else {
-              sendMouse(isDouble ? "dblclick" : "click", pt.nx, pt.ny, { button: "left" });
+              tapPrimary(pt.nx, pt.ny);
               showTapRipple(touchState.startX, touchState.startY, false);
             }
           }
@@ -4120,21 +4220,20 @@
     closePopovers();
     if (tab.kind === "chat") {
       // 切回 AI 对话：隐藏远控画布并暂停视频流（0 流量，随时秒切回），并立即同步最新对话消息
-      if (state.open) {
-        releaseAllInputs();
-        state.paused = true;
-        setStreamsPaused(true);
-        overlay.classList.add("hidden");
-        document.body.classList.remove("rdp-active");
-      }
+      if (state.open) returnToChat();
       const appView = $("app-view");
       if (appView) appView.classList.remove("hidden");
       renderWorkspaceTabs();
-      bridge()?.resyncChat?.();
       return;
     }
 
     // 切到某个远控标签页
+    if (state.open && state.nodeId === tab.nodeId && overlay.classList.contains("hidden") &&
+        !state.multiView && !tab.multiView && state.display === tab.display) {
+      resumeDesktop();
+      return;
+    }
+    $("rdp-return-bar").classList.add("hidden");
     overlay.classList.remove("hidden");
     document.body.classList.add("rdp-active");
     const wsAlive = Boolean(state.ws && state.ws.readyState === WebSocket.OPEN);
@@ -4383,6 +4482,6 @@
     return true;
   }
 
-  window.MeshPilotRDP = { open, close, initDesktopTabs, handleBack, isOpen: () => state.open,
+  window.MeshPilotRDP = { open, close, openFromChat, initDesktopTabs, handleBack, isOpen: () => state.open,
     handlesKeyboard: () => inForeground() && !state.pipMode };
 })();

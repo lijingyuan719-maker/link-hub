@@ -898,6 +898,77 @@ body.native-desktop .sidebar-head .new-chat-btn {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.topbar-title, .rdp-return-bar button, .index-result, #chat-index-latest, #chat-index-more {
+  background: none;
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+.topbar-title { padding: 0; min-height: 36px; text-align: left; }
+.topbar-title:not(:disabled):hover { color: var(--accent); }
+.topbar-title:disabled { cursor: default; opacity: 1; }
+#mobile-topbar-title {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#mobile-topbar-title:has(.session-auto-clock) { display: flex; align-items: center; gap: 5px; }
+.topbar-title .icon-svg { width: 14px; height: 14px; color: var(--text-muted); }
+.topbar-title:disabled .icon-svg { display: none; }
+#chat-index {
+  margin: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  width: min(540px, 94vw);
+  max-height: min(72dvh, 640px);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  overflow: hidden;
+}
+#chat-index[open] { display: flex; flex-direction: column; }
+#chat-index::backdrop { background: rgba(12, 19, 32, 0.35); }
+.chat-index-header { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.chat-index-header strong { font-size: 16px; margin-right: auto; }
+#chat-index-latest, #chat-index-more { color: var(--accent); font-weight: 500; font-size: 13px; min-height: 34px; }
+#chat-index-more:not([hidden]) { border-top: 1px solid var(--border); padding: 12px 0 0; margin-top: 6px; }
+#chat-index-search { min-height: 40px; padding: 0 12px; font-size: 14px; border-radius: 10px; border: 1px solid var(--border-strong); background: var(--bg-soft); color: var(--text); }
+#chat-index-search:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+#chat-index-summary, #chat-index-list p { padding: 12px 4px 8px; color: var(--text-muted); font-size: 12px; }
+#chat-index-list { overflow-y: auto; overscroll-behavior: contain; }
+.index-result {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 10px;
+  text-align: left;
+  border-radius: 10px;
+  padding: 13px 9px;
+  color: var(--text);
+  font-size: 14px;
+}
+.index-result:hover, .index-result:focus-visible { background: var(--bg-hover); }
+#chat-index-search:focus ~ #chat-index-list .selected { background: var(--accent-soft); }
+.index-role { color: var(--accent); font-size: 12px; }
+.index-preview {
+  flex: 1;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.index-preview mark { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.index-result time { font-size: 11px; color: var(--text-muted); }
+@media (max-width: 768px) {
+  #chat-index { margin: auto 0 0; width: 100%; max-width: none; padding: 12px 14px max(14px, env(safe-area-inset-bottom)); border-radius: 20px 20px 0 0; }
+  #chat-index-search { font-size: 16px; }
+  .index-result { padding: 14px 5px; }
+  .index-result time { width: 36px; text-align: right; }
+}
+
 .topbar-title-text {
   min-width: 0;
   overflow: hidden;
@@ -1823,7 +1894,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 .scroll-bottom-btn {
   position: absolute;
   left: 50%;
-  bottom: 114px;
+  bottom: calc(100% + 4px);
   transform: translateX(-50%) translateY(10px);
   z-index: 20;
   display: inline-flex;
@@ -2006,6 +2077,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
   overflow: hidden;
   animation: modalCardIn 0.22s var(--ease-out);
 }
+#dialog-modal { z-index: 180; }
 .dialog-modal-card { max-width: 400px; }
 .organize-modal-card { max-width: 560px; max-height: 82dvh; }
 .organize-quick-bar {
@@ -2413,6 +2485,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
     width: min(82vw, 300px);
   }
   .sidebar.dragging { transition: none !important; }
+  .sidebar:not(.open):not(.dragging) { box-shadow: none; }
   .app-shell.sidebar-collapsed .sidebar {
     width: min(82vw, 300px);
     padding: 0 12px 12px;
@@ -2537,7 +2610,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
   .composer-area { padding: 4px 10px max(10px, env(safe-area-inset-bottom)); }
   .composer-box { padding: 9px 10px 8px 13px; gap: 4px; border-radius: 18px; }
   .composer-input { font-size: 15.5px; }
-  .scroll-bottom-btn { bottom: 136px; }
+  .scroll-bottom-btn { min-height: 36px; }
   .dir-nav-bar { flex-wrap: wrap; }
   table.md-table { font-size: 12.5px; }
   table.md-table th, table.md-table td { padding: 7px 10px; }
@@ -2568,6 +2641,22 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 
 /* ==================== 远程桌面（Adaptive Dirty-Tile RDP） ==================== */
 
+.rdp-entry { display: flex; align-items: center; flex-shrink: 0; }
+.rdp-target-caption { padding: 8px 10px; font-size: 12px; color: var(--text-muted); }
+#node-menu button.menu-item { width: 100%; color: var(--text); background: none; border: none; min-height: 40px; }
+#node-menu button.menu-item:hover { background: var(--bg-hover); }
+@media (min-width: 769px) {
+  #browser-dock-btn, .rdp-entry #rdp-open-btn {
+    width: auto;
+    padding: 0 9px;
+    gap: 6px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .rdp-entry { border: 1px solid var(--border); border-radius: 10px; }
+  #rdp-target-select { width: 30px; border-left: 1px solid var(--border); border-radius: 0 9px 9px 0; }
+  #rdp-target-select .icon-svg { width: 14px; }
+}
 .rdp-open-btn {
   margin-left: auto;
   flex-shrink: 0;
@@ -2670,8 +2759,38 @@ body.rdp-active {
   max-width: none;
   max-height: none;
 }
+#rdp-exit-fullscreen { display: none; }
+#rdp-overlay:fullscreen #rdp-exit-fullscreen {
+  position: fixed;
+  display: block;
+  z-index: 38;
+  top: 4px;
+  right: 12px;
+  background: #182133e6;
+  opacity: 0.35;
+}
+#rdp-overlay:fullscreen #rdp-exit-fullscreen:is(:hover,:focus-visible) { opacity: 1; }
+body.has-desktop-tabs #rdp-overlay.scale-native:not(.pip-mode) .rdp-stage {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+body.has-desktop-tabs #rdp-overlay.scale-native:not(.pip-mode) .rdp-viewport {
+  flex: none;
+  max-width: none;
+  max-height: none;
+  margin: auto;
+}
+body.has-desktop-tabs #rdp-overlay.scale-native:not(.pip-mode) .rdp-canvas { max-height: none !important; }
 
 /* 悬浮毛玻璃 HUD 容器 */
+/* 弹层外的第一次点击只收起本地菜单，不透传给远端桌面。 */
+.rdp-overlay:has(.rdp-popover:not(.hidden), .rdp-top-pill.more-open) #rdp-menu-dismiss {
+  position: absolute;
+  inset: 0;
+  z-index: 39;
+  touch-action: none;
+}
 .rdp-hud-top {
   position: fixed;
   top: max(10px, calc(env(safe-area-inset-top) + 6px));
@@ -3244,6 +3363,16 @@ body.rdp-active {
 .rdp-overlay.pip-mode .rdp-state-chip { display: none; }
 .rdp-overlay.input-locked .rdp-canvas { cursor: default; }
 #rdp-more-mobile { display: none; }
+#rdp-chat-btn, #rdp-zoom-btn, body.has-desktop-tabs .rdp-return-bar { display: none; }
+.rdp-return-bar {
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border);
+}
+.rdp-return-bar button { min-height: 40px; padding: 0 10px; color: var(--text-muted); font-size: 13px; }
+#rdp-return-btn { flex: 1; color: var(--accent); text-align: left; font-weight: 600; }
 .rdp-status-card {
   position: absolute;
   z-index: 30;
@@ -3712,6 +3841,16 @@ body.rdp-standalone .link-wtab.active {
   opacity: 0.8;
   font-variant-numeric: tabular-nums;
 }
+@media (min-width: 769px) and (max-width: 1150px) {
+  .link-wtab-sub { display: none; }
+  .link-wtab { font-size: 12px; padding-inline: 6px; gap: 4px; }
+  .link-wtab-pop, .link-wtab-close { min-width: 20px; }
+}
+@media (min-width: 769px) and (max-width: 930px) {
+  .link-tab-rdp-tools .rdp-bar-stats { display: none; }
+  .link-tab-rdp-tools .rdp-bar-btn { padding-inline: 5px; }
+  .link-wtab:not(.active) .link-wtab-pop { display: none; }
+}
 .link-wtab-close {
   display: inline-flex;
   align-items: center;
@@ -4164,6 +4303,19 @@ body.rdp-standalone .link-wtab.active {
   .rdp-top-pill .rdp-icon-btn, #rdp-device-btn { min-width: 0; height: 36px; padding: 0 4px; }
   #rdp-device-btn { grid-area: 1 / 1 / 2 / 3; justify-content: center; gap: 4px; }
   #rdp-stats { grid-area: 1 / 3 / 2 / 5; padding: 0; text-align: center; font-size: 10px; overflow: hidden; text-overflow: ellipsis; }
+  body:not(.rdp-standalone) .rdp-top-pill:not(.more-open) #rdp-stats { display: none; }
+  body:not(.rdp-standalone) .rdp-top-pill.more-open #rdp-stats { grid-area: 4 / 1 / 5 / 9; }
+  body:not(.rdp-standalone) #rdp-chat-btn { display: inline-flex; grid-area: 1 / 3 / 2 / 5; font-size: 13px; }
+  #rdp-zoom-btn { display: inline-flex; align-items: center; justify-content: center; }
+  #rdp-zoom-btn[aria-pressed="true"] { background: #134366; color: #e0f2fe; }
+  .rdp-bottom-pill .rdp-key-btn { min-height: 38px; padding-inline: clamp(6px, 2.5vw, 14px); font-size: 12.5px; }
+  .rdp-hud-bottom .rdp-bottom-pill { padding: 4px 5px; gap: 4px; }
+  .rdp-hud-bottom .rdp-mode-seg button { padding-inline: 6px; font-size: 12px; }
+  .rdp-bottom-pill .rdp-seg-btn { min-height: 32px; }
+  .rdp-bottom-pill .rdp-divider { display: none; }
+  .rdp-bottom-pill .rdp-quick-keys { display: none; }
+  .rdp-text-bar .rdp-text-input { font-size: 16px; }
+  .rdp-hud-bottom:has(.rdp-text-bar:not(.hidden)) .rdp-bottom-pill { display: none; }
   #rdp-annotate-btn { grid-area: 1 / 5 / 2 / 7; }
   #rdp-annotate-btn .rdp-icon-label { display: inline; }
   #rdp-more-mobile { grid-area: 1 / 7 / 2 / 8; display: inline-flex; }
@@ -4174,7 +4326,7 @@ body.rdp-standalone .link-wtab.active {
   #rdp-transport-badge { grid-area: 2 / 5 / 3 / 9; display: block; height: 32px; padding: 0 4px; }
   #rdp-collapse-btn { grid-column: span 2; }
   .rdp-top-pill:not(.more-open) :is(.rdp-seg, #rdp-transport-badge, .rdp-icon-group > button:not(#rdp-annotate-btn, #rdp-close-btn)) { display: none; }
-  .rdp-top-pill #rdp-collapse-btn::after { content: "收起"; }
+  .rdp-top-pill #rdp-collapse-btn::after { content: "沉浸"; font-size: 12px; }
   .rdp-top-pill .rdp-icon-btn svg { width: 17px; height: 17px; }
   .rdp-hud-top .rdp-popover { max-height: calc(100dvh - 156px); overflow-y: auto; }
   .rdp-hud-bottom .rdp-mobile-quick-strip button { min-height: 34px; }

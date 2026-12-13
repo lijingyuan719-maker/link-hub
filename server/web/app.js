@@ -253,7 +253,7 @@
           inp.select();
         }, 20);
       } else {
-        setTimeout(() => confirmBtn.focus(), 20);
+        (opts.danger ? $("dialog-cancel-btn") : confirmBtn).focus();
       }
     });
   }
@@ -458,6 +458,11 @@
   }
 
   // 检查前端构建版本：发版重启后自动升级，若用户有输入草稿则提示不丢草稿
+  function hasLocalWork() {
+    return state.drafts.size > 0 || state.attachments.length > 0 || state.sendingSessions.size > 0 ||
+      Boolean($("composer-input").value.trim()) || window.MeshPilotRDP?.isOpen() ||
+      ["auto-foot", "todo-foot"].some((id) => !$(id).classList.contains("hidden") && !$(id).closest(".modal-backdrop").classList.contains("hidden"));
+  }
   function handleServerHello(ver) {
     if (!ver) return;
     if (!state.frontendVersion) {
@@ -466,8 +471,7 @@
     }
     if (state.frontendVersion === ver || state.updateAvailable) return;
     state.updateAvailable = true;
-    const canRefresh = () => !state.drafts.size && !state.attachments.length && !state.sendingSessions.size &&
-      !$("composer-input")?.value.trim() && !state.streaming && !window.MeshPilotRDP?.isOpen();
+    const canRefresh = () => !hasLocalWork() && !state.streaming && !$("chat-index").open;
     if (canRefresh()) {
       showToast("界面已更新，正在刷新...", "info", 1200);
       setTimeout(() => {
@@ -1243,8 +1247,13 @@
   function renderTopContext() {
     const node = findNode(activeNodeId());
     const isMobile = window.innerWidth <= 768;
+    $("rdp-target-label").textContent = node.supportsRdp ? "远控 " + compactNodeLabel(node) : "选择远控";
+    const targetHint = node.supportsRdp ? "远控 " + node.name : "选择远控电脑";
+    $("rdp-open-btn").title = targetHint;
+    $("rdp-open-btn").setAttribute("aria-label", targetHint);
     const sess = currentSession();
     const mobileTitle = $("mobile-topbar-title");
+    $("chat-index-btn").disabled = !state.currentSessionId;
     if (mobileTitle) {
       const rawTitle = (sess && sess.title) ? sess.title : "Link";
       const autoList = sess ? (state.activeAutomationBySession.get(sess.id) || []) : [];
@@ -2654,6 +2663,114 @@
     }
   }
 
+  // 目录只索引已加载的提问和回复正文；用户主动加载更早的记录时复用历史分页。
+  const chatIndex = $("chat-index");
+  const indexList = $("chat-index-list");
+  const indexSearch = $("chat-index-search");
+  const indexMore = $("chat-index-more");
+  let indexMatches = [];
+  let indexSelection = 0;
+
+  function renderIndex(keepPosition = false) {
+    if (!chatIndex.open) return;
+    const term = indexSearch.value.trim().toLowerCase();
+    const offset = keepPosition ? indexList.scrollTop : 0;
+    indexMatches = [];
+    indexSelection = 0;
+    const rows = [];
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      const m = state.messages[i];
+      const mine = m.role === "user";
+      if (!mine && (!term || m.role !== "assistant")) continue;
+      const raw = mine ? (m.text || "图片提问") : (m.parts || []).filter((part) => part.type === "text").map((part) => part.text).join(" ");
+      const line = raw.replace(/\s+/g, " ").trim();
+      const at = term ? line.toLowerCase().indexOf(term) : 0;
+      if (at < 0) continue;
+      const start = Math.max(0, at - 16);
+      const end = at + term.length;
+      const preview = (start ? "…" : "") + esc(line.slice(start, at)) +
+        (term ? `<mark>${esc(line.slice(at, end))}</mark>` : "") + esc(line.slice(end, end + 100));
+      const idx = indexMatches.push(m) - 1;
+      rows.push(`<button type="button" class="index-result" data-jump="${idx}">
+        <span class="index-role">${mine ? "提问" : "回复"}</span>
+        <span class="index-preview">${preview}</span>
+        <time>${formatTime(m.createdAt)}</time>
+      </button>`);
+    }
+    const total = state.totalMessages || state.messages.length;
+    $("chat-index-summary").textContent = `${rows.length} ${term ? "条匹配" : "次提问"} · 已加载 ${state.messages.length} / ${total} 条消息`;
+    indexList.innerHTML = rows.join("") || `<p>${term ? "已加载的消息中没有匹配内容" : "已加载的记录中还没有提问"}</p>`;
+    indexList.scrollTop = offset;
+    indexMore.hidden = !state.hasMoreHistory;
+    indexMore.disabled = state.loadingMoreHistory;
+    indexMore.textContent = state.loadingMoreHistory ? "加载中…" : "加载更早的记录";
+    if (rows.length) indexList.firstElementChild.classList.add("selected");
+  }
+
+  function jumpToTurn(m) {
+    const i = state.messages.indexOf(m);
+    const id = m.id || (m.role === "user" ? "user-" : "msg-") + i;
+    const row = $("messages-wrap").querySelector('[data-msg-id="' + CSS.escape(id) + '"]');
+    if (!row) return renderIndex();
+    chatIndex.close();
+    const sc = $("chat-scroll");
+    state.autoScrollLocked = false;
+    sc.scrollTop += row.getBoundingClientRect().top - sc.getBoundingClientRect().top - 16;
+    lastChatScrollTop = sc.scrollTop;
+    state.autoScrollLocked = isNearBottom(sc);
+    updateScrollBottomBtn();
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      row.animate([{ backgroundColor: "var(--accent-soft)" }, { backgroundColor: "transparent" }], 1450);
+    }
+  }
+
+  $("chat-index-btn").addEventListener("click", () => {
+    closeMenus();
+    indexSearch.value = "";
+    chatIndex.showModal();
+    renderIndex();
+    if (window.innerWidth > 768) indexSearch.focus();
+  });
+  $("chat-index-close").addEventListener("click", () => chatIndex.close());
+  $("chat-index-latest").addEventListener("click", () => {
+    chatIndex.close();
+    scrollChatToBottom();
+  });
+  chatIndex.addEventListener("click", (e) => {
+    if (e.target !== chatIndex) return;
+    const box = chatIndex.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) chatIndex.close();
+  });
+  chatIndex.addEventListener("close", () => {
+    indexMatches = [];
+    indexList.replaceChildren();
+  });
+  indexList.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-jump]");
+    if (item) jumpToTurn(indexMatches[Number(item.dataset.jump)]);
+  });
+  indexSearch.addEventListener("input", () => renderIndex());
+  indexSearch.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229 || !indexMatches.length) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      jumpToTurn(indexMatches[indexSelection]);
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      indexList.children[indexSelection].classList.remove("selected");
+      indexSelection = Math.max(0, Math.min(indexMatches.length - 1, indexSelection + (e.key === "ArrowUp" ? -1 : 1)));
+      const next = indexList.children[indexSelection];
+      next.classList.add("selected");
+      next.scrollIntoView({ block: "nearest" });
+    }
+  });
+  indexMore.addEventListener("click", async () => {
+    const loading = loadMoreHistory();
+    renderIndex(true);
+    await loading;
+    renderIndex(true);
+  });
+
   function saveReadingPosition() {
     const sid = state.currentSessionId;
     if (!sid) return;
@@ -2664,6 +2781,7 @@
 
   async function selectSession(id) {
     const isSwitching = id !== state.currentSessionId;
+    if (isSwitching) $("chat-index").close();
     saveReadingPosition();
     saveCurrentDraft();
     state.unreadDoneSessions.delete(id);
@@ -2772,6 +2890,7 @@
   }
 
   function startNewChat(nodeId, projectDir) {
+    $("chat-index").close();
     saveReadingPosition();
     saveCurrentDraft();
     if (typeof nodeId === "string" && nodeId) {
@@ -3701,12 +3820,25 @@
     menuEl.style.top = Math.round(Math.max(8, top)) + "px";
   }
 
-  function openNodeMenu() {
+  function openNodeMenu(remoteOnly = false) {
     const menu = $("node-menu");
-    const wasOpen = !menu.classList.contains("hidden");
+    const anchor = remoteOnly ? "rdp-open-btn" : "pill-node";
+    const wasOpen = !menu.classList.contains("hidden") && menu.dataset.anchor === anchor;
     closeMenus();
     if (wasOpen) return;
-
+    menu.dataset.anchor = anchor;
+    if (remoteOnly) {
+      const nodes = state.nodes.filter((n) => n.supportsRdp);
+      if (!nodes.length) return showToast("当前没有可远控的电脑", "warn");
+      menu.innerHTML = '<div class="rdp-target-caption">仅打开远控，不切换对话设备</div>' + nodes.map((n) =>
+        `<button type="button" class="menu-item" data-open-rdp="${esc(n.id)}">
+          <span><span class="dot ${n.rdpOnline ? "online" : "offline"}"></span> ${esc(n.name)}</span>
+          <span class="menu-item-sub">${n.rdpOnline ? "就绪" : n.online ? "待连接" : "离线"}</span>
+        </button>`).join("");
+      menu.classList.remove("hidden");
+      positionMenu($(anchor), menu);
+      return;
+    }
     const cur = activeNodeId();
     menu.innerHTML = state.nodes.map((n) => `
       <div class="menu-item ${n.id === cur ? "active" : ""}" data-pick-node="${esc(n.id)}">
@@ -4023,6 +4155,10 @@
   }
 
   window.__agentHubHandleBack = (keyboard = false) => {
+    if ($("chat-index").open) {
+      $("chat-index").close();
+      return true;
+    }
     if (!$("img-lightbox").classList.contains("hidden")) {
       closeLightbox();
       return true;
@@ -4158,7 +4294,15 @@
     $("sidebar-toggle-btn").addEventListener("click", toggleDesktopSidebar);
   }
   if ($("update-reload-btn")) {
-    $("update-reload-btn").addEventListener("click", () => location.reload());
+    $("update-reload-btn").addEventListener("click", async () => {
+      if (hasLocalWork() && !await openDialog({
+        title: "现在刷新界面？",
+        message: "刷新会清空本页面所有未发送的草稿、附件和未保存的编辑，并关闭远控。可取消后先处理这些内容。",
+        danger: true,
+        confirmText: "仍然刷新",
+      })) return;
+      location.reload();
+    });
   }
 
   const chatScrollEl = $("chat-scroll");
@@ -4829,6 +4973,17 @@
   }
 
   $("pill-node").addEventListener("click", (e) => { e.stopPropagation(); openNodeMenu(); });
+  $("rdp-target-select").addEventListener("click", (e) => {
+    e.stopPropagation();
+    openNodeMenu(true);
+  });
+  $("rdp-open-btn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const node = findNode(activeNodeId());
+    if (!node.supportsRdp) return openNodeMenu(true);
+    closeMenus();
+    window.MeshPilotRDP.openFromChat(node.id);
+  });
   $("pill-model").addEventListener("click", (e) => { e.stopPropagation(); openModelMenu(); });
   if ($("pill-effort")) {
     $("pill-effort").addEventListener("click", (e) => { e.stopPropagation(); openEffortMenu(); });
@@ -4841,7 +4996,7 @@
       e.stopPropagation();
       const targetId = rdpBtn.dataset.openRdp;
       closeMenus();
-      if (window.MeshPilotRDP) window.MeshPilotRDP.open(targetId);
+      window.MeshPilotRDP.openFromChat(targetId);
       return;
     }
     const it = e.target.closest("[data-pick-node]");
@@ -4892,7 +5047,7 @@
   }
   window.addEventListener("resize", () => {
     renderTopContext();
-    if (!$("node-menu").classList.contains("hidden")) positionMenu($("pill-node"), $("node-menu"));
+    if (!$("node-menu").classList.contains("hidden")) positionMenu($($("node-menu").dataset.anchor), $("node-menu"));
     if (!$("model-menu").classList.contains("hidden")) positionMenu($("pill-model"), $("model-menu"));
     if ($("effort-menu") && !$("effort-menu").classList.contains("hidden")) positionMenu($("pill-effort"), $("effort-menu"));
   });
@@ -4995,11 +5150,16 @@
       const raw = copyTextStore.get(editMsgBtn.dataset.editMsg) || "";
       const inp = $("composer-input");
       if (inp && raw) {
-        inp.value = raw;
-        inp.style.height = "auto";
-        inp.style.height = Math.min(inp.scrollHeight, 180) + "px";
-        updateSendButton();
+        if (inp.value.trim() && inp.value !== raw) {
+          if (!inp.value.endsWith("\n" + raw)) inp.value += "\n" + raw;
+          showToast("原草稿已保留，旧问题放在下方，可编辑后发送", "info");
+        } else {
+          inp.value = raw;
+        }
+        inp.dispatchEvent(new Event("input"));
         inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+        inp.scrollTop = inp.scrollHeight;
       }
       return;
     }
@@ -5266,6 +5426,7 @@
       return;
     }
     if (window.MeshPilotRDP?.handlesKeyboard()) return;
+    if ($("chat-index").open) return;
     const mod = e.metaKey || e.ctrlKey;
     if (!mod) return;
     if (e.key.toLowerCase() === "k") {
@@ -5484,7 +5645,7 @@
     attachFiles: (files) => addAttachmentFiles(files),
     hasDraft: () => Boolean(composer.value.trim() || state.attachments.length || state.sending),
     showToast: (msg, type) => showToast(msg, type),
-    confirmDialog: (opts) => openDialogModal(opts),
+    confirmDialog: openDialog,
     getCurrentSessionId: () => state.currentSessionId,
     openSessionById: async (sessionId) => {
       if (!sessionId) return false;

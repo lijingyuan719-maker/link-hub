@@ -168,7 +168,9 @@ async function open(p, node = "mac", access = true) {
   await p.waitForFunction(() => sockets.at(-1)?.readyState === 1);
   await p.evaluate((x) => showFrame(undefined, undefined, true, x), access);
   await p.waitForSelector("#rdp-status-card.hidden", { state: "attached" });
-  await p.waitForTimeout(80);
+  await p
+    .locator("#rdp-overlay")
+    .evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
 }
 
 // 从仓库根目录执行 node --test tests/link-ui.cjs，需要 Playwright 和 Chrome。所有网络均在浏览器上下文内模拟。
@@ -220,6 +222,10 @@ test("切回聊天、暂停、切换显示器均不会把按键发往旧桌面",
     ],
   );
   await p.click('[data-wtab-id="rdp:mac:0"]');
+  await p.keyboard.press("j");
+  assert(!(await p.evaluate(() => sockets[0].sent.some((m) => m.key === "j"))));
+  await p.evaluate(() => showFrame(0, undefined, false));
+  await p.waitForSelector("#rdp-status-card", { state: "hidden" });
   await click(p, "rdp-pause-btn");
   await p.keyboard.press("x");
   await p.click("#rdp-resume");
@@ -443,6 +449,14 @@ test("自动化、待办的搜索、失败重试与编辑保护", async (t) => {
     assert.equal(await p.locator("." + id + "-row").count(), 1);
     if (id === "auto")
       assert.match(await p.textContent(".auto-last-run"), /53.5 秒/);
+    if (id === "auto") {
+      if (!(await p.isVisible("[data-auto-del]")))
+        await p.click("[data-auto-expand]");
+      await p.click("[data-auto-del]");
+      assert.match(await p.textContent("#dialog-message"), /主机巡检/);
+      await p.click("#dialog-cancel-btn");
+      assert.equal(await p.locator(".auto-row").count(), 1);
+    }
     fail = true;
     await p.click("#" + id + "-refresh");
     await p.waitForSelector("#" + id + "-error");
@@ -678,5 +692,302 @@ test("双屏的一个画面断开时该区域不产生鼠标操作", async (t) =
     !(await p.evaluate(() =>
       sockets[0].sent.some((x) => x.type === "mouse" && x.action === "down"),
     )),
+  );
+});
+
+test("手机黑边、菜单收起和快速滑动不误点，双击只执行两次", async (t) => {
+  const p = await start(browser, 390, 844);
+  t.after(() => p.close());
+  await open(p);
+  const mouse = () =>
+    p.evaluate(() => sockets[0].sent.filter((m) => m.type === "mouse"));
+  await p.touchscreen.tap(112, 180);
+  const bar = await mouse();
+  await p.tap("#rdp-device-btn");
+  await p.touchscreen.tap(180, 515);
+  const menu = await mouse();
+  await p.evaluate(() => {
+    const target = document.getElementById("rdp-stage");
+    for (const [name, x] of [
+      ["touchstart", 100],
+      ["touchmove", 190],
+      ["touchend", 190],
+    ]) {
+      const a = new Touch({ target, identifier: 5, clientX: x, clientY: 405 });
+      target.dispatchEvent(
+        new TouchEvent(name, {
+          touches: name === "touchend" ? [] : [a],
+          changedTouches: [a],
+          cancelable: true,
+        }),
+      );
+    }
+  });
+  const swipe = await mouse();
+  await p.touchscreen.tap(252, 460);
+  await p.touchscreen.tap(253, 461);
+  const taps = (await mouse()).slice(swipe.length);
+  assert.deepEqual(
+    {
+      bar: bar.length,
+      menu: menu.length - bar.length,
+      swipe: swipe.length - menu.length,
+      clicks: taps.reduce(
+        (n, m) =>
+          n +
+          (m.action === "dblclick"
+            ? 2
+            : ["click", "down"].includes(m.action)
+              ? 1
+              : 0),
+        0,
+      ),
+      up: taps.filter((m) => m.action === "up").length,
+    },
+    { bar: 0, menu: 0, swipe: 0, clicks: 2, up: 2 },
+  );
+});
+test("桌面点空白收起远控弹层时不穿透，下一次正常点击", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await open(p);
+  await p.click("#rdp-bar-clip");
+  await p.mouse.click(600, 550);
+  assert(!(await p.isVisible("#rdp-clip-popover")));
+  await p.mouse.click(610, 550);
+  assert.deepEqual(
+    await p.evaluate(() =>
+      sockets[0].sent
+        .filter((m) => m.type === "mouse" && ["down", "up"].includes(m.action))
+        .map((m) => m.action),
+    ),
+    ["down", "up"],
+  );
+});
+
+test("手机返回对话再恢复同屏，断线期间和首帧到达前不接受点击", async (t) => {
+  const p = await start(browser, 320, 750);
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.fill("#composer-input", "原来的草稿");
+  await open(p);
+  const visibleTools = () =>
+    p
+      .locator(".rdp-bottom-pill")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+  assert(await visibleTools());
+  await p.tap("#rdp-zoom-btn");
+  assert.equal(
+    Math.round((await p.locator("#rdp-canvas").boundingBox()).width),
+    640,
+  );
+  await p.tap("#rdp-kbd-toggle-btn");
+  await p.fill("#rdp-text-input", "保留输入");
+  await p.tap("#rdp-chat-btn");
+  assert(await p.isVisible("#rdp-return-btn"));
+  assert.equal(await p.inputValue("#composer-input"), "原来的草稿");
+  assert(await p.evaluate(() => sockets[0].sent.at(-1).paused));
+  await p.tap("#rdp-return-btn");
+  assert.equal(await p.evaluate(() => sockets.length), 1);
+  await p.touchscreen.tap(160, 290);
+  assert(
+    !(await p.evaluate(() => sockets[0].sent.some((e) => e.type === "mouse"))),
+  );
+  await p.evaluate(() => showFrame());
+  await p.waitForSelector("#rdp-status-card.hidden", { state: "attached" });
+  await p.tap("#rdp-kbd-toggle-btn");
+  assert.equal(await p.inputValue("#rdp-text-input"), "保留输入");
+  await p.tap("#rdp-text-send-btn");
+  assert.equal(
+    await p.evaluate(() => document.activeElement.id),
+    "rdp-text-input",
+  );
+  await p.tap("#rdp-chat-btn");
+  await p.evaluate(() => sockets[0].close());
+  await p.tap("#rdp-return-btn");
+  await p.waitForFunction(() => sockets[1]?.readyState === 1);
+  assert.equal(
+    await p.evaluate(() => new URL(sockets[1].url).searchParams.get("node")),
+    "mac",
+  );
+  await p.evaluate(() => showFrame());
+  await p.waitForSelector("#rdp-status-card.hidden", { state: "attached" });
+  await p.tap("#rdp-chat-btn");
+  await p.tap("#rdp-return-close");
+  assert(!(await p.isVisible("#rdp-return-bar")));
+  assert(await p.evaluate(() => sockets[1].readyState === 3));
+});
+
+test("编辑旧问题不抹掉草稿，多行输入时滚动按钮不遮挡，更新可取消", async (t) => {
+  const p = await start(browser, 390, 744);
+  t.after(() => p.close());
+  await select(p, "s0");
+  const draft = "我正在编辑\n第二行\n第三行\n第四行";
+  await p.fill("#composer-input", draft);
+  await p.click("[data-edit-msg]");
+  const after = draft + "\n帮我看一下这个项目";
+  assert.equal(await p.inputValue("#composer-input"), after);
+  await select(p, "s1");
+  await select(p, "s0");
+  assert.equal(await p.inputValue("#composer-input"), after);
+  await p.evaluate(() => {
+    document.getElementById("scroll-bottom-btn").classList.add("visible");
+    document.getElementById("update-notice").classList.remove("hidden");
+  });
+  await p.click("#update-reload-btn");
+  await p.click("#dialog-cancel-btn");
+  assert.equal(await p.inputValue("#composer-input"), after);
+  const toLatest = await p.locator("#scroll-bottom-btn").boundingBox();
+  assert(
+    toLatest.y + toLatest.height <=
+      (await p.locator("#composer-input").boundingBox()).y,
+  );
+  assert(!p.posts.length);
+});
+
+test("对话目录支持跳到提问、搜索回复、加载更早内容和返回最新", async (t) => {
+  const all = Array.from({ length: 56 }, (_, i) =>
+    i % 2 === 0
+      ? {
+          id: "m" + i,
+          role: "user",
+          text: "第" + i + "次测试，检查设备显示器与连接状态",
+          createdAt: Date.now(),
+        }
+      : {
+          id: "m" + i,
+          role: "assistant",
+          parts: [
+            {
+              type: "text",
+              text: "模拟回复 <img> " + i + "，已完成检查，没有发现错误",
+            },
+          ],
+          createdAt: Date.now(),
+        },
+  );
+  const p = await start(browser, 1220, 730, async (r, k, req) => {
+    if (!k.endsWith("/s0/messages")) return false;
+    const params = new URL(req.url()).searchParams;
+    const end = params.has("before")
+      ? all.findIndex((x) => x.id === params.get("before"))
+      : all.length;
+    const first = Math.max(0, end - Number(params.get("limit")));
+    await r.fulfill({
+      json: {
+        messages: all.slice(first, end),
+        total: all.length,
+        hasMore: first > 0,
+        session: sessions[0],
+      },
+    });
+    return true;
+  });
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.click("#chat-index-btn");
+  assert.equal(await p.locator("[data-jump]").count(), 12);
+  await p.fill("#chat-index-search", "<img> 17");
+  assert.equal(await p.locator("[data-jump]").count(), 0);
+  await p.click("#chat-index-more");
+  await p.waitForSelector("[data-jump]");
+  assert.equal(await p.locator("#chat-index-list img").count(), 0);
+  await p.press("#chat-index-search", "Enter");
+  assert(!(await p.isVisible("#chat-index")));
+  const visible = async (n) =>
+    p
+      .locator('[data-msg-id="m' + n + '"]')
+      .evaluate(
+        (e) =>
+          Math.abs(
+            e.getBoundingClientRect().top -
+              document.getElementById("chat-scroll").getBoundingClientRect()
+                .top -
+              16,
+          ) < 3,
+      );
+  assert(await visible(17));
+  await p.click("#chat-index-btn");
+  await p.fill("#chat-index-search", "次测试");
+  for (let i = 0; i < 6; i++) await p.press("#chat-index-search", "ArrowDown");
+  await p.press("#chat-index-search", "Enter");
+  assert(await visible(42));
+  await p.setViewportSize({ width: 390, height: 820 });
+  await p.click("#chat-index-btn");
+  await p.click("#chat-index-latest");
+  assert(
+    await p
+      .locator("#chat-scroll")
+      .evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight < 2),
+  );
+  await p.click("#chat-index-btn");
+  assert(await p.evaluate(() => __agentHubHandleBack()));
+  assert(!(await p.isVisible("#chat-index")));
+});
+
+test("远控可选另一台且不切换对话设备，云端会话必须先选目标", async (t) => {
+  const cloud = { id: "cloud", name: "云端", online: true, supportsRdp: false };
+  const p = await start(browser, 1250, 720, async (r, k) => {
+    if (k.endsWith("/nodes")) {
+      await r.fulfill({ json: { nodes: [nodes[0], cloud] } });
+      return true;
+    }
+    return false;
+  });
+  t.after(() => p.close());
+  await p.click("#rdp-target-select");
+  assert.equal(await p.locator("#node-menu [data-open-rdp]").count(), 1);
+  await p.keyboard.press("Escape");
+  await p.click("#pill-node");
+  await p.click('[data-pick-node="cloud"]');
+  await p.click("#rdp-open-btn");
+  assert.equal(await p.evaluate(() => sockets.length), 0);
+  await p.click('[data-open-rdp="mac"]');
+  await p.waitForFunction(() => sockets[0]?.readyState === 1);
+  assert.equal(
+    await p.evaluate(() => new URL(sockets[0].url).searchParams.get("node")),
+    "mac",
+  );
+  assert.equal(
+    await p.evaluate(() => MeshPilotBridge.getActiveNodeId()),
+    "cloud",
+  );
+});
+
+test("桌面自适应后落点正确，支持切换原尺寸和退出全屏", async (t) => {
+  const p = await start(browser, 1024, 768);
+  t.after(() => p.close());
+  await open(p);
+  const box = () => p.locator("#rdp-canvas").boundingBox();
+  const rect = await box();
+  assert.equal(rect.width, 1024);
+  assert.equal(rect.height, 576);
+  for (const n of [0.03, 0.5, 0.95]) {
+    await p.mouse.click(
+      rect.x + rect.width * n,
+      rect.y + rect.height * (1 - n),
+    );
+    const down = await p.evaluate(() =>
+      sockets[0].sent.filter((x) => x.action === "down").at(-1),
+    );
+    assert(Math.abs(down.x - n) < 0.003 && Math.abs(down.y - (1 - n)) < 0.003);
+  }
+  await p.click("#rdp-bar-more");
+  await p.click("#rdp-pop-scale-btn");
+  assert.equal((await box()).width, 640);
+  await p.click("#rdp-bar-more");
+  await p.click("#rdp-pop-scale-btn");
+  await p.click("#rdp-bar-fullscreen");
+  await p.waitForFunction(
+    () => document.fullscreenElement?.id === "rdp-overlay",
+  );
+  await p.click("#rdp-exit-fullscreen");
+  await p.waitForFunction(() => !document.fullscreenElement);
+  await p.setViewportSize({ width: 825, height: 610 });
+  await p.waitForFunction(
+    () =>
+      Math.round(
+        document.getElementById("rdp-canvas").getBoundingClientRect().width,
+      ) === 825,
   );
 });
