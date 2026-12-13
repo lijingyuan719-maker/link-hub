@@ -102,6 +102,49 @@ func truncateStr(s string, maxRunes int) string {
 	return string(r[:maxRunes])
 }
 
+func compactStepsSlice(raw any) []map[string]any {
+	var items []map[string]any
+	switch arr := raw.(type) {
+	case []any:
+		items = make([]map[string]any, 0, len(arr))
+		for _, it := range arr {
+			if m, ok := it.(map[string]any); ok {
+				items = append(items, m)
+			}
+		}
+	case []map[string]any:
+		items = arr
+	default:
+		return nil
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	limit := len(items)
+	if limit > 24 {
+		limit = 24
+	}
+	res := make([]map[string]any, 0, limit)
+	for _, m := range items[:limit] {
+		entry := make(map[string]any, 2)
+		if title, ok := m["title"].(string); ok && strings.TrimSpace(title) != "" {
+			entry["title"] = truncateStr(strings.TrimSpace(title), 140)
+		} else if step, ok := m["step"].(string); ok && strings.TrimSpace(step) != "" {
+			entry["title"] = truncateStr(strings.TrimSpace(step), 140)
+		}
+		if status, ok := m["status"].(string); ok && strings.TrimSpace(status) != "" {
+			entry["status"] = strings.TrimSpace(status)
+		}
+		if len(entry) > 0 {
+			res = append(res, entry)
+		}
+	}
+	if len(res) == 0 {
+		return nil
+	}
+	return res
+}
+
 func compactToolInput(raw any) any {
 	if raw == nil {
 		return nil
@@ -119,13 +162,32 @@ func compactToolInput(raw any) any {
 	default:
 		return nil
 	}
-	out := make(map[string]any, 4)
+	out := make(map[string]any, 6)
 	for _, k := range []string{"ServerName", "ToolName", "Path", "AbsolutePath", "TargetFile", "file_path", "path", "CommandLine", "DirectoryPath", "SearchDirectory", "Query", "Pattern"} {
 		if val, ok := obj[k]; ok && val != nil {
 			if sv, ok2 := val.(string); ok2 {
 				out[k] = truncateStr(sv, 120)
 			} else {
 				out[k] = val
+			}
+		}
+	}
+	// 保留步骤清单与执行方案摘要，确保历史会话刷新与 WS 同步后仍可直接渲染节点进度卡与方案卡
+	if steps := compactStepsSlice(obj["steps"]); len(steps) > 0 {
+		out["steps"] = steps
+	}
+	if expl, ok := obj["explanation"].(string); ok && strings.TrimSpace(expl) != "" {
+		out["explanation"] = truncateStr(strings.TrimSpace(expl), 240)
+	}
+	if planRaw, ok := obj["plan"]; ok && planRaw != nil {
+		switch pv := planRaw.(type) {
+		case string:
+			if strings.TrimSpace(pv) != "" {
+				out["plan"] = truncateStr(pv, 4000)
+			}
+		case []any, []map[string]any:
+			if steps := compactStepsSlice(pv); len(steps) > 0 {
+				out["plan"] = steps
 			}
 		}
 	}

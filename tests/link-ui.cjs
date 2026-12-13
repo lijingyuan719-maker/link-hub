@@ -1417,3 +1417,157 @@ test("连续高延迟才触发自动省流，手动画质不会被改变", async
   });
   assert.equal((await configs()).at(-1), "hd");
 });
+
+test("任务规划方案卡与执行节点进度卡独立展示并支持实时刷新与折叠", async (t) => {
+  const customMessages = [
+    { id: "u-plan", role: "user", text: "帮我完成发布流程", createdAt: Date.now() - 5000 },
+    {
+      id: "a-plan",
+      role: "assistant",
+      createdAt: Date.now() - 1000,
+      parts: [
+        {
+          type: "tool",
+          toolId: "tool-plan-ok",
+          toolName: "exit_plan_mode",
+          status: "completed",
+          input: { plan: "### 发布计划\n1. 先跑单测\n2. 再热更新" },
+          output: "Plan mode is off.",
+        },
+        {
+          type: "tool",
+          toolId: "tool-steps-1",
+          toolName: "update_steps",
+          status: "completed",
+          input: {
+            steps: [
+              { title: "运行单元测试", status: "in_progress" },
+              { title: "构建发布产物", status: "pending" },
+            ],
+          },
+          output: "OK",
+        },
+        {
+          type: "tool",
+          toolId: "tool-cmd-1",
+          toolName: "run_command",
+          status: "completed",
+          input: { CommandLine: "go test ./..." },
+          output: "PASS",
+        },
+        {
+          type: "tool",
+          toolId: "tool-steps-2",
+          toolName: "update_steps",
+          status: "completed",
+          input: {
+            explanation: "已完成前两步，准备发布",
+            steps: [
+              { title: "运行单元测试", status: "done" },
+              { title: "构建发布产物", status: "done" },
+              { title: "安全热更新", status: "in_progress" },
+              { title: "线上核验", status: "pending" },
+            ],
+          },
+          output: "OK",
+        },
+        {
+          type: "tool",
+          toolId: "tool-plan-err",
+          toolName: "exit_plan_mode",
+          status: "error",
+          input: { plan: "误调用" },
+          output: "ERROR: unknown tool",
+        },
+        { type: "text", text: "正在继续处理。" },
+      ],
+    },
+  ];
+  const p = await start(browser, 1440, 900, async (r, key) => {
+    if (key === "/hub/api/sessions/s0/messages") {
+      await r.fulfill({
+        json: {
+          session: sessions[0],
+          messages: customMessages,
+          total: customMessages.length,
+        },
+      });
+      return true;
+    }
+    return false;
+  });
+  t.after(() => p.close());
+  await p.fill("#session-search", "mac 前端");
+  await p.press("#session-search", "Enter");
+  await p.waitForSelector(".agent-steps-card");
+
+  // 验证执行节点卡使用最新一次快照（4 个节点，2/4 已完成），且默认展开
+  assert.equal(await p.locator(".agent-step-node").count(), 4);
+  assert.equal(await p.locator(".agent-step-node.st-done").count(), 2);
+  assert.equal(await p.locator(".agent-step-node.st-in_progress").count(), 1);
+  assert.equal(await p.locator(".agent-step-node.st-pending").count(), 1);
+  const pill = await p.locator(".agent-steps-pill").textContent();
+  assert.match(pill, /2\/4/);
+
+  // 折叠后仍展示当前步骤摘要，再点可重新展开
+  await p.click("[data-toggle-steps-card]");
+  assert.equal(await p.locator(".agent-steps-card.collapsed").count(), 1);
+  assert.match(await p.locator(".agent-steps-sub").textContent(), /安全热更新/);
+  await p.click("[data-toggle-steps-card]");
+  assert.equal(await p.locator(".agent-steps-card.collapsed").count(), 0);
+
+  // 验证成功提交的执行方案以 Markdown 折叠卡片展示而非原始 JSON
+  assert.equal(await p.locator(".agent-plan-card.collapsed").count(), 1);
+  await p.click("[data-toggle-plan-card]");
+  assert.equal(await p.locator(".agent-plan-card.collapsed").count(), 0);
+  const planHtml = await p.locator(".agent-plan-md").innerHTML();
+  assert.match(planHtml, /<h3[^>]*>发布计划<\/h3>/);
+  assert.match(planHtml, /先跑单测/);
+
+  // 展开 Worked 详情，确认已提升的 update_steps 去重不刷屏，但真实命令和失败工具仍保留可见
+  await p.click("[data-toggle-work]");
+  const verbs = await p.locator(".work-step-verb").allTextContents();
+  assert(!verbs.includes("更新执行步骤"), `重复的 update_steps 应去重，实际: ${verbs.join(", ")}`);
+  assert(verbs.includes("执行命令"), `真实工具调用应保留，实际: ${verbs.join(", ")}`);
+  assert(verbs.includes("提交执行方案"), `失败的 exit_plan_mode 应如实保留，实际: ${verbs.join(", ")}`);
+
+  // 验证流式推送新的 update_steps（含后置 parameters 补推）可实时推进执行节点卡到 4/4 全部完成
+  await p.evaluate(() => {
+    const hs = window.hubSocket;
+    hs.recv({
+      type: "session.tool.called",
+      data: { sessionID: "s0", assistantMessageID: "a-plan", id: "tool-steps-3" },
+    });
+    hs.recv({
+      type: "session.tool.progress",
+      data: {
+        sessionID: "s0",
+        assistantMessageID: "a-plan",
+        id: "tool-steps-3",
+        metadata: { toolCalls: [{ tool: "update_steps" }] },
+      },
+    });
+    hs.recv({
+      type: "session.tool.success",
+      data: {
+        sessionID: "s0",
+        assistantMessageID: "a-plan",
+        id: "tool-steps-3",
+        input: {
+          steps: [
+            { title: "运行单元测试", status: "done" },
+            { title: "构建发布产物", status: "done" },
+            { title: "安全热更新", status: "done" },
+            { title: "线上核验", status: "done" },
+          ],
+        },
+        content: [{ type: "text", text: "OK" }],
+      },
+    });
+  });
+  await p.waitForFunction(() =>
+    (document.querySelector(".agent-steps-pill")?.textContent || "").includes("4/4"),
+  );
+  assert.equal(await p.locator(".agent-step-node.st-done").count(), 4);
+  assert.equal(await p.locator(".agent-steps-card.is-all-done").count(), 1);
+});

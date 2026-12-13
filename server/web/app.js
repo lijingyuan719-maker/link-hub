@@ -1771,11 +1771,224 @@
     return segs.length ? segs[segs.length - 1] : String(p);
   }
 
+  function parseToolInputObj(raw) {
+    if (!raw) return null;
+    if (typeof raw === "object") return raw;
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw);
+        return (parsed && typeof parsed === "object") ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function getToolRawName(p) {
+    if (!p) return "";
+    if (Array.isArray(p.subTools) && p.subTools.length === 1 && p.subTools[0]) {
+      return String(p.subTools[0]);
+    }
+    return String(p.toolName || "");
+  }
+
+  function normalizeStepStatus(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "done" || s === "completed") return "done";
+    if (s === "in_progress" || s === "inprogress" || s === "running") return "in_progress";
+    if (s === "failed" || s === "error") return "failed";
+    if (s === "skipped" || s === "canceled" || s === "cancelled") return "skipped";
+    return "pending";
+  }
+
+  function extractStepsFromPart(p) {
+    if (!p || p.type !== "tool" || p.status === "error") return null;
+    const name = getToolRawName(p);
+    if (name !== "update_steps" && name !== "update_plan") return null;
+    const inp = parseToolInputObj(p.input);
+    if (!inp) return null;
+    const rawArr = Array.isArray(inp.steps) ? inp.steps : (Array.isArray(inp.plan) ? inp.plan : null);
+    if (!rawArr || !rawArr.length) return null;
+    const steps = [];
+    for (const item of rawArr) {
+      if (!item || typeof item !== "object") continue;
+      const title = String(item.title || item.step || "").trim();
+      if (!title) continue;
+      steps.push({ title, status: normalizeStepStatus(item.status) });
+    }
+    if (!steps.length) return null;
+    const explanation = typeof inp.explanation === "string" ? inp.explanation.trim() : "";
+    return { steps, explanation, toolId: p.toolId || "" };
+  }
+
+  function extractPlanSummary(planText) {
+    const lines = String(planText || "").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const cleaned = rawLine
+        .replace(/^\s*#{1,6}\s*/, "")
+        .replace(/^\s*[-*+>]\s*/, "")
+        .replace(/^\s*\d+[.)、]\s*/, "")
+        .replace(/\*\*(.*?)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim();
+      if (cleaned) return cleaned.slice(0, 68);
+    }
+    return "查看完整执行方案";
+  }
+
+  function extractPlanFromPart(p) {
+    if (!p || p.type !== "tool" || p.status === "error") return null;
+    const name = getToolRawName(p);
+    if (name !== "exit_plan_mode") return null;
+    const cacheKey = `${state.currentSessionId || ""}:${p.toolId || ""}`;
+    const cached = p.toolId ? state.toolDetailsCache.get(cacheKey) : null;
+    const inp = parseToolInputObj(cached && cached.input ? cached.input : p.input);
+    if (!inp || typeof inp.plan !== "string" || !inp.plan.trim()) return null;
+    const plan = inp.plan.trim();
+    return {
+      toolId: p.toolId || "",
+      plan,
+      summary: extractPlanSummary(plan),
+      detailOmitted: Boolean(p.detailOmitted && !cached),
+    };
+  }
+
+  function renderStepsCard(msgId, snapshot, isLiveTurn) {
+    if (!snapshot || !snapshot.steps || !snapshot.steps.length) return "";
+    const steps = snapshot.steps;
+    const total = steps.length;
+    const doneCount = steps.filter((s) => s.status === "done").length;
+    const failedCount = steps.filter((s) => s.status === "failed").length;
+    const activeSteps = steps.filter((s) => s.status === "in_progress");
+    const allDone = doneCount === total;
+    const hasRunning = isLiveTurn && activeSteps.length > 0;
+    const pct = Math.round((doneCount / total) * 100);
+
+    const cardKey = `steps:${msgId}`;
+    const collapsed = state.workToggleOverrides.has(cardKey)
+      ? state.workToggleOverrides.get(cardKey)
+      : false;
+
+    let pillCls = "neutral";
+    let pillText = `${doneCount}/${total} 已完成`;
+    if (failedCount > 0) {
+      pillCls = "err";
+      pillText = `异常 · ${doneCount}/${total}`;
+    } else if (allDone) {
+      pillCls = "done";
+      pillText = `${total}/${total} 全部完成`;
+    } else if (hasRunning) {
+      pillCls = "live";
+      pillText = `进行中 · ${doneCount}/${total}`;
+    }
+
+    const headSub = activeSteps.length > 0
+      ? activeSteps.map((s) => s.title).join(" / ")
+      : (snapshot.explanation || (allDone ? "所有规划节点已完成" : ""));
+
+    const nodesHtml = collapsed ? "" : steps.map((s, idx) => {
+      const st = s.status;
+      let badgeHtml = `${idx + 1}`;
+      let tagHtml = "";
+      if (st === "done") {
+        badgeHtml = "✓";
+      } else if (st === "in_progress") {
+        badgeHtml = isLiveTurn ? `<span class="step-node-pulse"></span>` : `${idx + 1}`;
+        tagHtml = `<span class="agent-step-tag live">${isLiveTurn ? "进行中" : "已停在此步"}</span>`;
+      } else if (st === "failed") {
+        badgeHtml = "✕";
+        tagHtml = `<span class="agent-step-tag err">失败</span>`;
+      } else if (st === "skipped") {
+        badgeHtml = "–";
+        tagHtml = `<span class="agent-step-tag muted">已跳过</span>`;
+      }
+      return `
+        <div class="agent-step-node st-${esc(st)}${isLiveTurn && st === "in_progress" ? " is-live" : ""}">
+          <span class="agent-step-badge" aria-hidden="true">${badgeHtml}</span>
+          <div class="agent-step-content">
+            <span class="agent-step-title">${esc(s.title)}</span>
+            ${tagHtml}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const headDotHtml = hasRunning
+      ? `<span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span>`
+      : `<span class="agent-steps-dot ${allDone ? "done" : failedCount > 0 ? "err" : ""}"></span>`;
+
+    return `
+      <div class="agent-steps-card ${collapsed ? "collapsed" : ""} ${allDone ? "is-all-done" : ""}">
+        <div class="agent-steps-head" data-toggle-steps-card="${esc(cardKey)}">
+          <div class="agent-steps-head-left">
+            ${headDotHtml}
+            <span class="agent-steps-title">执行节点</span>
+            ${collapsed && headSub ? `<span class="agent-steps-sub" title="${esc(headSub)}">${esc(headSub)}</span>` : ""}
+          </div>
+          <div class="agent-steps-head-right">
+            <span class="agent-steps-pill ${pillCls}">${esc(pillText)}</span>
+            ${WORK_CHEV_SVG}
+          </div>
+        </div>
+        <div class="agent-steps-progress" aria-hidden="true">
+          <i class="${hasRunning ? "is-live" : allDone ? "is-done" : failedCount > 0 ? "is-err" : ""}" style="width:${pct}%"></i>
+        </div>
+        <div class="agent-steps-body-wrap">
+          <div class="agent-steps-body-inner">
+            ${snapshot.explanation && !collapsed ? `<div class="agent-steps-note">${esc(snapshot.explanation)}</div>` : ""}
+            <div class="agent-steps-list">${nodesHtml}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPlanCard(msgId, planItem, idx, defaultExpanded) {
+    if (!planItem || !planItem.plan) return "";
+    const planKey = `plan:${msgId}:${idx}`;
+    const collapsed = state.workToggleOverrides.has(planKey)
+      ? state.workToggleOverrides.get(planKey)
+      : !defaultExpanded;
+    const bodyHtml = collapsed ? "" : `<div class="agent-plan-md md-body">${renderMarkdown(planItem.plan)}</div>`;
+    return `
+      <div class="agent-plan-card ${collapsed ? "collapsed" : ""}">
+        <div class="agent-plan-head" data-toggle-plan-card="${esc(planKey)}" data-tool-id="${esc(planItem.toolId || "")}" data-omitted="${planItem.detailOmitted ? "1" : ""}">
+          <div class="agent-plan-head-left">
+            <span class="agent-plan-badge">执行方案</span>
+            <span class="agent-plan-summary" title="${esc(planItem.summary)}">${esc(planItem.summary)}</span>
+          </div>
+          <div class="agent-plan-head-right">
+            <span class="agent-plan-toggle-hint">${collapsed ? "展开" : "收起"}</span>
+            ${WORK_CHEV_SVG}
+          </div>
+        </div>
+        <div class="agent-plan-body-wrap">
+          <div class="agent-plan-body-inner">${bodyHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
   function formatToolStep(p) {
     const rawName = (p.subTools && p.subTools.length) ? p.subTools.join(", ") : (p.toolName || "工具调用");
-    let inp = p.input;
-    if (typeof inp === "string") {
-      try { inp = JSON.parse(inp); } catch {}
+    let inp = parseToolInputObj(p.input);
+    if ((rawName === "update_steps" || rawName === "update_plan") && inp) {
+      const snap = extractStepsFromPart(p);
+      if (snap) {
+        const done = snap.steps.filter((s) => s.status === "done").length;
+        const active = snap.steps.find((s) => s.status === "in_progress");
+        const target = active ? `${done}/${snap.steps.length} · ${active.title}` : `${done}/${snap.steps.length} 完成`;
+        return { verb: "更新执行步骤", target, dim: true };
+      }
+      return { verb: "更新执行步骤", target: "", dim: true };
+    }
+    if (rawName === "exit_plan_mode") {
+      const target = (inp && typeof inp.plan === "string") ? extractPlanSummary(inp.plan) : "";
+      return { verb: "提交执行方案", target, dim: false };
+    }
+    if (rawName === "enter_plan_mode") {
+      return { verb: "进入规划模式", target: "", dim: true };
     }
     if (rawName === "call_mcp_tool" && inp && typeof inp === "object") {
       const srv = MCP_SERVER_LABELS[inp.ServerName] || inp.ServerName || "远程工具";
@@ -1981,9 +2194,28 @@
     const activeTurnMatch = lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1);
     const isLiveTurn = (state.streaming || Boolean(m.pending)) && activeTurnMatch;
 
+    // 提取本轮结构化执行节点快照（取最新一次有效 update_steps/update_plan）与已提交的执行方案卡
+    let latestStepsSnap = null;
+    const planCards = [];
+    const promotedPartSet = new Set();
+    for (const p of parts) {
+      const snap = extractStepsFromPart(p);
+      if (snap) {
+        latestStepsSnap = snap;
+        promotedPartSet.add(p);
+        continue;
+      }
+      const planItem = extractPlanFromPart(p);
+      if (planItem) {
+        planCards.push(planItem);
+        promotedPartSet.add(p);
+      }
+    }
+
     // 模仿 ChatGPT / Codex：严格按真实发生的时间线顺序穿插渲染「思考/工具」与「正文段落」
     const blocks = [];
     for (const p of parts) {
+      if (promotedPartSet.has(p)) continue;
       if (p.type === "reasoning" || p.type === "tool") {
         const prev = blocks[blocks.length - 1];
         if (prev && prev.kind === "work") {
@@ -2002,6 +2234,10 @@
     }
 
     const textBlocks = blocks.filter((b) => b.kind === "text");
+    const planCardsHtml = planCards.map((it, idx) =>
+      renderPlanCard(msgId, it, idx, isLiveTurn && textBlocks.length === 0 && idx === planCards.length - 1)
+    ).join("");
+    const stepsCardHtml = latestStepsSnap ? renderStepsCard(msgId, latestStepsSnap, isLiveTurn) : "";
     let workGroupSeq = 0;
     const timelineHtml = blocks.map((b, bIdx) => {
       const isLastBlock = bIdx === blocks.length - 1;
@@ -2058,7 +2294,7 @@
       : "";
 
     const pendingPhase = state.livePhase || "云端正在运行中，等待回复…";
-    const body = (timelineHtml + passiveMediaHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
+    const body = (planCardsHtml + stepsCardHtml + timelineHtml + passiveMediaHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
 
     let actionsHtml = "";
     if (!isLiveTurn && textBlocks.length > 0) {
@@ -3473,12 +3709,14 @@
       const tp = m.parts.find((p) => p.type === "tool" && p.toolId === d.id);
       if (tp && d.metadata && Array.isArray(d.metadata.toolCalls)) {
         tp.subTools = d.metadata.toolCalls.map((t) => t.tool).filter(Boolean);
-          if (tp.subTools.length === 1) tp.toolName = tp.subTools[0];
+        if (tp.subTools.length === 1) tp.toolName = tp.subTools[0];
       }
+      if (tp && d.input) tp.input = d.input;
     } else if (ev.type === "session.tool.success" || ev.type === "session.tool.error") {
       const tp = m.parts.find((p) => p.type === "tool" && p.toolId === d.id);
       if (tp) {
         tp.status = ev.type === "session.tool.success" ? "completed" : "error";
+        if (d.input) tp.input = d.input;
         if (Array.isArray(d.content)) {
           tp.output = d.content.filter((c) => c.type === "text").map((c) => c.text).join("\n");
         }
@@ -5174,6 +5412,36 @@
     if (fileChip) {
       if (await copyToClipboard(fileChip.dataset.copyPath)) {
         showToast("已复制文件路径", "success");
+      }
+      return;
+    }
+    const stepsHead = e.target.closest("[data-toggle-steps-card]");
+    if (stepsHead) {
+      const cid = stepsHead.dataset.toggleStepsCard;
+      const box = stepsHead.closest(".agent-steps-card");
+      const curCollapsed = box ? box.classList.contains("collapsed") : false;
+      state.workToggleOverrides.set(cid, !curCollapsed);
+      renderMessages("none");
+      return;
+    }
+    const planHead = e.target.closest("[data-toggle-plan-card]");
+    if (planHead) {
+      const pid = planHead.dataset.togglePlanCard;
+      const box = planHead.closest(".agent-plan-card");
+      const curCollapsed = box ? box.classList.contains("collapsed") : true;
+      const nextCollapsed = !curCollapsed;
+      state.workToggleOverrides.set(pid, nextCollapsed);
+      renderMessages("none");
+      const toolId = planHead.dataset.toolId || "";
+      const omitted = planHead.dataset.omitted === "1";
+      const sid = state.currentSessionId;
+      const cacheKey = `${sid || ""}:${toolId}`;
+      if (!nextCollapsed && omitted && sid && toolId && !state.toolDetailsCache.has(cacheKey)) {
+        try {
+          const det = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tools/${encodeURIComponent(toolId)}`);
+          state.toolDetailsCache.set(cacheKey, det);
+          if (state.currentSessionId === sid) renderMessages("none");
+        } catch {}
       }
       return;
     }

@@ -565,6 +565,13 @@ readLoop:
 						})
 					} else if toolInfo != nil && toolInfo["parameters"] != nil {
 						parts[idx].Input = toolInfo["parameters"]
+						// 工具参数可能晚于首次 step_update 才完整到达，实时补推给前端确保步骤节点卡与参数摘要即时刷新
+						t.hub.publishSSE("session.tool.called", map[string]any{
+							"sessionID":          sessionID,
+							"assistantMessageID": assistantMsgID,
+							"id":                 toolID,
+							"input":              parts[idx].Input,
+						})
 					}
 
 					isActive := upperState == "" || upperState == "ACTIVE" || upperState == "RUNNING" || upperState == "PENDING" || upperState == "IN_PROGRESS"
@@ -589,6 +596,7 @@ readLoop:
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
+								"input":              parts[idx].Input,
 								"content":            []map[string]any{{"type": "text", "text": output}},
 							})
 						} else {
@@ -598,6 +606,7 @@ readLoop:
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
+								"input":              parts[idx].Input,
 								"content":            []map[string]any{{"type": "text", "text": output}},
 							})
 						}

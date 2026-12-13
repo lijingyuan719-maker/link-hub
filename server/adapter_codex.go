@@ -231,6 +231,77 @@ func (s *codexStream) item(method string, ev codexEvent) {
 	}
 }
 
+type codexPlanStep struct {
+	Step   string `json:"step"`
+	Status string `json:"status"`
+}
+
+type codexPlanEvent struct {
+	ThreadID    string          `json:"threadId"`
+	TurnID      string          `json:"turnId"`
+	Explanation string          `json:"explanation"`
+	Plan        []codexPlanStep `json:"plan"`
+}
+
+func normalizeCodexPlanStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "completed", "done":
+		return "done"
+	case "inprogress", "in_progress", "running":
+		return "in_progress"
+	case "failed", "error":
+		return "failed"
+	case "skipped", "canceled", "cancelled":
+		return "skipped"
+	default:
+		return "pending"
+	}
+}
+
+// updatePlan 将 Codex 的 turn/plan/updated 事件统一映射为前端可渲染的 update_steps 节点快照
+func (s *codexStream) updatePlan(ev codexPlanEvent) {
+	if len(ev.Plan) == 0 {
+		return
+	}
+	steps := make([]map[string]any, 0, len(ev.Plan))
+	for _, item := range ev.Plan {
+		title := strings.TrimSpace(item.Step)
+		if title == "" {
+			continue
+		}
+		steps = append(steps, map[string]any{
+			"title":  title,
+			"status": normalizeCodexPlanStatus(item.Status),
+		})
+	}
+	if len(steps) == 0 {
+		return
+	}
+	input := map[string]any{"steps": steps}
+	if expl := strings.TrimSpace(ev.Explanation); expl != "" {
+		input["explanation"] = expl
+	}
+	const planItemKey = "__codex_plan__"
+	id := s.turn.assistantID + "-plan"
+	parts := s.result.parts
+	idx, exists := s.items[planItemKey]
+	if !exists {
+		idx = len(parts)
+		parts = append(parts, HubPart{Type: "tool", ToolID: id, ToolName: "update_steps", Status: "completed", Input: input})
+		s.items[planItemKey] = idx
+	} else {
+		parts[idx].Input = input
+		parts[idx].Status = "completed"
+	}
+	s.result.parts = parts
+	s.publish("session.tool.called", map[string]any{"id": id, "input": input})
+	s.publish("session.tool.progress", map[string]any{"id": id, "metadata": map[string]any{"toolCalls": []map[string]string{{"tool": "update_steps"}}}})
+	s.publish("session.tool.success", map[string]any{"id": id, "input": input, "content": []map[string]string{{"type": "text", "text": "OK"}}})
+	if h := s.turn.hub; h != nil {
+		h.setActiveTurn(s.turn.sessionID, &HubMessage{ID: s.turn.assistantID, Role: "assistant", CreatedAt: time.Now().UnixMilli(), Model: s.turn.model, Parts: append([]HubPart(nil), parts...)})
+	}
+}
+
 func (c *codexRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	s := &codexStream{turn: t, items: make(map[string]int)}
 	s.result.err = c.drive(ctx, s)
@@ -407,6 +478,13 @@ func (c *codexRuntime) drive(ctx context.Context, s *codexStream) error {
 				timer.Stop()
 			case "":
 				switch m.Method {
+				case "turn/plan/updated":
+					var pe codexPlanEvent
+					if err := json.Unmarshal(m.Params, &pe); err == nil {
+						if (pe.ThreadID == "" || pe.ThreadID == s.result.threadID) && (pe.TurnID == "" || pe.TurnID == s.turnID) {
+							s.updatePlan(pe)
+						}
+					}
 				case "item/started", "item/completed", "item/agentMessage/delta", "turn/completed":
 					var ev codexEvent
 					if err := json.Unmarshal(m.Params, &ev); err != nil {
