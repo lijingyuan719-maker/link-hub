@@ -148,3 +148,79 @@ func TestInputRejected(t *testing.T) {
 		t.Fatalf("拒绝输入应报错：%v", err)
 	}
 }
+
+// 使用实际 WebSocket 入口和假节点，覆盖握手、键鼠回执、热更新占用计数与退出松键。
+func TestRdpInputSession(t *testing.T) {
+	received := make(chan string, 4)
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rdp/info":
+			fmt.Fprint(w, `{"displays":[]}`)
+		case "/rdp/frame":
+			<-r.Context().Done()
+		case "/rdp/input":
+			b, _ := io.ReadAll(r.Body)
+			received <- string(b)
+			fmt.Fprint(w, `{"ok":true}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer node.Close()
+	proxy := NewRDPProxy(&NodeManager{nodes: []NodeConfig{{ID: "test", RDPURL: node.URL, SupportsRDP: true, Token: "test"}}})
+	defer proxy.client.CloseIdleConnections()
+	hub := httptest.NewServer(http.HandlerFunc(proxy.HandleWebSocket))
+	defer hub.Close()
+	conn, err := net.DialTimeout("tcp", hub.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	fmt.Fprintf(conn, "GET /?node=test HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+	ws := &wsConn{conn: conn, br: bufio.NewReader(conn)}
+	res, err := http.ReadResponse(ws.br, nil)
+	if err != nil || res.StatusCode != 101 {
+		t.Fatalf("握手失败 %v", err)
+	}
+	defer res.Body.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	if _, _, err := ws.readFrame(); err != nil || proxy.active.Load() != 1 {
+		t.Fatalf("连接未纳入计数 %v", err)
+	}
+	payload := `{"type":"key","action":"down","code":"KeyA","inputSeq":7}`
+	if err := ws.writeFrame(1, []byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	_, ack, err := ws.readFrame()
+	var msg struct {
+		Type     string
+		InputSeq int
+	}
+	if err != nil || json.Unmarshal(ack, &msg) != nil || msg.Type != "rdp.inputAck" || msg.InputSeq != 7 {
+		t.Fatalf("未收到正确回执 %s %v", ack, err)
+	}
+	if err := ws.writeFrame(8, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, expect := range []string{payload, `{"type":"mouse","action":"release_all"}`} {
+		select {
+		case got := <-received:
+			if got != expect {
+				t.Fatalf("顺序错误 %s", got)
+			}
+		case <-ctx.Done():
+			t.Fatal("输入或释放没有送达")
+		}
+	}
+	for proxy.active.Load() != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("退出未释放热更新占用")
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
