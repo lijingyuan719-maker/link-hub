@@ -199,6 +199,10 @@
     windowBytes: 0,
     windowFrames: 0,
     statsTimer: null,
+    inputSeq: 0,
+    inputProbe: null,
+    inputLatency: null,
+    appPaused: false,
     // 缩放与平移
     zoom: 1,
     panX: 0,
@@ -209,7 +213,10 @@
     rightClickArmed: false,
     cursorX: 0.5,
     cursorY: 0.5,
-    lastMoveAt: 0,
+    lastMoveAt: -Infinity,
+    lastWheelAt: -Infinity,
+    wheelTarget: null,
+    lastTouchWheelAt: -Infinity,
     wheelAccX: 0,
     wheelAccY: 0,
     wheelTimer: null,
@@ -598,7 +605,10 @@
           pane.decoderWaitingKey = false;
         }
         if (!pane.decoder || pane.decoder.state !== "configured") return;
-        if (pane.decoder.decodeQueueSize > 3 && !isKey) return;
+        if (pane.decoder.decodeQueueSize > 3 && !isKey) {
+          pane.decoderWaitingKey = true;
+          return;
+        }
         try {
           pane.decoder.decode(new EncodedVideoChunk({
             type: isKey ? "key" : "delta",
@@ -986,7 +996,11 @@
     }
 
     if (state.decoderWaitingKey && !isKey) return;
-    if (state.decoder.decodeQueueSize > 3 && !isKey) return;
+    if (state.decoder.decodeQueueSize > 3 && !isKey) {
+      state.decoderWaitingKey = true;
+      return;
+    }
+    if (isKey) state.decoderWaitingKey = false;
 
     try {
       state.decoder.decode(new EncodedVideoChunk({
@@ -1196,6 +1210,18 @@
         if (dc !== state.dc || !state.open) return;
         if (ev.data instanceof ArrayBuffer) {
           dispatchBinaryPacket(ev.data);
+        } else if (typeof ev.data === "string" && state.p2pActive) {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch { return; }
+          if (msg.type === "rdp.inputAck") recordInputAck(msg, true);
+          if (msg.type === "rdp.inputError") {
+            state.hasExplicitError = true;
+            invalidateFrame();
+            closeP2P();
+            stopStatsTimer();
+            setStreamLabel("输入中断", "error");
+            showStatus("直连输入中断", msg.message, { loading: false, retry: true });
+          }
         }
       };
 
@@ -1266,7 +1292,7 @@
   }
 
   function inForeground() {
-    return state.open && !overlay.classList.contains("hidden") && !document.hidden && !state.autoPausedByHide;
+    return state.open && !overlay.classList.contains("hidden") && !document.hidden && !state.appPaused && !state.autoPausedByHide;
   }
 
   function canControl() {
@@ -1282,9 +1308,29 @@
     return sendWS(obj);
   }
 
+  function recordInputAck(msg, direct) {
+    const probe = state.inputProbe;
+    if (!probe || msg.inputSeq !== probe.seq || probe.direct !== direct || state.p2pActive !== direct) return;
+    const now = performance.now();
+    state.inputLatency = { ms: Math.round(now - probe.at), at: now, direct };
+    state.inputProbe = null;
+  }
+
   function sendControl(obj) {
     // 暂停、后台、断线和只读画面均不可向远端注入操作；流配置和松键单独处理。
-    if (obj.type !== "config" && obj.type !== "audio" && !canControl()) return false;
+    if (obj.type === "config" || obj.type === "audio") return writeControl(obj);
+    if (!canControl()) return false;
+    if (obj.action !== "move") flushPendingMouseMove();
+    if (obj.action !== "wheel" && state.wheelTarget) flushWheel();
+    // 只抽样序号和往返时间；这是电脑处理输入的回执，不是画面渲染延迟。
+    const now = performance.now();
+    if ((!state.inputProbe || now - state.inputProbe.at > 4000) &&
+        (!state.inputLatency || now - state.inputLatency.at >= 500)) {
+      const seq = ++state.inputSeq;
+      if (!writeControl({ ...obj, inputSeq: seq })) return false;
+      state.inputProbe = { seq, at: now, direct: state.p2pActive };
+      return true;
+    }
     return writeControl(obj);
   }
 
@@ -1343,8 +1389,8 @@
       y: Number(ny.toFixed(4)),
       ...extra,
     };
-    // 拖动时提高采样频率至 60Hz (16ms)，普通悬停 42Hz (24ms)，并保底发送尾帧
-    const interval = (extra.buttons && extra.buttons !== 0) ? 16 : 24;
+    // 移动与拖拽都按约 60Hz 发送；第一条立即送达，最后一个位置不丢。
+    const interval = 16;
     const now = performance.now();
     const remain = interval - (now - state.lastMoveAt);
     if (remain <= 0) {
@@ -1373,6 +1419,8 @@
     clearTimeout(state.wheelTimer);
     clearTimeout(state.touchWheelTimer);
     state.wheelTimer = state.touchWheelTimer = null;
+    state.wheelTarget = null;
+    state.lastMoveAt = state.lastWheelAt = state.lastTouchWheelAt = -Infinity;
     state.wheelAccX = state.wheelAccY = state.touchWheelAccX = state.touchWheelAccY = 0;
     // Windows 的 release_all 只松鼠标，修饰键需要沿原通道显式抬起。
     for (const key of Array.from(state.heldKeys.values()).reverse()) {
@@ -1562,6 +1610,7 @@
 
   // 切流后还在排队的 JPEG、分片和异步硬解回调不能让旧桌面重新变成可操作状态。
   function resetFrameDecoders() {
+    state.inputProbe = state.inputLatency = null;
     state.frameEpoch++;
     state.decodeChain = Promise.resolve();
     state.mcChunks.clear();
@@ -1588,7 +1637,10 @@
       const encInfo = state.activeCodec === "h264"
         ? `H.264 (${state.capabilities.encoder || "hw"})`
         : "JPEG 脏瓦片";
-      const pathInfo = state.p2pActive ? "P2P直连" : "云端中转";
+      const sample = state.inputLatency;
+      const recent = sample && sample.direct === state.p2pActive && performance.now() - sample.at < 10000;
+      const pathInfo = (state.p2pActive ? "P2P直连" : "云端中转") +
+        (recent ? ` · 输入确认 ${sample.ms} ms` : "");
 
       if (state.paused) {
         statsEl.textContent = "已暂停";
@@ -1782,6 +1834,7 @@
       }
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === "rdp.inputAck") return recordInputAck(msg, false);
         if (msg.type === "rdp.info") {
           state.nodeName = msg.nodeName || state.nodeId;
           state.targetOs = msg.os || "windows";
@@ -3127,21 +3180,37 @@
     state.activeDragDisplay = state.display;
   });
 
+  function flushWheel() {
+    clearTimeout(state.wheelTimer);
+    const target = state.wheelTarget;
+    const deltaX = state.wheelAccX, deltaY = state.wheelAccY;
+    state.wheelTarget = state.wheelTimer = null;
+    state.wheelAccX = state.wheelAccY = 0;
+    if (!target) return;
+    state.lastWheelAt = performance.now();
+    sendMouse("wheel", target.nx, target.ny, { display: target.display, deltaX, deltaY, ...target.mods });
+  }
+
+  function queueWheel(e, nx, ny, display) {
+    if (!canControl()) return;
+    flushPendingMouseMove();
+    const mods = extractMouseMods(e);
+    const prev = state.wheelTarget;
+    if (prev && (display !== prev.display || Object.keys(mods).some(k => mods[k] !== prev.mods[k]))) flushWheel();
+    state.wheelTarget = { nx, ny, display, mods };
+    state.wheelAccX += e.deltaX;
+    state.wheelAccY += e.deltaY;
+    const remaining = 16 - (performance.now() - state.lastWheelAt);
+    if (remaining <= 0) flushWheel();
+    else if (!state.wheelTimer) state.wheelTimer = setTimeout(flushWheel, remaining);
+  }
+
   canvas.addEventListener("wheel", (e) => {
-    if (!state.hasFrame || state.pipMode || state.multiView) return;
+    if (!canControl() || state.multiView) return;
     e.preventDefault();
     const pt = clientPointToNormalized(e.clientX, e.clientY);
     if (pt) { state.wheelLastNx = pt.nx; state.wheelLastNy = pt.ny; }
-    state.wheelAccX += e.deltaX;
-    state.wheelAccY += e.deltaY;
-    const mods = extractMouseMods(e);
-    if (!state.wheelTimer) {
-      state.wheelTimer = setTimeout(() => {
-        const dx = state.wheelAccX, dy = state.wheelAccY;
-        state.wheelAccX = 0; state.wheelAccY = 0; state.wheelTimer = null;
-        sendMouse("wheel", state.wheelLastNx, state.wheelLastNy, { display: state.display, deltaX: dx, deltaY: dy, ...mods });
-      }, 24);
-    }
+    queueWheel(e, state.wheelLastNx, state.wheelLastNy, state.display);
   }, { passive: false });
 
   // ===== 双屏并排舞台：无缝跨显示器鼠标移动与窗口拖动 =====
@@ -3238,7 +3307,7 @@
       e.preventDefault();
       const hit = hitTestMultiPane(e.clientX, e.clientY);
       if (!hit) return;
-      sendMouse("wheel", hit.nx, hit.ny, { display: hit.display, deltaX: e.deltaX, deltaY: e.deltaY, ...extractMouseMods(e) });
+      queueWheel(e, hit.nx, hit.ny, hit.display);
     }, { passive: false });
   }
 
@@ -3359,6 +3428,7 @@
     state.touchWheelAccX = 0;
     state.touchWheelAccY = 0;
     if (Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2) {
+      state.lastTouchWheelAt = performance.now();
       sendMouse("wheel", state.touchWheelNx, state.touchWheelNy, {
         deltaX: Number(dx.toFixed(1)),
         deltaY: Number(dy.toFixed(1)),
@@ -3371,12 +3441,9 @@
     state.touchWheelNy = ny;
     state.touchWheelAccX += dx;
     state.touchWheelAccY += dy;
-    if (!state.touchWheelTimer) {
-      state.touchWheelTimer = setTimeout(() => {
-        state.touchWheelTimer = null;
-        flushTouchWheel();
-      }, 28);
-    }
+    const remaining = 16 - (performance.now() - state.lastTouchWheelAt);
+    if (remaining <= 0) flushTouchWheel();
+    else if (!state.touchWheelTimer) state.touchWheelTimer = setTimeout(flushTouchWheel, remaining);
   }
 
   function startScrollMomentum(nx, ny, initDxPerFrame, initDyPerFrame) {
@@ -3953,12 +4020,13 @@
     touchState = null;
   });
 
-  document.addEventListener("visibilitychange", () => {
+  function syncAppVisibility() {
     if (!state.open) return;
-    if (document.visibilityState === "hidden") {
+    if (state.appPaused || document.hidden) {
+      if (state.autoPausedByHide) return;
       releaseAllInputs();
       if (!state.paused) { state.autoPausedByHide = true; setStreamsPaused(true); }
-    } else if (document.visibilityState === "visible") {
+    } else if (!overlay.classList.contains("hidden")) {
       if (state.autoPausedByHide && !state.paused) {
         state.autoPausedByHide = false;
         if (!hasControlChannel() && !state.hasExplicitError && !state.reconnectTimer && state.ws?.readyState === WebSocket.CLOSED) {
@@ -3968,7 +4036,10 @@
         }
       }
     }
-  });
+  }
+  document.addEventListener("visibilitychange", syncAppVisibility);
+  window.addEventListener("link:pause", () => { state.appPaused = true; syncAppVisibility(); });
+  window.addEventListener("link:resume", () => { state.appPaused = false; syncAppVisibility(); });
 
   // ==================== 桌面端浏览器式统一多标签栏（对话 + 远控显示器分页，一拉即出原生独立窗） ====================
   function shortNodeTitle(nodeId) {

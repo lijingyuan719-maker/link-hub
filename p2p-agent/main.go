@@ -155,6 +155,29 @@ func forwardInput(ctx context.Context, client *http.Client, baseURL, token strin
 	return nil
 }
 
+// 按码率保留约四分之一秒的视频预算，给关键帧突发留短暂排空时间。
+func videoBudget(kbps int) uint64 { return max(48*1024, uint64(kbps)*1000/32) }
+
+func waitVideoRoom(ctx context.Context, buffered func() uint64, budget uint64) bool {
+	if buffered() <= budget {
+		return ctx.Err() == nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-wait.Done():
+			return false
+		case <-tick.C:
+			if buffered() <= budget {
+				return true
+			}
+		}
+	}
+}
+
 func main() {
 	token := loadAuthToken()
 	if token == "" {
@@ -261,6 +284,7 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 				curCodec = "h264"
 			}
 			paused := false
+			refreshJPEG := true
 			var streamCancel context.CancelFunc
 			var audioCancel context.CancelFunc
 			wakeCh := make(chan struct{}, 1)
@@ -288,12 +312,13 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 					return
 				}
 				var head struct {
-					Type    string `json:"type"`
-					Preset  string `json:"preset"`
-					Codec   string `json:"codec"`
-					Display *int   `json:"display"`
-					Paused  *bool  `json:"paused"`
-					Enabled *bool  `json:"enabled"`
+					Type     string `json:"type"`
+					InputSeq uint64 `json:"inputSeq"`
+					Preset   string `json:"preset"`
+					Codec    string `json:"codec"`
+					Display  *int   `json:"display"`
+					Paused   *bool  `json:"paused"`
+					Enabled  *bool  `json:"enabled"`
 				}
 				if json.Unmarshal(msg.Data, &head) != nil {
 					return
@@ -301,6 +326,7 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 				switch head.Type {
 				case "config":
 					mu.Lock()
+					refreshJPEG = true
 					if head.Preset != "" {
 						curPreset = resolvePreset(head.Preset)
 					}
@@ -352,7 +378,7 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 							if rerr != nil {
 								return
 							}
-							if dc.BufferedAmount() > 256*1024 {
+							if dc.BufferedAmount() > 48*1024 {
 								continue
 							}
 							if sendBinaryChunked(dc, pkt) != nil {
@@ -361,8 +387,13 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 						}
 					}()
 				case "mouse", "key", "text", "combo", "system":
-					if err := forwardInput(sessCtx, httpCli, rdpBaseURL, token, msg.Data); err != nil && sessCtx.Err() == nil {
-						log.Printf("直连输入转发失败（%s）：%v", head.Type, err)
+					if err := forwardInput(sessCtx, httpCli, rdpBaseURL, token, msg.Data); err != nil {
+						if sessCtx.Err() == nil {
+							log.Printf("直连输入转发失败（%s）：%v", head.Type, err)
+							_ = dc.SendText(`{"type":"rdp.inputError","message":"直连输入未获电脑确认，请重新连接"}`)
+						}
+					} else if head.InputSeq != 0 {
+						_ = dc.SendText(fmt.Sprintf(`{"type":"rdp.inputAck","inputSeq":%d}`, head.InputSeq))
 					}
 				}
 			})
@@ -429,13 +460,11 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 									if waitingKey && !isKey {
 										continue
 									}
-									waitingKey = false
-									if dc.BufferedAmount() > 512*1024 {
-										if !isKey {
-											waitingKey = true
-											continue
-										}
+									if !waitVideoRoom(sCtx, dc.BufferedAmount, videoBudget(p.H264Bitrate)) {
+										waitingKey = true
+										continue
 									}
+									waitingKey = false
 									if sendBinaryChunked(dc, pkt) != nil {
 										break
 									}
@@ -472,25 +501,41 @@ func p2pHandler(token, rdpBaseURL string, httpCli *http.Client, newPeer func() (
 							continue
 						}
 
-						// JPEG P2P 直连循环
-						u := fmt.Sprintf("%s/rdp/frame?display=%d&maxW=%d&q=%d&keyframe=0&sid=%s&waitMs=800",
-							rdpBaseURL, d, p.MaxW, p.JpegQ, sid)
+						// 拉取前等待发送空间，不能丢弃已经推进节点基线的增量瓦片。
+						if !waitVideoRoom(sCtx, dc.BufferedAmount, videoBudget(p.H264Bitrate)) {
+							sCancel()
+							continue
+						}
+						mu.Lock()
+						full := 0
+						if refreshJPEG {
+							full = 1
+							refreshJPEG = false
+						}
+						mu.Unlock()
+						u := fmt.Sprintf("%s/rdp/frame?display=%d&maxW=%d&q=%d&keyframe=%d&sid=%s&waitMs=800", rdpBaseURL, d, p.MaxW, p.JpegQ, full, sid)
 						req, _ := http.NewRequestWithContext(sCtx, http.MethodGet, u, nil)
 						req.Header.Set("Authorization", "Bearer "+token)
 						resp, err := httpCli.Do(req)
+						delivered := false
 						if err == nil {
 							if resp.StatusCode == http.StatusOK {
-								body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-								resp.Body.Close()
-								if len(body) >= 16 && dc.BufferedAmount() < 512*1024 {
-									_ = sendBinaryChunked(dc, body)
+								body, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+								if readErr == nil && len(body) >= 16 && len(body) <= 4<<20 && sCtx.Err() == nil {
+									delivered = sendBinaryChunked(dc, body) == nil
 								}
 							} else {
-								resp.Body.Close()
+								delivered = resp.StatusCode == http.StatusNoContent && full == 0
 							}
+							resp.Body.Close()
+						}
+						if !delivered {
+							mu.Lock()
+							refreshJPEG = true
+							mu.Unlock()
 						}
 						sCancel()
-						time.Sleep(35 * time.Millisecond)
+						time.Sleep(16 * time.Millisecond)
 					}
 				}()
 			})

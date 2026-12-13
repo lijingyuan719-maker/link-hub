@@ -26,7 +26,7 @@ func TestDirectInputOrder(t *testing.T) {
 	events := []string{
 		`{"type":"key","action":"down","code":"ShiftLeft"}`,
 		`{"type":"key","action":"up","code":"ShiftLeft"}`,
-		`{"type":"text","text":"中文"}`,
+		`{"type":"text","text":"中文","inputSeq":9}`,
 		`{"type":"key","action":"tap","code":"Enter"}`,
 	}
 	applied := make(chan string, len(events))
@@ -54,6 +54,12 @@ func TestDirectInputOrder(t *testing.T) {
 	dc, err := pc.CreateDataChannel("rdp", nil)
 	must(err)
 	opened := make(chan struct{})
+	replies := make(chan string, 4)
+	dc.OnMessage(func(m webrtc.DataChannelMessage) {
+		if m.IsString {
+			replies <- string(m.Data)
+		}
+	})
 	dc.OnOpen(func() { close(opened) })
 	offer, err := pc.CreateOffer(nil)
 	must(err)
@@ -96,6 +102,14 @@ func TestDirectInputOrder(t *testing.T) {
 			t.Fatal("未收到全部输入")
 		}
 	}
+	select {
+	case msg := <-replies:
+		if msg != `{"type":"rdp.inputAck","inputSeq":9}` {
+			t.Fatalf("输入回执异常：%s", msg)
+		}
+	case <-ctx.Done():
+		t.Fatal("未收到直连输入回执")
+	}
 }
 
 func TestForwardInputError(t *testing.T) {
@@ -110,5 +124,29 @@ func TestForwardInputError(t *testing.T) {
 	cancel()
 	if err := forwardInput(ctx, srv.Client(), srv.URL, "test", nil); err == nil {
 		t.Fatal("会话结束后不得报告输入成功")
+	}
+}
+
+func TestVideoBackpressure(t *testing.T) {
+	if videoBudget(1400) >= 128<<10 || videoBudget(3200) <= videoBudget(1400) {
+		t.Fatal("直连视频预算未随档位调整")
+	}
+	n := 0
+	if !waitVideoRoom(t.Context(), func() uint64 {
+		n++
+		if n == 1 {
+			return 90000
+		}
+		return 0
+	}, 50000) || n < 2 {
+		t.Fatal("短暂拥塞应先等队列排空")
+	}
+	if waitVideoRoom(t.Context(), func() uint64 { return 90000 }, 50000) {
+		t.Fatal("不能继续向拥塞队列写入")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if waitVideoRoom(ctx, func() uint64 { return 0 }, 50000) {
+		t.Fatal("切流后不能继续获取旧画面")
 	}
 }

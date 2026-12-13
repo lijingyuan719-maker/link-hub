@@ -92,6 +92,7 @@ internal static class Program
             }
         });
 
+        Task inputTail = Task.CompletedTask;
         while (!cts.IsCancellationRequested)
         {
             HttpListenerContext ctx;
@@ -103,7 +104,15 @@ internal static class Program
             {
                 break;
             }
-            _ = Task.Run(() => HandleRequestAsync(ctx), cts.Token);
+            // 键鼠按接收次序处理；视频和文件请求不进入输入队列。
+            if (ctx.Request.Url?.AbsolutePath == "/rdp/input" && ctx.Request.HttpMethod == "POST")
+            {
+                inputTail = inputTail.ContinueWith(_ => HandleRequestAsync(ctx), TaskScheduler.Default).Unwrap();
+            }
+            else
+            {
+                _ = Task.Run(() => HandleRequestAsync(ctx), cts.Token);
+            }
         }
 
         try { listener.Stop(); } catch { }

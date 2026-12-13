@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Link Hub 防打断安全热更新脚本（Drain-and-Restart）
 # 用法：
-#   link-safe-reload                  # 等待所有活跃会话空闲（连续 3 次轮询 busyCount=0）后切换 .new 并重启
+#   link-safe-reload                  # 连续三次确认会话和远控均空闲后切换 .new 并重启
 #   link-safe-reload --timer          # 供 systemd timer 周期巡检使用：无 .new 或当前繁忙时正常退出，下次继续
 #   link-safe-reload --check          # 仅检查当前活跃会话数与预发布文件状态，不重启
 #   link-safe-reload --restart-only   # 仅等待空闲后重启服务（不要求 .new 文件）
@@ -94,7 +94,8 @@ except Exception as exc:
 status = str(data.get("status", ""))
 has_busy = "busyCount" in data and data.get("busySupported") is True
 busy_supported = "1" if has_busy else "0"
-busy_count = str(int(data.get("busyCount", -1))) if has_busy else "-1"
+# 旧版升级时健康接口仅报告会话数；新版同时纳入独立统计的远控连接。
+busy_count = str(int(data["busyCount"]) + int(data.get("activeRdp", 0))) if has_busy else "-1"
 pending = "1" if data.get("pendingUpdate") else "0"
 ver = str(data.get("frontendVersion", ""))
 print(f"ok\t{status}\t{busy_supported}\t{busy_count}\t{pending}\t{ver}")
@@ -201,7 +202,7 @@ while true; do
   else
     idle_hits=0
     if (( now_ts - last_log_ts >= 10 )); then
-      log "仍有 ${busy_count} 个活跃会话执行中，继续耐心等待 (${elapsed}s/${LINK_HUB_MAX_WAIT_SEC}s)..."
+      log "仍有 ${busy_count} 个活跃会话或远控连接，继续等待 (${elapsed}s/${LINK_HUB_MAX_WAIT_SEC}s)..."
       last_log_ts="$now_ts"
     fi
   fi

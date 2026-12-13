@@ -355,7 +355,9 @@ func main() {
 
 	// 健康检查（不含敏感数据；公开活跃会话数与预发布版本状态供防打断热更新脚本轮询）
 	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, buildHealthzPayload(brain, frontendVersion, stagedBin))
+		health := buildHealthzPayload(brain, frontendVersion, stagedBin)
+		health["activeRdp"] = rdp.active.Load()
+		writeJSON(w, http.StatusOK, health)
 	})
 
 	// 系统运行态与防打断安全热更新接口
@@ -373,6 +375,7 @@ func main() {
 			"frontendVersion": frontendVersion,
 			"busySupported":   busySupported,
 			"busyCount":       len(busySessions),
+			"activeRdp":       rdp.active.Load(),
 			"busySessions":    busySessions,
 			"pendingUpdate":   hasStagedUpdate(stagedBin),
 			"serverTime":      time.Now().UnixMilli(),

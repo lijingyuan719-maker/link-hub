@@ -142,7 +142,7 @@ internal static class H264Streamer
         bitrateKbps = Math.Clamp(bitrateKbps, 250, 6000);
         int maxrate = (int)(bitrateKbps * 1.35);
         int bufsize = Math.Max(250, bitrateKbps / 2);
-        int gop = Math.Clamp(fps * 2, 30, 120);
+        int gop = fps * 3 / 4;
 
         string enc = DetectBestEncoder();
         string pixFmt = enc == "libx264" ? "yuv420p" : "nv12";
@@ -156,7 +156,7 @@ internal static class H264Streamer
 
         // 使用 DXGI ddagrab 硬件桌面复制抓取屏幕（自带硬件光标且自动穿透 WDA_EXCLUDEFROMCAPTURE 隐私黑屏）
         string filter = $"ddagrab=output_idx={displayIdx}:framerate={fps}:draw_mouse=1,hwdownload,format=bgra,scale={dstW}:{dstH}:flags=fast_bilinear,format={pixFmt}";
-        string args = $"-hide_banner -loglevel error -fflags nobuffer -flags low_delay -filter_complex \"{filter}\" {encArgs} -f h264 pipe:1";
+        string args = $"-hide_banner -loglevel error -fflags nobuffer -flags low_delay -filter_complex \"{filter}\" {encArgs} -flush_packets 1 -f h264 pipe:1";
 
         bool headersSent = false;
         string? lastStderr = null;
@@ -405,6 +405,16 @@ internal static class H264Streamer
                         int tailLen = len - tailStart;
                         Buffer.BlockCopy(buf, tailStart, buf, 0, tailLen);
                         pending.SetLength(tailLen);
+                    }
+                    // 下帧的起始头已能确定上一帧完整，无需再等下一整个 NAL 到齐。
+                    // 只预读头，不消费尾片；多切片的非首片仍归入当前帧。
+                    if (currentAuHasVcl && starts.Count > 0 && pending.Length >= 5)
+                    {
+                        int sc = buf[2] == 1 ? 3 : 4;
+                        int type = buf[sc] & 0x1F;
+                        if (type is 7 or 9 ||
+                            ((type is 1 or 5) && pending.Length > sc + 1 && (buf[sc + 1] & 0x80) != 0))
+                            await FlushAccessUnitAsync();
                     }
                 }
             }

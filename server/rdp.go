@@ -50,6 +50,7 @@ func resolveRdpPreset(name string) rdpPreset {
 type RDPProxy struct {
 	nodes  *NodeManager
 	client *http.Client
+	active atomic.Int64
 }
 
 // NewRDPProxy 创建远程桌面代理（复用长连接并禁用冗余 gzip 压缩；严格限制建连与响应头超时防止 SSH 隧道半开挂死）
@@ -307,6 +308,9 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	// 切换到直连以后仍持有信令连接，热更新也要等它关闭。
+	p.active.Add(1)
+	defer p.active.Add(-1)
 
 	h := sha1.New()
 	_, _ = h.Write([]byte(key + wsGUID))
@@ -484,63 +488,17 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	// 单通道严格保序键鼠队列（连续同屏 mouse_move 自动尾部合并，绝不与 down/up/key 乱序竞态）
-	type orderedInput struct {
-		payload []byte
-		isMove  bool
-		display int
-		buttons int
-	}
-	var inputMu sync.Mutex
-	var inputBuf []orderedInput
-	inputWake := make(chan struct{}, 1)
-	enqueueInput := func(item orderedInput) {
-		inputMu.Lock()
-		if item.isMove && len(inputBuf) > 0 {
-			last := &inputBuf[len(inputBuf)-1]
-			if last.isMove && last.display == item.display && last.buttons == item.buttons {
-				last.payload = item.payload
-				inputMu.Unlock()
-				return
-			}
-		}
-		if len(inputBuf) < 128 {
-			inputBuf = append(inputBuf, item)
-		}
-		inputMu.Unlock()
-		select {
-		case inputWake <- struct{}{}:
-		default:
-		}
-	}
-
+	inputs := newInputQueue()
+	inputDone := make(chan struct{})
+	defer func() { cancel(); <-inputDone }()
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-inputWake:
-				for {
-					inputMu.Lock()
-					if len(inputBuf) == 0 {
-						inputMu.Unlock()
-						break
-					}
-					item := inputBuf[0]
-					inputBuf = inputBuf[1:]
-					inputMu.Unlock()
-
-					st, body, serr := p.sendNodeInput(ctx, cfg, item.payload)
-					if serr == nil && st == http.StatusForbidden {
-						var errObj map[string]any
-						if json.Unmarshal([]byte(body), &errObj) == nil {
-							if msg, _ := errObj["message"].(string); msg != "" {
-								_ = sendJSON(map[string]any{"type": "rdp.toast", "level": "warn", "message": msg})
-							}
-						}
-					}
-				}
-			}
+		defer close(inputDone)
+		err := inputs.run(ctx, cfg, func(seq uint64) {
+			_ = sendJSON(map[string]any{"type": "rdp.inputAck", "inputSeq": seq})
+		})
+		if err != nil && ctx.Err() == nil {
+			_ = sendJSON(map[string]any{"type": "rdp.error", "message": "远控输入中断，请重新连接：" + err.Error()})
+			cancel()
 		}
 	}()
 
@@ -564,15 +522,17 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 				continue
 			case 0x1: // Text JSON
 				var head struct {
-					Type            string `json:"type"`
-					Action          string `json:"action"`
-					Preset          string `json:"preset"`
-					Codec           string `json:"codec"`
-					Display         *int   `json:"display"`
-					Buttons         int    `json:"buttons"`
-					Paused          *bool  `json:"paused"`
-					Enabled         *bool  `json:"enabled"`
-					RequestKeyframe bool   `json:"requestKeyframe"`
+					Type                   string `json:"type"`
+					Action                 string `json:"action"`
+					Preset                 string `json:"preset"`
+					Codec                  string `json:"codec"`
+					Display                *int   `json:"display"`
+					Buttons                int    `json:"buttons"`
+					Ctrl, Alt, Shift, Meta bool
+					InputSeq               uint64 `json:"inputSeq"`
+					Paused                 *bool  `json:"paused"`
+					Enabled                *bool  `json:"enabled"`
+					RequestKeyframe        bool   `json:"requestKeyframe"`
 				}
 				if json.Unmarshal(data, &head) != nil {
 					continue
@@ -642,21 +602,18 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					if cancelFn != nil {
 						cancelFn()
 					}
-				case "mouse":
-					cp := append([]byte(nil), data...)
-					dispVal := 0
-					if head.Display != nil {
-						dispVal = *head.Display
+				case "mouse", "key", "text", "combo", "system":
+					item := orderedInput{
+						payload: data, seq: head.InputSeq, isMove: head.Type == "mouse" && head.Action == "move",
+						buttons: head.Buttons, mods: [4]bool{head.Ctrl, head.Alt, head.Shift, head.Meta},
 					}
-					enqueueInput(orderedInput{
-						payload: cp,
-						isMove:  head.Action == "move",
-						display: dispVal,
-						buttons: head.Buttons,
-					})
-				case "key", "text", "combo", "system":
-					cp := append([]byte(nil), data...)
-					enqueueInput(orderedInput{payload: cp})
+					if head.Display != nil {
+						item.display = *head.Display
+					}
+					if !inputs.push(item) {
+						_ = sendJSON(map[string]any{"type": "rdp.error", "message": "远控输入积压过多，已停止控制，请重新连接"})
+						return
+					}
 				}
 			}
 		}
@@ -760,7 +717,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// 异步写入队列 + 弱网拥塞智能丢 P 帧保低延迟
-			sendCh := make(chan []byte, 4)
+			sendCh := make(chan []byte, 2)
 			sendDone := make(chan struct{})
 			go func() {
 				defer close(sendDone)
@@ -806,26 +763,21 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 					waitingKey = false
 				}
-				delivered := false
-				select {
-				case sendCh <- pkt:
-					delivered = true
-				default:
-					// 通道满说明客户端公网暂时拥塞：丢弃旧 P 帧等待下个 IDR 关键帧，绝不堆积高延迟
-					if isKey {
+				// 关键帧独立可解码，直接替换积压的旧画面。普通帧必须依赖完整参考链。
+				if isKey {
+					for len(sendCh) > 0 {
 						select {
 						case <-sendCh:
 						default:
 						}
-						sendCh <- pkt
-						delivered = true
-					} else {
-						waitingKey = true
 					}
 				}
-				if delivered {
+				select {
+				case sendCh <- pkt:
 					sentFrames++
 					firstFrameOnce.Do(func() { close(firstFrameCh) })
+				default:
+					waitingKey = true
 				}
 			}
 

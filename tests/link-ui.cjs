@@ -991,3 +991,94 @@ test("桌面自适应后落点正确，支持切换原尺寸和退出全屏", as
       ) === 825,
   );
 });
+
+test("滚轮第一下立即发送，快滚尾量不越过按键，输入确认只认当前序号", async (t) => {
+  const p = await start(browser);
+  t.after(() => p.close());
+  await open(p, "win");
+  const data = await p.evaluate(() => {
+    const sock = sockets[0],
+      c = document.getElementById("rdp-canvas");
+    const rect = c.getBoundingClientRect();
+    const wheel = (deltaY) =>
+      c.dispatchEvent(
+        new WheelEvent("wheel", {
+          clientX: rect.x + rect.width / 2,
+          clientY: rect.y + rect.height / 2,
+          deltaY,
+          cancelable: true,
+          bubbles: true,
+        }),
+      );
+    wheel(12);
+    const first = sock.sent.find((m) => m.action === "wheel");
+    wheel(20);
+    wheel(30);
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        cancelable: true,
+      }),
+    );
+    window.dispatchEvent(
+      new KeyboardEvent("keyup", { key: "a", code: "KeyA", cancelable: true }),
+    );
+    if (first?.inputSeq) {
+      sock.recv({ type: "rdp.inputAck", inputSeq: first.inputSeq + 1 });
+      sock.recv({ type: "rdp.inputAck", inputSeq: first.inputSeq });
+    }
+    return {
+      first,
+      arr: sock.sent.filter((m) => ["key", "mouse"].includes(m.type)),
+    };
+  });
+  assert.equal(data.first?.deltaY, 12);
+  assert(data.first.inputSeq > 0);
+  assert.deepEqual(
+    data.arr.slice(-2).map((m) => m.action),
+    ["down", "up"],
+  );
+  assert.equal(
+    data.arr
+      .filter((m) => m.action === "wheel")
+      .reduce((n, m) => n + m.deltaY, 0),
+    62,
+  );
+  await p.waitForFunction(() =>
+    /输入确认 \d+ ms/.test(
+      document.querySelector("#rdp-detail-stats").textContent,
+    ),
+  );
+});
+test("手机后台与网页隐藏通知去重，后台松键且手动暂停不会被自动恢复", async (t) => {
+  const p = await start(browser, 412, 915);
+  t.after(() => p.close());
+  await open(p);
+  const evt = (name) =>
+    p.evaluate((name) => window.dispatchEvent(new Event(name)), name);
+  await p.keyboard.down("Shift");
+  await evt("link:pause");
+  await evt("link:pause");
+  await p.keyboard.press("z");
+  await p.keyboard.up("Shift");
+  await evt("link:resume");
+  await evt("link:resume");
+  const controls = () =>
+    p.evaluate(() =>
+      sockets[0].sent
+        .filter((m) => m.type === "key" || typeof m.paused === "boolean")
+        .map((m) => (m.type === "key" ? m.key + ":" + m.action : m.paused)),
+    );
+  assert.deepEqual((await controls()).slice(-4), [
+    "Shift:down",
+    "Shift:up",
+    true,
+    false,
+  ]);
+  await click(p, "rdp-pause-btn");
+  const before = await controls();
+  await evt("link:pause");
+  await evt("link:resume");
+  assert.deepEqual(await controls(), before);
+});

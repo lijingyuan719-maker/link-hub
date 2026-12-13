@@ -330,7 +330,14 @@ class MainActivity : Activity() {
         }
     }
 
+    // 分屏切换和系统弹窗不一定触发网页可见性事件，显式通知远控端松键、暂停和恢复。
+    override fun onResume() {
+        super.onResume()
+        webView.evaluateJavascript("window.dispatchEvent(new Event('link:resume'))", null)
+    }
+
     override fun onPause() {
+        webView.evaluateJavascript("window.dispatchEvent(new Event('link:pause'))", null)
         super.onPause()
         CookieManager.getInstance().flush()
     }
