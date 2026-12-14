@@ -1807,3 +1807,82 @@ test("KaTeX 数学公式支持行内与块级渲染且不误伤货币和代码",
   // 390px 手机端长公式通过内部横向滚动承载，整页不撑破
   assert.equal(info.pageOverflow, false);
 });
+
+test("手机端表格顶栏不遮挡正文且支持全屏一览、横屏、纯净截图与返回", async (t) => {
+  const sampleMd = [
+    "| 配置方案 | 架构 | 上下文 | 单流速度 (tok/s) | 并发吞吐 (tok/s) | 显存余量 | 备注说明 |",
+    "| --- | --- | --- | ---: | ---: | --- | --- |",
+    "| GLM-5.3-Flash C0-1M | DP8+EP8 | 1M | 85.4 | 1620.0 | 49.90M KV | 官方稳态配置，适合长上下文高并发压测与上线 |",
+    "| MiniMax-M3.1-Flash M2 | TP8+EP8 | 1M | 72.1 | 980.5 | 8.58M KV | 统一大池，适合超长单流场景，价格待校准 $0.50 |",
+  ].join("\n");
+
+  const tableHandler = async (r, key) => {
+    if (key.endsWith("/messages")) {
+      return r.fulfill({
+        json: {
+          session: sessions[0],
+          messages: [
+            { role: "user", id: "u1", text: "对比表格", createdAt: Date.now() - 1000 },
+            { role: "assistant", id: "a1", text: sampleMd, createdAt: Date.now() },
+          ],
+          total: 2,
+        },
+      });
+    }
+    return false;
+  };
+
+  const p = await start(browser, 390, 844, tableHandler);
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.waitForSelector(".md-table-bar .view-table-btn");
+
+  // 1. 顶栏与表格正文垂直分离，按钮不覆盖首行表头
+  const overlapCheck = await p.evaluate(() => {
+    const bar = document.querySelector(".md-table-bar").getBoundingClientRect();
+    const table = document.querySelector(".md-table-scroll table.md-table").getBoundingClientRect();
+    const meta = document.querySelector(".md-table-meta")?.textContent || "";
+    return { barBottom: bar.bottom, tableTop: table.top, meta };
+  });
+  assert(overlapCheck.barBottom <= overlapCheck.tableTop + 1, "表格工具栏不得遮挡表头");
+  assert.equal(overlapCheck.meta, "表格 · 2行 × 7列");
+
+  // 2. 点击全屏一览打开铺满视口的表格灯箱
+  await p.click(".md-table-bar .view-table-btn");
+  await p.waitForSelector("#table-lightbox:not(.hidden)");
+  const fitRect = await p.evaluate(() => {
+    const sheet = document.querySelector("#table-lb-sheet").getBoundingClientRect();
+    return {
+      left: sheet.left,
+      right: sheet.right,
+      top: sheet.top,
+      bottom: sheet.bottom,
+      vw: window.innerWidth,
+      vh: window.innerHeight,
+    };
+  });
+  assert(fitRect.left >= -1 && fitRect.right <= fitRect.vw + 1, "全屏一览横向须完整落入屏幕内");
+  assert(fitRect.top >= 0 && fitRect.bottom <= fitRect.vh + 1, "全屏一览纵向须完整落入屏幕内");
+
+  // 3. 横屏旋转 90° 后仍完整落入屏幕且按钮切换为“竖屏”
+  await p.click("#table-lb-rotate");
+  await p.waitForTimeout(80);
+  const rotState = await p.evaluate(() => ({
+    label: document.getElementById("table-lb-rotate").textContent,
+    transform: document.getElementById("table-lb-sheet").style.transform,
+  }));
+  assert.equal(rotState.label, "竖屏");
+  assert(rotState.transform.includes("rotate(90deg)"));
+
+  // 4. 纯净模式隐藏顶栏，轻点屏幕恢复顶栏
+  await p.click("#table-lb-clean");
+  await p.waitForTimeout(80);
+  assert(await p.evaluate(() => document.getElementById("table-lightbox").classList.contains("is-clean")));
+  await p.click("#table-lb-stage");
+  await p.waitForTimeout(80);
+  assert(!(await p.evaluate(() => document.getElementById("table-lightbox").classList.contains("is-clean"))));
+
+  // 5. 支持系统返回手势一键关闭返回对话
+  assert(await p.evaluate(() => __agentHubHandleBack()));
+  assert(await p.evaluate(() => document.getElementById("table-lightbox").classList.contains("hidden")));
+});

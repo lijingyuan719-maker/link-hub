@@ -482,6 +482,28 @@
     <img id="lightbox-img" class="lightbox-img" src="" alt="图片预览" />
   </div>
 
+  <!-- 表格全屏一览灯箱（铺满屏幕自适应缩放、支持横屏旋转与纯净截图） -->
+  <div id="table-lightbox" class="table-lightbox hidden" role="dialog" aria-modal="true" aria-label="表格全屏一览">
+    <div id="table-lb-bar" class="table-lb-bar">
+      <button id="table-lb-close" class="table-lb-back" type="button" aria-label="返回对话">
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        <span>返回</span>
+      </button>
+      <div class="table-lb-tools">
+        <button id="table-lb-rotate" class="table-lb-btn" type="button" title="旋转 90° 横屏放大显示">横屏</button>
+        <button id="table-lb-zoom" class="table-lb-btn" type="button" title="切换整表铺满与 1:1 原大滚动">原大</button>
+        <button id="table-lb-clean" class="table-lb-btn" type="button" title="隐藏顶部栏进入纯净截图界面">纯净</button>
+        <button id="table-lb-copy" class="table-lb-btn" type="button" title="复制 Markdown 表格">复制</button>
+      </div>
+    </div>
+    <div id="table-lb-stage" class="table-lb-stage">
+      <div id="table-lb-frame" class="table-lb-frame">
+        <div id="table-lb-sheet" class="table-lb-sheet md-body"></div>
+      </div>
+    </div>
+    <div id="table-lb-clean-hint" class="table-lb-clean-hint hidden">纯净模式 · 轻点任意处恢复工具栏</div>
+  </div>
+
   <!-- 全窗口拖拽上传遮罩 -->
   <div id="drop-overlay" class="drop-overlay hidden">
     <div class="drop-card">

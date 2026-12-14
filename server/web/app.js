@@ -293,6 +293,135 @@
     $("lightbox-img").src = "";
   }
 
+  // 表格全屏一览灯箱（铺满整屏、支持横屏 90° 旋转、原大滑动与纯净截图）
+  const tableLightboxState = {
+    rotated: false,
+    actualSize: false,
+    clean: false,
+    copyKey: "",
+    hintTimer: 0,
+  };
+
+  function layoutTableLightbox() {
+    const lb = $("table-lightbox");
+    const stage = $("table-lb-stage");
+    const frame = $("table-lb-frame");
+    const sheet = $("table-lb-sheet");
+    if (!lb || lb.classList.contains("hidden") || !stage || !frame || !sheet) return;
+
+    lb.classList.toggle("is-clean", tableLightboxState.clean);
+    stage.classList.toggle("is-actual", tableLightboxState.actualSize);
+
+    const rotBtn = $("table-lb-rotate");
+    const zoomBtn = $("table-lb-zoom");
+    const cleanBtn = $("table-lb-clean");
+    if (rotBtn) {
+      rotBtn.classList.toggle("active", tableLightboxState.rotated);
+      rotBtn.textContent = tableLightboxState.rotated ? "竖屏" : "横屏";
+    }
+    if (zoomBtn) {
+      zoomBtn.classList.toggle("active", tableLightboxState.actualSize);
+      zoomBtn.textContent = tableLightboxState.actualSize ? "全览" : "原大";
+    }
+    if (cleanBtn) {
+      cleanBtn.classList.toggle("active", tableLightboxState.clean);
+    }
+
+    // 先以静态文档流读取表格在合理列宽上限下的自然宽高，避免绝对定位收缩干扰
+    sheet.style.position = "static";
+    sheet.style.transform = "none";
+    sheet.style.width = "";
+    sheet.style.height = "";
+    frame.style.width = "";
+    frame.style.height = "";
+
+    const natW = Math.max(Math.ceil(sheet.scrollWidth), Math.ceil(sheet.offsetWidth), 1);
+    const natH = Math.max(Math.ceil(sheet.scrollHeight), Math.ceil(sheet.offsetHeight), 1);
+    sheet.style.position = "";
+
+    const isMobile = window.innerWidth <= 760;
+    const pad = isMobile ? 16 : 32;
+    const maxScale = isMobile ? 1.35 : 1.15;
+    const availW = Math.max(stage.clientWidth - pad, 120);
+    const availH = Math.max(stage.clientHeight - pad, 120);
+
+    if (tableLightboxState.actualSize) {
+      frame.style.width = `${natW}px`;
+      frame.style.height = `${natH}px`;
+      sheet.style.width = `${natW}px`;
+      sheet.style.height = `${natH}px`;
+      sheet.style.transform = "translate(-50%, -50%)";
+      return;
+    }
+
+    if (tableLightboxState.rotated) {
+      const scale = Math.min(maxScale, availW / natH, availH / natW);
+      frame.style.width = `${Math.ceil(natH * scale)}px`;
+      frame.style.height = `${Math.ceil(natW * scale)}px`;
+      sheet.style.width = `${natW}px`;
+      sheet.style.height = `${natH}px`;
+      sheet.style.transform = `translate(-50%, -50%) rotate(90deg) scale(${scale})`;
+    } else {
+      const scale = Math.min(maxScale, availW / natW, availH / natH);
+      frame.style.width = `${Math.ceil(natW * scale)}px`;
+      frame.style.height = `${Math.ceil(natH * scale)}px`;
+      sheet.style.width = `${natW}px`;
+      sheet.style.height = `${natH}px`;
+      sheet.style.transform = `translate(-50%, -50%) scale(${scale})`;
+    }
+  }
+
+  function openTableLightbox(tableEl, copyKey = "") {
+    const lb = $("table-lightbox");
+    const sheet = $("table-lb-sheet");
+    const hint = $("table-lb-clean-hint");
+    if (!lb || !sheet || !tableEl) return;
+
+    clearTimeout(tableLightboxState.hintTimer);
+    tableLightboxState.rotated = false;
+    tableLightboxState.actualSize = false;
+    tableLightboxState.clean = false;
+    tableLightboxState.copyKey = copyKey || "";
+    if (hint) hint.classList.add("hidden");
+
+    const firstRow = tableEl.querySelector("tr");
+    const colCount = Math.max(firstRow ? firstRow.children.length : 3, 2);
+    sheet.style.maxWidth = `${Math.max(420, Math.min(1440, colCount * 190))}px`;
+    sheet.innerHTML = "";
+    const clone = tableEl.cloneNode(true);
+    clone.classList.add("md-table-preview");
+    sheet.appendChild(clone);
+
+    const copyBtn = $("table-lb-copy");
+    if (copyBtn) {
+      copyBtn.classList.toggle("hidden", !tableLightboxState.copyKey);
+      copyBtn.textContent = "复制";
+    }
+
+    lb.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      layoutTableLightbox();
+      const stage = $("table-lb-stage");
+      if (stage) {
+        stage.scrollTop = 0;
+        stage.scrollLeft = 0;
+      }
+    });
+  }
+
+  function closeTableLightbox() {
+    const lb = $("table-lightbox");
+    if (!lb || lb.classList.contains("hidden")) return;
+    clearTimeout(tableLightboxState.hintTimer);
+    tableLightboxState.clean = false;
+    lb.classList.remove("is-clean");
+    lb.classList.add("hidden");
+    const sheet = $("table-lb-sheet");
+    if (sheet) sheet.innerHTML = "";
+    const hint = $("table-lb-clean-hint");
+    if (hint) hint.classList.add("hidden");
+  }
+
   async function api(url, opts = {}) {
     const timeoutMs = opts.timeoutMs || 12000;
     const ctrl = new AbortController();
@@ -1120,7 +1249,8 @@
             ).join("");
             return `<tr>${tds}</tr>`;
           }).join("");
-          out.push(`<div class="md-table-wrap"><button class="copy-table-btn" type="button" data-copy-table="${esc(tableCopyKey)}" title="复制 Markdown 表格">复制表格</button><table class="md-table"><thead><tr>${thHtml}</tr></thead>${rows.length ? `<tbody>${bodyHtml}</tbody>` : ""}</table></div>`);
+          const tableMeta = `表格 · ${rows.length}行 × ${colCount}列`;
+          out.push(`<div class="md-table-wrap"><div class="md-table-bar"><span class="md-table-meta">${tableMeta}</span><div class="md-table-actions"><button class="md-table-act-btn view-table-btn" type="button" data-view-table="${esc(tableCopyKey)}" title="全屏一览表格（铺满屏幕方便截图）">全屏一览</button><button class="md-table-act-btn copy-table-btn" type="button" data-copy-table="${esc(tableCopyKey)}" title="复制 Markdown 表格">复制</button></div></div><div class="md-table-scroll"><table class="md-table"><thead><tr>${thHtml}</tr></thead>${rows.length ? `<tbody>${bodyHtml}</tbody>` : ""}</table></div></div>`);
           continue;
         }
       }
@@ -4945,6 +5075,59 @@
     if (e.target === $("img-lightbox")) closeLightbox();
   });
 
+  $("table-lb-close").addEventListener("click", closeTableLightbox);
+  $("table-lb-rotate").addEventListener("click", () => {
+    tableLightboxState.rotated = !tableLightboxState.rotated;
+    if (tableLightboxState.rotated) tableLightboxState.actualSize = false;
+    requestAnimationFrame(layoutTableLightbox);
+  });
+  $("table-lb-zoom").addEventListener("click", () => {
+    tableLightboxState.actualSize = !tableLightboxState.actualSize;
+    if (tableLightboxState.actualSize) tableLightboxState.rotated = false;
+    requestAnimationFrame(layoutTableLightbox);
+  });
+  $("table-lb-clean").addEventListener("click", () => {
+    tableLightboxState.clean = !tableLightboxState.clean;
+    const hint = $("table-lb-clean-hint");
+    clearTimeout(tableLightboxState.hintTimer);
+    if (tableLightboxState.clean && hint) {
+      hint.classList.remove("hidden");
+      tableLightboxState.hintTimer = setTimeout(() => {
+        hint.classList.add("hidden");
+      }, 1300);
+    } else if (hint) {
+      hint.classList.add("hidden");
+    }
+    requestAnimationFrame(layoutTableLightbox);
+  });
+  $("table-lb-copy").addEventListener("click", async () => {
+    const raw = copyTextStore.get(tableLightboxState.copyKey) || "";
+    if (raw && (await copyToClipboard(raw))) {
+      const btn = $("table-lb-copy");
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.textContent = "复制"; }, 1200);
+    }
+  });
+  $("table-lightbox").addEventListener("click", (e) => {
+    if (tableLightboxState.clean) {
+      // 纯净截图模式下轻点任意处恢复工具栏（阻止误触表内链接，方便继续操作或点返回）
+      e.preventDefault();
+      tableLightboxState.clean = false;
+      clearTimeout(tableLightboxState.hintTimer);
+      $("table-lb-clean-hint")?.classList.add("hidden");
+      requestAnimationFrame(layoutTableLightbox);
+      return;
+    }
+    if (e.target === $("table-lb-stage")) {
+      closeTableLightbox();
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (!$("table-lightbox").classList.contains("hidden")) {
+      requestAnimationFrame(layoutTableLightbox);
+    }
+  });
+
   $("quota-pill").addEventListener("click", openQuotaModal);
   $("model-quota-bar").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -5744,12 +5927,23 @@
       }
       return;
     }
+    const viewTableBtn = e.target.closest("[data-view-table]");
+    if (viewTableBtn) {
+      const wrap = viewTableBtn.closest(".md-table-wrap");
+      const tableEl = wrap?.querySelector("table.md-table");
+      if (tableEl) {
+        openTableLightbox(tableEl, viewTableBtn.dataset.viewTable || "");
+      }
+      return;
+    }
     const copyTableBtn = e.target.closest("[data-copy-table]");
     if (copyTableBtn) {
       const raw = copyTextStore.get(copyTableBtn.dataset.copyTable) || "";
       if (await copyToClipboard(raw)) {
+        const orig = copyTableBtn.dataset.origLabel || copyTableBtn.textContent || "复制";
+        copyTableBtn.dataset.origLabel = orig;
         copyTableBtn.textContent = "已复制";
-        setTimeout(() => { copyTableBtn.textContent = "复制表格"; }, 1200);
+        setTimeout(() => { copyTableBtn.textContent = orig; }, 1200);
       }
       return;
     }

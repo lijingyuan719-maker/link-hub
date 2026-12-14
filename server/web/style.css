@@ -2041,35 +2041,60 @@ body.native-desktop .sidebar-head .new-chat-btn {
   animation: cursorBlink 0.9s ease-in-out infinite;
 }
 
-/* GFM 表格与悬停复制按钮 */
+/* GFM 表格卡片（独立顶栏放置全屏一览与复制按钮，彻底避免遮挡表格正文） */
 .md-table-wrap {
   position: relative;
   margin: 12px 0 14px;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg-card);
   box-shadow: var(--shadow-sm);
+  overflow: hidden;
 }
-.copy-table-btn {
-  position: absolute;
-  top: 6px;
-  right: 8px;
-  z-index: 2;
+.md-table-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border);
+}
+.md-table-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.md-table-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.md-table-act-btn {
   border: 1px solid var(--border);
   background: var(--bg-card);
   color: var(--text-muted);
   border-radius: 7px;
-  padding: 2px 8px;
-  font-size: 11px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  line-height: 1.3;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.15s, color 0.12s, border-color 0.12s;
-  box-shadow: var(--shadow-sm);
+  transition: color 0.12s, border-color 0.12s, background 0.12s;
+  white-space: nowrap;
 }
-.md-table-wrap:hover .copy-table-btn { opacity: 1; }
-.copy-table-btn:hover { color: var(--accent); border-color: var(--accent); }
+.md-table-act-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.md-table-act-btn.view-table-btn {
+  color: var(--text);
+}
+.md-table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
 
 /* KaTeX 数学公式（行内与块级，支持浅/深主题与移动端长公式横向滑动） */
 .md-body .md-math-inline {
@@ -2670,6 +2695,169 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
   animation: modalCardIn 0.22s var(--ease-out);
 }
 
+/* 表格全屏一览灯箱（铺满屏幕自适应缩放、支持横屏旋转与纯净截图） */
+.table-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-soft);
+  color: var(--text);
+  animation: modalFadeIn 0.16s ease;
+}
+[data-theme="dark"] .table-lightbox {
+  background: #0c1018;
+}
+.table-lb-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 10px max(12px, env(safe-area-inset-left));
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+.table-lightbox.is-clean .table-lb-bar {
+  display: none;
+}
+.table-lb-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px 6px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.table-lb-back .icon-svg {
+  width: 16px;
+  height: 16px;
+}
+.table-lb-back:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.table-lb-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.table-lb-tools::-webkit-scrollbar { display: none; }
+.table-lb-btn {
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.table-lb-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.table-lb-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.table-lb-stage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  overflow: hidden;
+  padding: 8px max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+}
+.table-lightbox.is-clean .table-lb-stage {
+  padding-top: max(8px, env(safe-area-inset-top));
+}
+.table-lb-stage.is-actual {
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.table-lb-frame {
+  position: relative;
+  flex: none;
+  margin: auto;
+}
+.table-lb-sheet {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: max-content;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-card);
+  box-shadow: 0 10px 32px rgba(15, 23, 42, 0.12);
+  overflow: hidden;
+  transform-origin: center center;
+}
+[data-theme="dark"] .table-lb-sheet {
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+}
+.table-lb-sheet table.md-table.md-table-preview {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.table-lb-sheet table.md-table.md-table-preview th,
+.table-lb-sheet table.md-table.md-table-preview td {
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.table-lb-sheet table.md-table.md-table-preview thead th {
+  white-space: normal;
+}
+.table-lb-clean-hint {
+  position: fixed;
+  left: 50%;
+  bottom: max(22px, calc(env(safe-area-inset-bottom) + 14px));
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 3;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+@media (max-width: 760px) {
+  .table-lb-bar {
+    padding: max(8px, env(safe-area-inset-top)) 10px 8px;
+  }
+  .table-lb-back {
+    padding: 5px 10px 5px 6px;
+    font-size: 12.5px;
+  }
+  .table-lb-btn {
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+}
+
 /* 全窗口拖拽上传遮罩 */
 .drop-overlay {
   position: fixed;
@@ -2813,7 +3001,9 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 @media (hover: none), (max-width: 768px) {
   * { -webkit-tap-highlight-color: transparent; }
   .msg-actions { opacity: 0.86; }
-  .copy-table-btn { opacity: 0.86; }
+  .md-table-act-btn:active,
+  .table-lb-back:active,
+  .table-lb-btn:active,
   .pill-btn:active,
   .icon-btn:active,
   .session-item:active,
