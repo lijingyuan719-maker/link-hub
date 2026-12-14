@@ -3,18 +3,21 @@ package io.meshpilot.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowInsetsController
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -22,6 +25,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
@@ -226,6 +230,33 @@ class MainActivity : Activity() {
                 }
             }
         }
+
+        // 支持页面内普通文档/附件下载（如对话内嵌文件卡或手动下载链接），携带登录 Cookie 交由系统 DownloadManager 落盘并弹通知栏进度
+        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            try {
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    .ifBlank { "download.bin" }
+                val req = DownloadManager.Request(Uri.parse(url)).apply {
+                    if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
+                    val cookie = CookieManager.getInstance().getCookie(url)
+                        ?: CookieManager.getInstance().getCookie(configuredHubUrl())
+                    if (!cookie.isNullOrBlank()) addRequestHeader("Cookie", cookie)
+                    if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                    setTitle(fileName)
+                    setDescription("正在通过 Link 下载文件")
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                }
+                val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(req)
+                Toast.makeText(this@MainActivity, "已开始下载：$fileName", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this@MainActivity, "下载失败：${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        // 启动时清理超过 10 分钟的历史残留更新缓存，避免私有缓存长期堆积旧 APK
+        cleanupStaleUpdateCache()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backCallback = OnBackInvokedCallback { handleBackAction() }
@@ -550,6 +581,20 @@ class MainActivity : Activity() {
                 updateInFlight.set(false)
             }
         }, "LinkApkUpdater").start()
+    }
+
+    private fun cleanupStaleUpdateCache() {
+        try {
+            val dir = File(cacheDir, "updates")
+            if (!dir.isDirectory) return
+            val cutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+            dir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".tmp") || f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun launchApkInstaller() {
