@@ -77,12 +77,12 @@ async function start(browser, width = 1440, height = 900, handler) {
       }
       return r.fulfill({ json: res });
     }
-    const f = path.join(
-      process.cwd(),
-      "server/web/",
-      path.basename(key) || "index.html",
-    );
-    return fs.existsSync(f) ? r.fulfill({ path: f }) : r.abort();
+    const webRoot = path.resolve(process.cwd(), "server/web");
+    const rel = key.replace(/^\/+/, "") || "index.html";
+    const f = path.resolve(webRoot, rel);
+    return f.startsWith(webRoot) && fs.existsSync(f) && fs.statSync(f).isFile()
+      ? r.fulfill({ path: f })
+      : r.abort();
   });
   await p.addInitScript(() => {
     window.RTCPeerConnection = undefined;
@@ -1727,4 +1727,83 @@ test("继续工作和系统通知都可直接填入指令，不触发模型", as
     "s1",
   );
   assert(!p.posts.length);
+});
+
+test("KaTeX 数学公式支持行内与块级渲染且不误伤货币和代码", async (t) => {
+  const sampleMd = [
+    "按每天 8 小时办公（$28800 \\text{s}$）平摊，峰值系数 $K_{\\text{peak}}$ 一般取 **$3 \\sim 5$**（早高峰/午后集中使用）。",
+    "",
+    "1. **$N_{\\text{active}}$（真正同时跑在内存里的活跃对话数，In-Flight Turns）**——用排队论 利特尔法则 (Little's Law) 直接算：",
+    "",
+    "$$N_{\\text{active}} = \\lambda_{\\text{peak}} \\times T_{\\text{turn}}$$",
+    "",
+    "- $T_{\\text{turn}}$ 是单轮 Agent 任务的平均持续时间（一般 **$30 \\sim 60\\text{s}$**）。",
+    "- 关键洞察：哪怕每秒只有 $2.5$ 个人发消息，同一时刻也会有 $2.5 \\times 40 = 100$ 条活跃 Loop。",
+    "",
+    "### 1. 内存（RAM）——决定单机能不能扛住",
+    "$$",
+    "\\text{RAM}_{\\text{total}} = \\alpha_{\\text{mem}} \\times \\Big( \\text{RAM}_{\\text{base}} + N_{\\text{conn}} \\times M_{\\text{conn}} + N_{\\text{active}} \\times M_{\\text{turn}} \\Big) + M_{\\text{hot\\_cache}}",
+    "$$",
+    "",
+    "也支持 \\(E = mc^2\\) 与块级：",
+    "\\[",
+    "\\sum_{i=1}^{n} x_i",
+    "\\]",
+    "以及 fenced math：",
+    "```math",
+    "\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+    "```",
+    "",
+    "不误伤边界：成本 $100 到 $200 美元（$50/$80），单价 \\$12，行内代码 `$not_math$`，其中公式 $x = 1$ 仍正常渲染。",
+  ].join("\n");
+
+  const mathHandler = async (r, key) => {
+    if (key.endsWith("/messages")) {
+      return r.fulfill({
+        json: {
+          session: sessions[0],
+          messages: [
+            { role: "user", id: "u1", text: "算一下并发与内存公式", createdAt: Date.now() - 1000 },
+            { role: "assistant", id: "a1", text: sampleMd, createdAt: Date.now() },
+          ],
+          total: 2,
+        },
+      });
+    }
+    return false;
+  };
+
+  const p = await start(browser, 390, 844, mathHandler);
+  t.after(() => p.close());
+  await select(p, "s0");
+  await p.waitForSelector(".md-math-block .katex-display");
+
+  const info = await p.evaluate(() => {
+    const body = document.querySelector(".msg.assistant .md-body");
+    const blocks = body.querySelectorAll(".md-math-block .katex-display").length;
+    const inlines = body.querySelectorAll(".md-math-inline .katex").length;
+    const codes = Array.from(body.querySelectorAll("code")).map((el) => el.textContent);
+    const katexErrors = body.querySelectorAll(".katex-error").length;
+    const rawText = body.innerText || "";
+    const pageOverflow = document.documentElement.scrollWidth > window.innerWidth + 1;
+    return { blocks, inlines, codes, katexErrors, rawText, pageOverflow };
+  });
+
+  // 4 个块级公式（单行 $$、多行 $$、\[...\]、```math）全部渲染为 KaTeX display
+  assert.equal(info.blocks, 4);
+  // 至少 9 个行内公式全部渲染为 KaTeX inline
+  assert(info.inlines >= 9, `inline math count too low: ${info.inlines}`);
+  // 零 KaTeX 语法报错
+  assert.equal(info.katexErrors, 0);
+  // 原样 LaTeX 源码不再裸露在正文里
+  assert(!info.rawText.includes("\\text{peak}"));
+  assert(!info.rawText.includes("\\lambda_{\\text{peak}}"));
+  assert(!info.rawText.includes("\\Big("));
+  // 货币金额与行内代码不被误判为公式
+  assert(info.rawText.includes("$100 到 $200"));
+  assert(info.rawText.includes("$50/$80"));
+  assert(info.rawText.includes("$12"));
+  assert(info.codes.includes("$not_math$"));
+  // 390px 手机端长公式通过内部横向滚动承载，整页不撑破
+  assert.equal(info.pageOverflow, false);
 });

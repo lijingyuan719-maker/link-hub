@@ -622,6 +622,188 @@
     return out;
   }
 
+  // 将 LaTeX 公式渲染为 KaTeX HTML（离线内嵌，严格禁止不安全扩展，异常时安全退回纯文本）
+  function renderMathHtml(tex, displayMode) {
+    const expr = String(tex || "").trim();
+    if (!expr) return "";
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        const rendered = window.katex.renderToString(expr, {
+          displayMode: !!displayMode,
+          throwOnError: false,
+          strict: "ignore",
+          trust: false,
+          output: "htmlAndMathml",
+        });
+        if (displayMode) {
+          const key = registerCopyText(expr);
+          return `<div class="md-math-block"><button class="copy-math-btn" type="button" data-copy-math="${esc(key)}" title="复制 LaTeX 公式">复制公式</button><div class="md-math-scroll">${rendered}</div></div>`;
+        }
+        return `<span class="md-math-inline">${rendered}</span>`;
+      } catch {
+        // KaTeX 内部异常时退回安全纯文本显示
+      }
+    }
+    if (displayMode) {
+      return `<div class="md-math-block md-math-fallback"><code>${esc(expr)}</code></div>`;
+    }
+    return `<code class="md-math-fallback">${esc(expr)}</code>`;
+  }
+
+  // 提取行内与单行公式占位符（在 Markdown 转义与粗斜体之前执行，避免 _ * ~ 等数学符号被误解析，并防止 $100 等货币金额误判）
+  function extractInlineMath(src, mathTokens) {
+    if (!src || (!src.includes("$") && !src.includes("\\(") && !src.includes("\\["))) {
+      return src;
+    }
+    let out = "";
+    let i = 0;
+    const len = src.length;
+    const pushMath = (expr, displayMode) => {
+      const idx = mathTokens.length;
+      mathTokens.push(renderMathHtml(expr, displayMode));
+      return `\u0000MA_${idx}\u0000`;
+    };
+
+    while (i < len) {
+      const ch = src[i];
+      if (ch === "\\" && i + 1 < len) {
+        const nxt = src[i + 1];
+        // 行内 \( ... \)
+        if (nxt === "(") {
+          let j = i + 2;
+          let found = -1;
+          while (j < len) {
+            if (src[j] === "\n" || src[j] === "\u0000") break;
+            if (src[j] === "\\" && j + 1 < len) {
+              if (src[j + 1] === ")") {
+                found = j;
+                break;
+              }
+              j += 2;
+              continue;
+            }
+            j++;
+          }
+          if (found > i + 2) {
+            const inner = src.slice(i + 2, found);
+            if (inner.trim()) {
+              out += pushMath(inner, false);
+              i = found + 2;
+              continue;
+            }
+          }
+        }
+        // 单行块级 \[ ... \]
+        if (nxt === "[") {
+          let j = i + 2;
+          let found = -1;
+          while (j < len) {
+            if (src[j] === "\n" || src[j] === "\u0000") break;
+            if (src[j] === "\\" && j + 1 < len) {
+              if (src[j + 1] === "]") {
+                found = j;
+                break;
+              }
+              j += 2;
+              continue;
+            }
+            j++;
+          }
+          if (found > i + 2) {
+            const inner = src.slice(i + 2, found);
+            if (inner.trim()) {
+              out += pushMath(inner, true);
+              i = found + 2;
+              continue;
+            }
+          }
+        }
+        // 转义美元符号 \$ 按普通字符输出，不开启公式
+        if (nxt === "$") {
+          out += "$";
+          i += 2;
+          continue;
+        }
+        out += ch;
+        i++;
+        continue;
+      }
+
+      // 行内双美元 $$ ... $$
+      if (ch === "$" && i + 1 < len && src[i + 1] === "$") {
+        let j = i + 2;
+        let found = -1;
+        while (j < len - 1) {
+          if (src[j] === "\n" || src[j] === "\u0000") break;
+          if (src[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (src[j] === "$" && src[j + 1] === "$") {
+            found = j;
+            break;
+          }
+          j++;
+        }
+        if (found > i + 2) {
+          const inner = src.slice(i + 2, found);
+          if (inner.trim()) {
+            out += pushMath(inner, true);
+            i = found + 2;
+            continue;
+          }
+        }
+        out += "$$";
+        i += 2;
+        continue;
+      }
+
+      // 行内单美元 $ ... $（遵循 Pandoc/GFM 边界规则：开始后无空白、结束前无空白、结束后不紧跟数字，避免货币金额误渲染）
+      if (ch === "$") {
+        const prev = i > 0 ? src[i - 1] : "";
+        const next = i + 1 < len ? src[i + 1] : "";
+        const validOpen = next && !/\s/.test(next) && next !== "$" && next !== "\u0000" && !/[0-9]/.test(prev);
+        if (validOpen) {
+          let j = i + 1;
+          let found = -1;
+          while (j < len) {
+            if (src[j] === "\n" || src[j] === "\u0000") break;
+            if (src[j] === "\\" && j + 1 < len) {
+              j += 2;
+              continue;
+            }
+            if (src[j] === "$") {
+              if (j + 1 < len && src[j + 1] === "$") break;
+              const beforeClose = src[j - 1];
+              const afterClose = j + 1 < len ? src[j + 1] : "";
+              if (!/\s/.test(beforeClose) && !/[0-9]/.test(afterClose)) {
+                found = j;
+              }
+              // 遇到首个未转义 $ 若不符合结束规则（如 "$100 到 $200"），立即终止本轮扫描避免跨金额误配对
+              break;
+            }
+            j++;
+          }
+          if (found > i + 1) {
+            const inner = src.slice(i + 1, found);
+            if (inner.trim()) {
+              out += pushMath(inner, false);
+              i = found + 1;
+              continue;
+            }
+          }
+        }
+        out += "$";
+        i++;
+        continue;
+      }
+
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
   function renderInline(raw, opts = {}) {
     if (!raw) return "";
     const inlineCodes = [];
@@ -635,6 +817,9 @@
     if (opts.allowBr) {
       s = s.replace(/<br\s*\/?>/gi, brToken);
     }
+
+    const mathTokens = [];
+    s = extractInlineMath(s, mathTokens);
 
     s = esc(s);
 
@@ -689,6 +874,9 @@
     if (opts.allowBr) {
       s = s.split(brToken).join("<br />");
     }
+    if (mathTokens.length) {
+      s = s.replace(/\u0000MA_(\d+)\u0000/g, (_, idx) => mathTokens[Number(idx)] || "");
+    }
     s = s.replace(/\u0000IC_(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)] || "");
     return s;
   }
@@ -739,10 +927,25 @@
     return { ch: marker[0], len: marker.length, lang: info.split(/\s+/)[0] || "" };
   }
 
+  // 判断某行是否为独立块级公式起始行（纯单行 $$...$$ / \[...\] 或多行块级公式起始）
+  function isMathBlockLine(line) {
+    const t = String(line || "").trim();
+    if (t.startsWith("$$")) {
+      const closePos = t.indexOf("$$", 2);
+      return closePos === -1 || closePos === t.length - 2;
+    }
+    if (t.startsWith("\\[")) {
+      const closePos = t.indexOf("\\]", 2);
+      return closePos === -1 || closePos === t.length - 2;
+    }
+    return false;
+  }
+
   function isSpecialBlockLine(line) {
     const t = String(line || "");
     if (!t.trim()) return true;
     if (isFenceStart(t)) return true;
+    if (isMathBlockLine(t)) return true;
     if (/^\s{0,3}#{1,4}\s+/.test(t)) return true;
     if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(t)) return true;
     if (/^\s{0,3}>\s?/.test(t)) return true;
@@ -751,6 +954,10 @@
   }
 
   function renderCodeBlockHtml(lang, code, streamingOpen) {
+    const normLang = String(lang || "").trim().toLowerCase();
+    if (normLang === "math" && !streamingOpen && String(code || "").trim()) {
+      return renderMathHtml(code, true);
+    }
     const key = registerCopyText(code);
     const highlighted = highlightCode(code, lang);
     if (window.LinkDiagrams && window.LinkDiagrams.isDiagramLang(lang)) {
@@ -842,6 +1049,45 @@
           i++;
         }
         out.push(renderCodeBlockHtml(fence.lang, codeLines.join("\n"), !closed));
+        continue;
+      }
+
+      // 块级数学公式：支持单行/多行 $$ ... $$ 与 \[ ... \]
+      if (isMathBlockLine(line)) {
+        const trimmed = line.trim();
+        const isDollar = trimmed.startsWith("$$");
+        const closeDelim = isDollar ? "$$" : "\\]";
+        const closePos = trimmed.indexOf(closeDelim, 2);
+        if (closePos === trimmed.length - 2 && trimmed.length > 4) {
+          out.push(renderMathHtml(trimmed.slice(2, -2), true));
+          i++;
+          continue;
+        }
+        const mathLines = [];
+        const firstRest = trimmed.slice(2).trim();
+        if (firstRest) mathLines.push(firstRest);
+        i++;
+        let closed = false;
+        while (i < lines.length) {
+          const ml = lines[i];
+          const mt = ml.trim();
+          const endIdx = mt.lastIndexOf(closeDelim);
+          if (endIdx !== -1 && endIdx === mt.length - 2) {
+            const before = mt.slice(0, endIdx).trim();
+            if (before) mathLines.push(before);
+            closed = true;
+            i++;
+            break;
+          }
+          mathLines.push(ml);
+          i++;
+        }
+        const expr = mathLines.join("\n").trim();
+        if (closed && expr) {
+          out.push(renderMathHtml(expr, true));
+        } else if (expr) {
+          out.push(`<div class="md-math-block is-streaming"><pre><code>${esc(expr)}</code></pre></div>`);
+        }
         continue;
       }
 
@@ -5504,6 +5750,15 @@
       if (await copyToClipboard(raw)) {
         copyTableBtn.textContent = "已复制";
         setTimeout(() => { copyTableBtn.textContent = "复制表格"; }, 1200);
+      }
+      return;
+    }
+    const copyMathBtn = e.target.closest("[data-copy-math]");
+    if (copyMathBtn) {
+      const raw = copyTextStore.get(copyMathBtn.dataset.copyMath) || "";
+      if (await copyToClipboard(raw)) {
+        copyMathBtn.textContent = "已复制";
+        setTimeout(() => { copyMathBtn.textContent = "复制公式"; }, 1200);
       }
       return;
     }

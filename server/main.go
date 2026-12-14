@@ -81,6 +81,7 @@ func gzipMiddleware(next http.Handler) http.Handler {
 			p == "/hub/api/rdp/files/download" || p == "/hub/api/rdp/files/upload" ||
 			strings.HasPrefix(p, "/hub/api/media/") ||
 			strings.HasPrefix(p, "/hub/api/updates/download/") ||
+			strings.HasSuffix(p, ".woff2") ||
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
@@ -1329,8 +1330,8 @@ func main() {
 		if p != "" {
 			if f, err := subWeb.Open(p); err == nil {
 				_ = f.Close()
-				// 静态第三方库（mermaid.min.js）允许本地强缓存一周；其余自研 JS/CSS 禁止缓存确保热更新立即可见
-				if p == "mermaid.min.js" {
+				// 静态第三方库（mermaid.min.js / katex/*）允许本地强缓存一周；其余自研 JS/CSS 禁止缓存确保热更新立即可见
+				if p == "mermaid.min.js" || strings.HasPrefix(p, "katex/") {
 					w.Header().Set("Cache-Control", "public, max-age=604800")
 				} else {
 					w.Header().Set("Cache-Control", "no-store")
