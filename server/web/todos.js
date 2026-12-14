@@ -266,33 +266,37 @@
       ? `<span class="todo-status-dot ${it.read ? "read" : (it.priority === "urgent" ? "urgent" : (it.priority === "warn" ? "warn" : "unread"))}" title="${it.read ? "已读" : "未读"}"></span>`
       : `<button type="button" class="todo-check-btn${isDone ? " checked" : ""}" data-todo-action="toggle-done" title="${isDone ? "重新打开" : "标记完成"}" aria-label="${isDone ? "重新打开" : "标记完成"}">${isDone ? "✓" : ""}</button>`;
 
-    const quickOps = primarySid ? '<button type="button" class="todo-mini-btn primary" data-todo-action="result">查看结果</button>' : isNotice
-      ? `
-        ${!it.read ? `<button type="button" class="todo-mini-btn primary" data-todo-action="mark-read">已读</button>` : ""}
-        <button type="button" class="todo-mini-btn" data-todo-action="ask-ai">交给 AI</button>
-      `
-      : `
-        ${!isDone ? `<button type="button" class="todo-mini-btn" data-todo-action="ask-ai">交给 AI</button>` : ""}
-      `;
+    // 会话只说明上下文在哪里，不能证明待办已有执行结果。
+    const quick = (action, label, primary = false) =>
+      `<button type="button" class="todo-mini-btn${primary ? " primary" : ""}" data-todo-action="${action}">${label}</button>`;
+    const quickOps = [];
+    const showNote = isDone && Boolean(it.note?.trim());
+    const quickSession = primarySid && (isDoing || (isDone && !showNote));
+    if (!isDone) quickOps.push(quick("ask-ai", "交给 AI", true));
+    if (isNotice) {
+      if (!it.read) quickOps.push(quick("mark-read", "已读"));
+    } else if (isDone) {
+      if (showNote) {
+        quickOps.push(`<button type="button" class="todo-mini-btn" aria-expanded="${isExpanded}">${isExpanded ? "收起结果" : "查看结果"}</button>`);
+      } else if (primarySid) {
+        quickOps.push(quick("result", "查看对话"));
+      }
+    } else if (!isDoing) {
+      quickOps.push(quick("start", "开始处理"));
+    } else if (primarySid) {
+      quickOps.push(quick("result", "查看进度"));
+    }
 
-    const expandedOps = isNotice
-      ? `
-        ${!it.read ? `<button type="button" class="todo-op-btn primary" data-todo-action="mark-read">标为已读</button>` : ""}
-        <button type="button" class="todo-op-btn" data-todo-action="convert">转为待办</button>
-        <button type="button" class="todo-op-btn" data-todo-action="ask-ai">交给 AI</button>
-        ${primarySid ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}">${it.originSessionId ? "原主对话" : "原对话"}</button>` : ""}
-        ${subRunSid ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(subRunSid)}">巡检会话</button>` : ""}
-        ${ui.mail?.enabled && it.mailStatus !== "pending" ? `<button type="button" class="todo-op-btn" data-todo-action="resend-mail">${it.mailStatus === "sent" ? "补发邮件" : "发邮件"}</button>` : ""}
-        <button type="button" class="todo-op-btn danger" data-todo-action="delete">删除</button>
-      `
-      : `
-        ${!isDone ? `<button type="button" class="todo-op-btn primary" data-todo-action="ask-ai">交给 AI</button>` : ""}
-        ${!isDone && !isDoing ? `<button type="button" class="todo-op-btn" data-todo-action="start">开始处理</button>` : ""}
-        ${primarySid ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}">${it.originSessionId ? "原主对话" : "原对话"}</button>` : ""}
-        <button type="button" class="todo-op-btn" data-todo-action="edit">编辑</button>
-        <button type="button" class="todo-op-btn danger" data-todo-action="delete">删除</button>
-      `;
-
+    const expandedOps = `
+      ${primarySid && !quickSession
+        ? `<button type="button" class="todo-op-btn" data-todo-action="result">${subRunSid ? "巡检会话" : "查看对话"}</button>` : ""}
+      ${primarySid ? '<button type="button" class="todo-op-btn" data-todo-action="reply">补充指令</button>' : ""}
+      ${subRunSid ? `<button type="button" class="todo-op-btn" data-todo-action="jump" data-session-id="${esc(primarySid)}">原主对话</button>` : ""}
+      ${isNotice ? '<button type="button" class="todo-op-btn" data-todo-action="convert">转为待办</button>'
+        : '<button type="button" class="todo-op-btn" data-todo-action="edit">编辑</button>'}
+      ${isNotice && ui.mail?.enabled && it.mailStatus !== "pending" ? `<button type="button" class="todo-op-btn" data-todo-action="resend-mail">${it.mailStatus === "sent" ? "补发邮件" : "发邮件"}</button>` : ""}
+      <button type="button" class="todo-op-btn danger" data-todo-action="delete">删除</button>
+    `;
     const rowCls = [
       "todo-row",
       isNotice ? "is-notice" : "is-todo",
@@ -315,15 +319,14 @@
             ${!isExpanded && it.detail ? `<div class="todo-row-preview">${esc(it.detail)}</div>` : ""}
             ${(metaParts.length || mailTag) ? `<div class="todo-row-meta">${metaParts.join(`<span class="todo-sep">·</span>`)}${metaParts.length && mailTag ? `<span class="todo-sep">·</span>` : ""}${mailTag}</div>` : ""}
           </div>
-          <div class="todo-row-quick">${quickOps}</div>
+          ${quickOps.length ? `<div class="todo-row-quick">${quickOps.join("")}</div>` : ""}
         </div>
         ${isExpanded ? `
           <div class="todo-row-expand">
             ${it.detail ? `<div class="todo-row-detail">${esc(it.detail)}</div>` : `<div class="todo-row-detail muted">无详细说明</div>`}
-            ${it.note ? `<div class="todo-row-note">备注：${esc(it.note)}</div>` : ""}
+            ${it.note ? `<div class="todo-row-note">${showNote ? "结单记录" : "备注"}：${esc(it.note)}</div>` : ""}
             ${it.mailStatus === "failed" && it.mailError ? `<div class="todo-row-mail-err">邮件失败原因：${esc(it.mailError)}</div>` : ""}
             <div class="todo-row-ops">
-              ${primarySid ? '<button type="button" class="todo-op-btn primary" data-todo-action="result">查看结果</button><button type="button" class="todo-op-btn" data-todo-action="reply">补充指令</button>' : ""}
               ${it.snoozeUntil ? '<button type="button" class="todo-op-btn" data-todo-action="unsnooze">取消稍后提醒</button>' : (!isDone && (!isNotice || !it.read) ? '<button type="button" class="todo-op-btn" data-todo-action="snooze">15 分钟后提醒</button>' : "")}
               ${expandedOps}
             </div>
@@ -661,12 +664,9 @@
         const prompt = `请帮我处理${prefix}《${item.title}》${duePart}${detailPart}。${finishHint}`;
         const origin = item.originSessionId || item.sessionId;
         const sid = origin || bridge().getCurrentSessionId();
-        if (!origin && !await bridge().confirmDialog({
-          title:"填入当前对话？", message:"这条事项没有关联会话。处理指令将追加到当前输入框，不会直接发送。", confirmText:"填入"
-        })) return;
         closeModal();
         if (origin && !await bridge().openSessionById(sid)) throw new Error("无法打开关联对话，未填入指令");
-        if (origin && bridge().hasDraft() && !await bridge().confirmDialog({
+        if (bridge().hasDraft() && !await bridge().confirmDialog({
           title:"保留原稿并追加处理指令？", message:"当前对话已有草稿。追加后仍由你确认发送。", confirmText:"追加"
         })) return;
         if (bridge().getCurrentSessionId() !== sid) throw new Error("会话已切换，未填入指令");
@@ -764,7 +764,7 @@
     pendingTarget = null;
     const row = bodyEl.querySelector(`.todo-row[data-todo-id="${CSS.escape(itemId)}"]`);
     if (!row) return toast("该事项已处理或不存在","info");
-    if (["result","reply","snooze"].includes(action)) {
+    if (["ask-ai","result","reply","snooze"].includes(action)) {
       handleItemAction(action,row);
       return;
     }
@@ -794,7 +794,8 @@
         </div>
         ${summaryText ? `<div class="todo-live-desc">${esc(summaryText)}</div>` : ""}
         <div class="todo-alert-actions">
-          ${item.sessionId || item.originSessionId ? '<button type="button" class="todo-mini-btn primary" data-live="result">查看结果</button><button type="button" class="todo-mini-btn" data-live="reply">补充指令</button>' : '<button type="button" class="todo-mini-btn primary" data-live="">查看详情</button>'}
+          <button type="button" class="todo-mini-btn primary" data-live="ask-ai">交给 AI</button>
+          ${item.sessionId || item.originSessionId ? '<button type="button" class="todo-mini-btn" data-live="result">查看对话</button><button type="button" class="todo-mini-btn" data-live="reply">补充指令</button>' : ""}
           <button type="button" class="todo-mini-btn" data-live="snooze">稍后提醒</button>
         </div>
       </div>

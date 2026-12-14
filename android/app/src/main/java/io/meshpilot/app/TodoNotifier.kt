@@ -221,12 +221,17 @@ object TodoNotifier {
             .setCategory(if (isNotice) Notification.CATEGORY_MESSAGE else Notification.CATEGORY_REMINDER)
             .setContentIntent(pendingIntent)
 
-        if (hasSession) {
-            for ((action, label) in listOf("result" to "查看结果", "reply" to "补充指令")) {
-                val intent = Intent(openIntent).setAction("link.todo.$action").putExtra(MainActivity.EXTRA_TODO_ACTION, action)
-                val pi = PendingIntent.getActivity(context, notifId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-                builder.addAction(Notification.Action.Builder(null, label, pi).build())
+        val actions = buildList {
+            add("ask-ai" to "交给 AI")
+            if (hasSession) {
+                add("result" to "查看对话")
+                add("reply" to "补充指令")
             }
+        }
+        for ((action, label) in actions) {
+            val intent = Intent(openIntent).setAction("link.todo.$action").putExtra(MainActivity.EXTRA_TODO_ACTION, action)
+            val pi = PendingIntent.getActivity(context, notifId, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            builder.addAction(Notification.Action.Builder(null, label, pi).build())
         }
         if (cleanSource.isNotEmpty()) {
             builder.setSubText(cleanSource)

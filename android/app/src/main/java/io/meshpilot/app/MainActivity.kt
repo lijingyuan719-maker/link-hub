@@ -289,7 +289,7 @@ class MainActivity : Activity() {
         if (!tab.isNullOrEmpty() || !id.isNullOrEmpty()) {
             pendingTodoTab = tab ?: "notice"
             pendingTodoId = id ?: ""
-            pendingTodoAction = intent?.getStringExtra(EXTRA_TODO_ACTION)?.takeIf { it == "reply" || it == "result" }
+            pendingTodoAction = intent?.getStringExtra(EXTRA_TODO_ACTION)?.takeIf { it in setOf("ask-ai", "reply", "result") }
         }
     }
 

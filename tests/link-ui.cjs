@@ -1571,3 +1571,160 @@ test("任务规划方案卡与执行节点进度卡独立展示并支持实时�
   assert.equal(await p.locator(".agent-step-node.st-done").count(), 4);
   assert.equal(await p.locator(".agent-steps-card.is-all-done").count(), 1);
 });
+
+const workItems = [
+  {
+    id: "linked",
+    kind: "todo",
+    status: "in_progress",
+    title: "检查发布进展，继续昨天的排查",
+    sessionId: "s1",
+    originSessionId: "s0",
+    detail: "我想知道卡在哪里",
+    note: "刚开始",
+  },
+  {
+    id: "local",
+    kind: "todo",
+    status: "open",
+    title: "安排本周开发计划",
+    priority: "urgent",
+  },
+  {
+    id: "notice",
+    kind: "notice",
+    title: "任务更新",
+    sessionId: "s1",
+    read: false,
+  },
+  {
+    id: "closed",
+    kind: "todo",
+    title: "已完成无备注",
+    status: "done",
+    sessionId: "s1",
+  },
+  {
+    id: "summary",
+    kind: "todo",
+    title: "已完成有记录",
+    status: "done",
+    note: "完成验收",
+    sessionId: "s1",
+  },
+];
+async function tasksFixture(r, k) {
+  if (k !== "/hub/api/todos") return false;
+  await r.fulfill({
+    json: {
+      items: workItems,
+      summary: {
+        openTodos: 1,
+        inProgressTodos: 1,
+        doneTodos: 2,
+        unreadNotices: 1,
+        totalNotices: 1,
+      },
+    },
+  });
+  return true;
+}
+
+for (const width of [1360, 375, 320]) {
+  test(
+    "待办列表无需展开，一次点击交给 AI，未完成不显示结果：" + width,
+    async (t) => {
+      const p = await start(browser, width, 810, tasksFixture);
+      t.after(() => p.close());
+      await select(p, "s1");
+      await p.evaluate(() => MeshPilotTodos.open("todo"));
+      await p.waitForSelector(".todo-row");
+      const current = p.locator("[data-todo-id=linked]");
+      const manual = p.locator("[data-todo-id=local]");
+      const ask = "[data-todo-action=ask-ai]";
+      assert.equal(await p.locator(".todo-row-expand").count(), 0);
+      assert.equal(
+        await p.locator("#todo-body").getByText("查看结果").count(),
+        0,
+      );
+      assert(await current.locator(ask).isVisible());
+      assert(await current.getByText("查看进度").isVisible());
+      assert(await manual.getByText("开始处理").isVisible());
+      assert(await manual.locator(ask).isVisible());
+      assert(
+        await p.evaluate(() =>
+          [
+            ...document.querySelectorAll(
+              ".todo-row,.todo-head-btn,.todo-modal-card .modal-head",
+            ),
+          ].every(
+            (el) =>
+              el.clientWidth >= el.scrollWidth &&
+              el.scrollHeight <= el.clientHeight + 1,
+          ),
+        ),
+      );
+      await current.locator(ask).click();
+      await p.waitForFunction(() =>
+        document
+          .getElementById("composer-input")
+          .value.includes("继续昨天的排查"),
+      );
+      assert.equal(
+        await p.evaluate(() => MeshPilotBridge.getCurrentSessionId()),
+        "s0",
+      );
+      assert(!(await p.isVisible("#todo-modal")));
+      assert(!p.posts.length);
+      await select(p, "s1");
+      await p.evaluate(() => MeshPilotTodos.open("todo"));
+      await manual.locator(ask).click();
+      assert.match(await p.inputValue("#composer-input"), /安排本周开发计划/);
+      assert.equal(
+        await p.evaluate(() => MeshPilotBridge.getCurrentSessionId()),
+        "s1",
+      );
+      assert(!p.posts.length);
+    },
+  );
+}
+
+test("通知与结单记录分开，草稿追加可取消", async (t) => {
+  const p = await start(browser, 390, 850, tasksFixture);
+  t.after(() => p.close());
+  await select(p, "s1");
+  await p.fill("#composer-input", "我自己的草稿");
+  await p.evaluate(() => MeshPilotTodos.open("notice"));
+  await p.waitForSelector(".todo-row");
+  assert(await p.locator("[data-todo-action=mark-read]").isVisible());
+  await p.click("[data-todo-action=ask-ai]");
+  await p.click("#dialog-cancel-btn");
+  assert.equal(await p.inputValue("#composer-input"), "我自己的草稿");
+  await p.evaluate(() => MeshPilotTodos.open("done"));
+  assert(
+    await p.locator("[data-todo-id=closed]").getByText("查看对话").isVisible(),
+  );
+  assert.equal(await p.locator("#todo-body").getByText("查看结果").count(), 1);
+  await p.click("[data-todo-id=summary] button[aria-expanded]");
+  assert.match(await p.innerText(".todo-row-note"), /完成验收/);
+  assert(!p.posts.length);
+});
+test("继续工作和系统通知都可直接填入指令，不触发模型", async (t) => {
+  const p = await start(browser, 1280, 820, tasksFixture);
+  t.after(() => p.close());
+  await select(p, "s1");
+  await p.click("#continue-btn");
+  await p.click("[data-work=ask-ai][data-key=linked]");
+  await p.waitForFunction(() =>
+    document.getElementById("composer-input").value.includes("检查发布进展"),
+  );
+  await p.evaluate(() => MeshPilotTodos.open("notice", "notice", "ask-ai"));
+  await p.waitForFunction(() =>
+    document.getElementById("composer-input").value.includes("任务更新"),
+  );
+  assert.equal(
+    await p.evaluate(() => MeshPilotBridge.getCurrentSessionId()),
+    "s1",
+  );
+  assert(!p.posts.length);
+});

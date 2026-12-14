@@ -125,15 +125,17 @@ window.createLinkContinuity = ({
         "待处理",
         tasks
           .slice(0, 5)
-          .map((it) =>
-            row(
+          .map((it) => {
+            const detail = row(
               it.kind,
               it.id,
               it.title,
               it.source || "",
               it.kind === "notice" ? "通知" : "待办",
-            ),
-          ),
+            );
+            return `<div class="work-task">${detail}
+              <button type="button" data-work="ask-ai" data-kind="${esc(it.kind)}" data-key="${esc(it.id)}">交给 AI</button></div>`;
+          }),
       ) +
       group(
         "本机草稿",
@@ -174,6 +176,8 @@ window.createLinkContinuity = ({
     if (!btn) return;
     const { work, key } = btn.dataset;
     close();
+    if (work === "ask-ai")
+      return window.MeshPilotTodos.open(btn.dataset.kind, key, work);
     if (work === "notice" || work === "todo")
       return window.MeshPilotTodos.open(work, key);
     const draft = work === "draft" && state.drafts.get(key);
