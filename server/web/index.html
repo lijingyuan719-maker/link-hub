@@ -94,6 +94,21 @@
         </button>
       </div>
 
+      <!-- 专属 AI 助理置顶区（按业务分身：独立人设、长期记忆与常驻窗口） -->
+      <section id="assistants-section" class="assistants-section" aria-label="我的助理">
+        <div class="assistants-head">
+          <button id="assistants-toggle-btn" class="assistants-toggle-btn" type="button" aria-expanded="true" title="展开或收起我的助理">
+            <svg class="assistants-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            <span class="assistants-title">我的助理</span>
+            <span id="assistants-count" class="assistants-count"></span>
+          </button>
+          <button id="assistants-add-btn" class="assistants-add-btn" type="button" title="新建专属业务助理" aria-label="新建专属业务助理">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <div id="assistants-list" class="assistants-list"></div>
+      </section>
+
       <div class="search-row">
         <div class="search-wrap">
           <svg class="icon-svg search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
@@ -168,6 +183,9 @@
         </button>
         <div id="topbar-stream-bar" class="topbar-stream-bar" aria-hidden="true"></div>
       </header>
+
+      <!-- 专属 AI 助理上下文条（仅进入助理主对话或历史窗口时展示） -->
+      <div id="assistant-banner" class="assistant-banner hidden" aria-live="polite"></div>
 
       <div id="rdp-return-bar" class="rdp-return-bar hidden">
         <button id="rdp-return-btn" type="button"></button>
@@ -797,6 +815,32 @@
     </div>
   </div>
 
+  <!-- 专属 AI 助理配置、人设与长期记忆弹窗 -->
+  <div id="assistant-modal" class="modal-backdrop hidden">
+    <div class="modal-card ast-modal-card" role="dialog" aria-modal="true" aria-labelledby="assistant-modal-title">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span id="assistant-modal-title" class="modal-title">专属助理</span>
+          <span id="assistant-modal-badge" class="modal-badge hidden"></span>
+        </div>
+        <button id="assistant-modal-close" class="icon-btn" type="button" aria-label="关闭">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="assistant-modal-tabs" class="ast-modal-tabs hidden" role="tablist"></div>
+      <div id="assistant-modal-body" class="ast-modal-body"></div>
+      <div id="assistant-modal-foot" class="modal-foot ast-modal-foot">
+        <div class="ast-foot-left">
+          <button id="assistant-modal-delete" class="btn-danger-ghost hidden" type="button">删除助理</button>
+        </div>
+        <div class="ast-foot-right">
+          <button id="assistant-modal-cancel" class="btn-ghost" type="button">取消</button>
+          <button id="assistant-modal-save" class="btn-primary" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 轻量 Toast 提示容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -810,6 +854,7 @@
   <script src="/browser-dock.js"></script>
   <script src="/automations.js"></script>
   <script src="/todos.js"></script>
+  <script src="/assistants.js"></script>
   <script src="/client-update.js"></script>
 </body>
 </html>

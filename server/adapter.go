@@ -15,9 +15,10 @@ type HubSession struct {
 	BusyStartedAt  int64          `json:"busyStartedAt,omitempty"`
 	Archived       bool           `json:"archived,omitempty"`
 	ArchivedAt     int64          `json:"archivedAt,omitempty"`
-	Hidden         bool           `json:"hidden,omitempty"`          // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
-	OriginSessionID string        `json:"originSessionId,omitempty"` // 后台/自动化子会话对应的派发主会话 ID（任务删后仍可回溯）
-	ForkedFrom     string         `json:"forkedFrom,omitempty"`
+	Hidden          bool           `json:"hidden,omitempty"`          // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
+	OriginSessionID string         `json:"originSessionId,omitempty"` // 后台/自动化子会话对应的派发主会话 ID（任务删后仍可回溯）
+	AssistantID     string         `json:"assistantId,omitempty"`     // 专属助理 ID（绑定某位常驻 AI 助理的人设与记忆）
+	ForkedFrom      string         `json:"forkedFrom,omitempty"`
 	Outcome        string         `json:"outcome,omitempty"`
 	ResultID       string         `json:"resultId,omitempty"`
 	ResultAt       int64          `json:"resultAt,omitempty"`

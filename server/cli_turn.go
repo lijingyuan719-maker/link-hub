@@ -163,6 +163,7 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 	rec.BusyStartedAt = now
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
+	boundAssistantID := rec.AssistantID
 
 	hasLiveWorker := engine.warm(id, useModel)
 	prevHeavyTurn := false
@@ -181,10 +182,12 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 	// 服务重启/进程冷恢复、或上一轮有大量工具调用（极易触发上下文压缩）时，主动全量重注项目规则与 Skill 索引
 	forceFullRefresh := !hasLiveWorker || prevHeavyTurn || pendingFork != "" || bridge != "" || rec.LastEngine != provider
 	prevInject := promptInjectState{
-		agentKey:    rec.InjectedAgentKey,
-		agentTurns:  rec.InjectedAgentTurns,
-		skillsKey:   rec.InjectedSkillsKey,
-		skillsTurns: rec.InjectedSkillsTurns,
+		agentKey:       rec.InjectedAgentKey,
+		agentTurns:     rec.InjectedAgentTurns,
+		skillsKey:      rec.InjectedSkillsKey,
+		skillsTurns:    rec.InjectedSkillsTurns,
+		assistantKey:   rec.InjectedAssistantKey,
+		assistantTurns: rec.InjectedAssistantTurns,
 	}
 
 	if err := a.saveLocked(rec); err != nil {
@@ -223,7 +226,7 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 	go func() {
 		defer cancel()
 		a.publishSSE("session.execution.started", map[string]any{"sessionID": id, "busyStartedAt": now, "assistantMessageID": assistantMsgID})
-		prefix, nextInject := a.buildPromptPrefix(turnCtx, id, nodeID, projectDir, text, prevInject, forceFullRefresh)
+		prefix, nextInject := a.buildPromptPrefix(turnCtx, id, boundAssistantID, nodeID, projectDir, text, prevInject, forceFullRefresh)
 		var promptBody strings.Builder
 		if pendingFork != "" {
 			promptBody.WriteString(pendingFork)
@@ -317,6 +320,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 			rec.LastEngine = t.model.ProviderID
 			rec.InjectedAgentKey, rec.InjectedAgentTurns = next.agentKey, next.agentTurns
 			rec.InjectedSkillsKey, rec.InjectedSkillsTurns = next.skillsKey, next.skillsTurns
+			rec.InjectedAssistantKey, rec.InjectedAssistantTurns = next.assistantKey, next.assistantTurns
 		}
 		if result.threadID != "" {
 			if rec.Threads == nil {

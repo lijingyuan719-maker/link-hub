@@ -11,10 +11,12 @@ import (
 )
 
 type promptInjectState struct {
-	agentKey    string
-	agentTurns  int
-	skillsKey   string
-	skillsTurns int
+	agentKey       string
+	agentTurns     int
+	skillsKey      string
+	skillsTurns    int
+	assistantKey   string
+	assistantTurns int
 }
 
 // isASCIIAlphaNum 判断字节是否为 ASCII 字母或数字，用于短英文词（如 oa/uu/awp）的边界匹配，避免把 load 误匹配成 oa
@@ -118,7 +120,7 @@ func matchSkillsForPrompt(skills []ProjectSkillItem, userText string) []ProjectS
 	return out
 }
 
-func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
+func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
 	var nodeInfo NodeStatus
 	for _, st := range a.nodes.ProbeAll(ctx) {
 		if st.ID == nodeID {
@@ -254,6 +256,28 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, nodeID, proje
 			next.skillsKey = ""
 			next.skillsTurns = 0
 		}
+	}
+
+	// 若当前会话绑定了专属 AI 助理，按内容哈希自动注入其人设（persona.md）与长期记忆（memory.md）
+	if a.assistants != nil && strings.TrimSpace(assistantID) != "" {
+		if promptInfo, ok := a.assistants.BuildPromptContext(assistantID); ok {
+			curAstKey := fmt.Sprintf("%s|%s", promptInfo.ID, promptInfo.Hash)
+			if forceFullRefresh || curAstKey != prev.assistantKey || prev.assistantTurns >= 8 {
+				b.WriteString(promptInfo.FullBlock)
+				next.assistantKey = curAstKey
+				next.assistantTurns = 0
+			} else {
+				b.WriteString(promptInfo.BriefReminder)
+				next.assistantKey = prev.assistantKey
+				next.assistantTurns = prev.assistantTurns + 1
+			}
+		} else {
+			next.assistantKey = ""
+			next.assistantTurns = 0
+		}
+	} else {
+		next.assistantKey = ""
+		next.assistantTurns = 0
 	}
 
 	b.WriteString("\n[用户请求]:\n")

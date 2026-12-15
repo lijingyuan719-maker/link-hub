@@ -27,7 +27,7 @@ func TestAGYAutonomousPromptWithAndWithoutSkills(t *testing.T) {
 	}
 	// 在临时目录下隔离项目及全局索引，覆盖没有 Skill 的普通会话。
 	t.Setenv("HOME", root)
-	empty, _ := a.buildPromptPrefix(ctx, "", "cloud", root, "", promptInjectState{}, false)
+	empty, _ := a.buildPromptPrefix(ctx, "", "", "cloud", root, "", promptInjectState{}, false)
 	check(empty, "[用户请求]")
 	if strings.Contains(empty, "<REMOTE_SKILLS") {
 		t.Fatal("空项目不应包含完整索引")
@@ -40,9 +40,9 @@ func TestAGYAutonomousPromptWithAndWithoutSkills(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: kt-oa\ndescription: 办理 OA 审批\n---\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	full, next := a.buildPromptPrefix(ctx, "", "cloud", project, "OA", promptInjectState{}, false)
+	full, next := a.buildPromptPrefix(ctx, "", "", "cloud", project, "OA", promptInjectState{}, false)
 	check(full, "<REMOTE_SKILLS")
-	brief, _ := a.buildPromptPrefix(ctx, "", "cloud", project, "OA", next, false)
+	brief, _ := a.buildPromptPrefix(ctx, "", "", "cloud", project, "OA", next, false)
 	check(brief, "可用 Skill 速览")
 	if !strings.Contains(brief, "<MATCHED_SKILLS") {
 		t.Fatal("简略分支应保留相关能力建议")

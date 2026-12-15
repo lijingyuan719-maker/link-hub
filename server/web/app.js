@@ -34,6 +34,7 @@
     unreadDoneSessions: new Set(),
     busyWatch: new Map(), // 「运行」视图追踪表：运行中及刚结束的会话均保留在此，避免结束后突然消失
     activeAutomationBySession: new Map(), // 按会话记录当前启用中的云端自动化任务（用于侧边栏实时时钟标记）
+    assistantPrimarySessionIds: new Set(), // 置顶于「我的助理」区域的常驻主会话 ID（避免与下方项目树重复）
     streaming: false,
     sendingSessions: new Set(),
     get sending() { return this.sendingSessions.has(this.currentSessionId); },
@@ -477,6 +478,7 @@
     $("app-view").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "init" } }));
     window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "init" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:assistants-changed", { detail: { action: "init" } }));
     if (window.MeshPilotRDP?.initDesktopTabs) {
       window.MeshPilotRDP.initDesktopTabs({ standalone: isDetachedWindow, mode: isStandaloneRdp ? "rdp" : "chat" });
     }
@@ -1746,6 +1748,7 @@
       banner.classList.add("hidden");
       banner.innerHTML = "";
     }
+    window.dispatchEvent(new CustomEvent("meshpilot:session-ui-sync"));
   }
 
   function renderNodeStatusBar() {
@@ -1946,24 +1949,27 @@
         html = `<p class="session-no-hit">${terms.length ? "没有匹配的会话" : view === "busy" ? "没有运行中的任务" : view === "drafts" ? "没有未发送的草稿" : "暂无会话"}</p>`;
       }
       if (el._lastHtml !== html) { el.innerHTML = html; el._lastHtml = html; }
+      window.dispatchEvent(new CustomEvent("meshpilot:session-ui-sync"));
       return;
     }
     renderProjectTree(activeSessions, el);
+    window.dispatchEvent(new CustomEvent("meshpilot:session-ui-sync"));
   }
 
   function renderProjectTree(activeSessions, el) {
+    const treeSessions = activeSessions.filter((s) => !state.assistantPrimarySessionIds.has(s.id));
     const archivedSessions = state.sessions.filter((s) => Boolean(s.archived));
 
     const baseOrder = ["mac", "win", "cloud"];
     const nodeSet = new Set(baseOrder);
-    activeSessions.forEach((s) => nodeSet.add(sessionHomeNode(s)));
+    treeSessions.forEach((s) => nodeSet.add(sessionHomeNode(s)));
     state.favorites.forEach((f) => nodeSet.add(f.nodeId || "mac"));
     const nodeIds = [...baseOrder, ...[...nodeSet].filter((id) => !baseOrder.includes(id))];
 
     const sections = [];
     let autoExpandedAny = false;
     for (const nodeId of nodeIds) {
-      const nodeSessions = activeSessions.filter((s) => sessionHomeNode(s) === nodeId);
+      const nodeSessions = treeSessions.filter((s) => sessionHomeNode(s) === nodeId);
       const nodeFavs = state.favorites.filter((f) => (f.nodeId || "mac") === nodeId);
       if (nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
         continue;
@@ -3956,6 +3962,10 @@
       window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: d }));
       return;
     }
+    if (ev.type === "assistants.changed") {
+      window.dispatchEvent(new CustomEvent("meshpilot:assistants-changed", { detail: d }));
+      return;
+    }
     if (ev.type === "session.status") {
       if (d.sessionID && d.sessionID === state.currentSessionId) {
         const busy = Boolean(d.busy);
@@ -5101,6 +5111,7 @@
     openMobileDrawer();
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "drawer" } }));
     window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "drawer" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:assistants-changed", { detail: { action: "drawer" } }));
   });
   $("drawer-backdrop").addEventListener("click", closeMobileDrawer);
   if ($("sidebar-toggle-btn")) {
@@ -6521,6 +6532,7 @@
     loadSessions();
     window.dispatchEvent(new CustomEvent("meshpilot:automations-changed", { detail: { action: "resume" } }));
     window.dispatchEvent(new CustomEvent("meshpilot:todos-changed", { detail: { action: "resume" } }));
+    window.dispatchEvent(new CustomEvent("meshpilot:assistants-changed", { detail: { action: "resume" } }));
     loadModels();
     loadNodes();
     loadQuota(false);
@@ -6566,6 +6578,11 @@
     showToast: (msg, type) => showToast(msg, type),
     confirmDialog: openDialog,
     getCurrentSessionId: () => state.currentSessionId,
+    getCurrentSession: () => currentSession(),
+    getSessions: () => state.sessions,
+    getUnreadDoneSessions: () => state.unreadDoneSessions,
+    isAuthenticated: () => state.authenticated,
+    refreshSessions: () => loadSessions(),
     openSessionById: async (sessionId) => {
       if (!sessionId) return false;
       closeMobileDrawer();
@@ -6580,6 +6597,18 @@
       state.activeAutomationBySession = map instanceof Map ? map : new Map();
       renderSessions();
       renderTopContext();
+    },
+    setAssistantSessions: (ids) => {
+      const next = ids instanceof Set ? new Set(ids) : new Set(Array.isArray(ids) ? ids : []);
+      const prev = state.assistantPrimarySessionIds;
+      let changed = next.size !== prev.size;
+      if (!changed) {
+        for (const id of next) {
+          if (!prev.has(id)) { changed = true; break; }
+        }
+      }
+      state.assistantPrimarySessionIds = next;
+      if (changed) renderSessions();
     },
     focusComposer: () => { if (composer) composer.focus(); },
     closeMobileDrawer: () => closeMobileDrawer(),

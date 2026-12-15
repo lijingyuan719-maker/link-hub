@@ -1,0 +1,841 @@
+/**
+ * Link Hub 原生「我的助理」模块（专属业务 AI 助理）：
+ * - 侧边栏置顶展示每位业务助理（类似 Grok Bot / Muse），点开即进入该助理常驻主窗口
+ * - 对话顶部展示专属助理上下文条，支持「记忆与设定」「沉淀记忆」「换新窗口」
+ * - 实时同步 /hub/api/assistants 与 assistants.changed 事件，支持独立 persona.md / memory.md 编辑与历史窗口回溯
+ */
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const sectionEl = $("assistants-section");
+  const toggleBtn = $("assistants-toggle-btn");
+  const countEl = $("assistants-count");
+  const addBtn = $("assistants-add-btn");
+  const listEl = $("assistants-list");
+  const bannerEl = $("assistant-banner");
+  const modal = $("assistant-modal");
+  const modalTitle = $("assistant-modal-title");
+  const modalBadge = $("assistant-modal-badge");
+  const modalTabs = $("assistant-modal-tabs");
+  const modalBody = $("assistant-modal-body");
+  const modalClose = $("assistant-modal-close");
+  const modalCancel = $("assistant-modal-cancel");
+  const modalSave = $("assistant-modal-save");
+  const modalDelete = $("assistant-modal-delete");
+  if (!sectionEl || !listEl || !modal || !modalBody) return;
+
+  const COLLAPSE_KEY = "link_assistants_collapsed";
+  const EMOJI_PRESETS = ["⚡", "🖥️", "📨", "🛠️", "📊", "🧠", "🛡️", "🚀", "📝", "🔍", "🎯", "🤖"];
+  const COLOR_PRESETS = ["#3b82f6", "#8b5cf6", "#10b981", "#f59e0b", "#ef4444", "#ec4899", "#06b6d4", "#64748b"];
+
+  const GEAR_SVG = `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>`;
+
+  const ui = {
+    items: [],
+    collapsed: localStorage.getItem(COLLAPSE_KEY) === "1",
+    loading: false,
+    openingId: "",
+    modalOpen: false,
+    modalMode: "edit", // create | edit
+    modalTab: "memory", // memory | config | history
+    saving: false,
+    deleting: false,
+    detail: null,
+    draft: null,
+    reqSeq: 0,
+  };
+
+  function bridge() { return window.MeshPilotBridge || null; }
+  function toast(msg, type = "info") { bridge()?.showToast?.(msg, type); }
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `请求失败 (HTTP ${res.status})`);
+    return data;
+  }
+
+  function hexToSoftBg(hex, alpha = 0.14) {
+    const clean = String(hex || "#3b82f6").replace("#", "");
+    if (clean.length !== 6) return `rgba(59, 130, 246, ${alpha})`;
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if ([r, g, b].some(Number.isNaN)) return `rgba(59, 130, 246, ${alpha})`;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  function formatRelTime(ms) {
+    if (!ms) return "";
+    const diff = Date.now() - ms;
+    if (diff < 60 * 1000) return "刚刚";
+    if (diff < 3600 * 1000) return `${Math.floor(diff / 60000)}分钟前`;
+    if (diff < 24 * 3600 * 1000) return `${Math.floor(diff / 3600000)}小时前`;
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function formatFullTs(ms) {
+    if (!ms) return "尚未写入";
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function sessionMapById() {
+    const sessions = bridge()?.getSessions?.() || [];
+    const map = new Map();
+    for (const s of sessions) {
+      if (s && s.id) map.set(s.id, s);
+    }
+    return map;
+  }
+
+  function findAssistantForSession(sess) {
+    if (!sess) return null;
+    if (sess.assistantId) {
+      const exact = ui.items.find((a) => a.id === sess.assistantId);
+      if (exact) return exact;
+    }
+    return ui.items.find((a) =>
+      (a.sessionId && a.sessionId === sess.id) ||
+      (Array.isArray(a.historyIds) && a.historyIds.includes(sess.id))
+    ) || null;
+  }
+
+  function syncPrimarySessionsToTree() {
+    const ids = new Set();
+    for (const a of ui.items) {
+      if (a.sessionId && a.sessionExists) {
+        ids.add(a.sessionId);
+      }
+    }
+    bridge()?.setAssistantSessions?.(ids);
+  }
+
+  function applyCollapseUI() {
+    sectionEl.classList.toggle("is-collapsed", ui.collapsed);
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(!ui.collapsed));
+  }
+
+  function renderSidebar() {
+    applyCollapseUI();
+    const sMap = sessionMapById();
+    const unreadSet = bridge()?.getUnreadDoneSessions?.() || new Set();
+    const curSess = bridge()?.getCurrentSession?.();
+    const activeAst = findAssistantForSession(curSess);
+
+    let busyTotal = 0;
+    const rows = ui.items.map((a) => {
+      const liveSess = a.sessionId ? sMap.get(a.sessionId) : null;
+      const isBusy = liveSess ? Boolean(liveSess.busy) : Boolean(a.busy);
+      if (isBusy) busyTotal++;
+      const hasUnread = Boolean(a.sessionId && unreadSet.has(a.sessionId) && (!curSess || curSess.id !== a.sessionId));
+      const isActive = Boolean(activeAst && activeAst.id === a.id);
+      const lastAt = liveSess?.updatedAt || a.lastActiveAt || 0;
+      const statusText = isBusy
+        ? `<span class="ast-status-busy">运行中</span>`
+        : "";
+      const timeTip = lastAt ? ` · 最近活跃 ${formatRelTime(lastAt)}` : "";
+      const color = a.color || "#3b82f6";
+      const avatarStyle = `background:${hexToSoftBg(color, 0.14)};border-color:${hexToSoftBg(color, 0.34)};`;
+      const activeStyle = isActive ? `--ast-accent:${esc(color)};` : "";
+      const roleLine = a.role || (a.projectDir ? a.projectDir.split(/[\\/]/).filter(Boolean).pop() : "点击开启专属对话");
+
+      return `
+        <div class="ast-row${isActive ? " active" : ""}${isBusy ? " is-busy" : ""}" data-ast-id="${esc(a.id)}" style="${activeStyle}" role="button" tabindex="0" title="${esc(a.name)}${a.role ? " · " + esc(a.role) : ""}${esc(timeTip)}">
+          <span class="ast-avatar" style="${avatarStyle}">
+            <span class="ast-emoji">${esc(a.avatar || "🤖")}</span>
+            ${isBusy ? `<span class="ast-dot busy" aria-label="运行中"></span>` : (hasUnread ? `<span class="ast-dot unread" aria-label="有新回复"></span>` : "")}
+          </span>
+          <span class="ast-meta">
+            <span class="ast-top">
+              <span class="ast-name">${esc(a.name)}</span>
+              ${statusText}
+            </span>
+            <span class="ast-role">${esc(roleLine)}</span>
+          </span>
+          <button type="button" class="ast-gear-btn" data-ast-edit="${esc(a.id)}" title="记忆与设定" aria-label="配置 ${esc(a.name)}">${GEAR_SVG}</button>
+        </div>
+      `;
+    });
+
+    if (countEl) {
+      if (ui.items.length > 0) {
+        countEl.innerHTML = busyTotal > 0
+          ? `${ui.items.length}<span class="ast-head-busy-dot" title="${busyTotal} 位助理运行中"></span>`
+          : `${ui.items.length}`;
+      } else {
+        countEl.textContent = "";
+      }
+    }
+
+    const html = rows.length
+      ? rows.join("")
+      : `<div class="ast-empty">点击右上角 ＋ 创建专属业务助理</div>`;
+    if (listEl._lastHtml !== html) {
+      listEl.innerHTML = html;
+      listEl._lastHtml = html;
+    }
+  }
+
+  function renderBanner() {
+    if (!bannerEl) return;
+    const curSess = bridge()?.getCurrentSession?.();
+    const ast = findAssistantForSession(curSess);
+    if (!ast || !curSess) {
+      if (!bannerEl.classList.contains("hidden")) {
+        bannerEl.classList.add("hidden");
+        bannerEl.innerHTML = "";
+        bannerEl._lastKey = "";
+      }
+      return;
+    }
+
+    const isHistory = Boolean(ast.sessionId && curSess.id !== ast.sessionId);
+    const isBusy = Boolean(curSess.busy);
+    const color = ast.color || "#3b82f6";
+    const key = [ast.id, ast.name, ast.avatar, ast.role, color, curSess.id, isHistory ? "1" : "0", isBusy ? "1" : "0"].join("|");
+    if (bannerEl._lastKey === key && !bannerEl.classList.contains("hidden")) return;
+    bannerEl._lastKey = key;
+
+    const avatarStyle = `background:${hexToSoftBg(color, 0.16)};border-color:${hexToSoftBg(color, 0.36)};`;
+    const historyBadge = isHistory
+      ? `<span class="ast-banner-hist-tag">历史窗口</span>`
+      : "";
+    const actionsHtml = isHistory
+      ? `
+        <button type="button" class="ast-banner-btn primary" data-banner-act="return-main" data-ast-id="${esc(ast.id)}">回到当前窗口</button>
+        <button type="button" class="ast-banner-btn" data-banner-act="config" data-ast-id="${esc(ast.id)}">记忆与设定</button>
+      `
+      : `
+        <button type="button" class="ast-banner-btn" data-banner-act="config" data-ast-id="${esc(ast.id)}" title="查看和编辑人设、长期记忆与历史窗口">记忆与设定</button>
+        <button type="button" class="ast-banner-btn" data-banner-act="memorize" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""} title="让助理把本轮重要结论与配置提炼并写入长期记忆">沉淀记忆</button>
+        <button type="button" class="ast-banner-btn" data-banner-act="new-window" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""} title="旧窗口归档保留，开启干净新窗口并自动继承长期记忆">换新窗口</button>
+      `;
+
+    bannerEl.innerHTML = `
+      <div class="ast-banner-left">
+        <span class="ast-banner-avatar" style="${avatarStyle}">${esc(ast.avatar || "🤖")}</span>
+        <span class="ast-banner-name">${esc(ast.name)}</span>
+        ${historyBadge}
+        ${ast.role ? `<span class="ast-banner-role">${esc(ast.role)}</span>` : ""}
+      </div>
+      <div class="ast-banner-actions">${actionsHtml}</div>
+    `;
+    bannerEl.classList.remove("hidden");
+  }
+
+  async function refreshAssistants(silent = true) {
+    if (!bridge()?.isAuthenticated?.()) return;
+    const seq = ++ui.reqSeq;
+    if (!silent) ui.loading = true;
+    try {
+      const data = await apiJson("/hub/api/assistants");
+      if (seq !== ui.reqSeq) return;
+      ui.items = Array.isArray(data.assistants) ? data.assistants : [];
+      syncPrimarySessionsToTree();
+      renderSidebar();
+      renderBanner();
+    } catch (err) {
+      if (!silent) toast(`加载专属助理失败: ${err.message}`, "error");
+    } finally {
+      if (seq === ui.reqSeq) ui.loading = false;
+    }
+  }
+
+  async function openAssistantChat(id) {
+    if (!id || ui.openingId) return;
+    ui.openingId = id;
+    try {
+      const resp = await apiJson(`/hub/api/assistants/${encodeURIComponent(id)}/open`, { method: "POST" });
+      if (resp.assistant) {
+        const idx = ui.items.findIndex((x) => x.id === id);
+        if (idx >= 0) ui.items[idx] = resp.assistant;
+      }
+      syncPrimarySessionsToTree();
+      if (resp.session?.id) {
+        await bridge()?.openSessionById?.(resp.session.id);
+      }
+      renderSidebar();
+      renderBanner();
+      bridge()?.focusComposer?.();
+    } catch (err) {
+      toast(`打开助理对话失败: ${err.message}`, "error");
+    } finally {
+      ui.openingId = "";
+    }
+  }
+
+  async function triggerConsolidateMemory(id) {
+    const ast = ui.items.find((x) => x.id === id);
+    if (!ast) return;
+    const curSess = bridge()?.getCurrentSession?.();
+    if (curSess?.busy) {
+      toast("当前助理正在运行中，请等本轮完成后再沉淀记忆", "info");
+      return;
+    }
+    const memPath = ast.memoryPath || `/opt/remote-agent-hub/workspace/assistants/${ast.slug}/memory.md`;
+    const promptText = `请梳理本窗口对话中产生的重要结论、核心配置变更、决策和待跟进事项，用简洁清晰的 Markdown 结构更新到你的长期记忆文件（腾讯云本机路径：${memPath}），保留原有仍有效的基线信息、去除过时条目，完成后简短告诉我新增/更新了哪几条记忆。`;
+    await bridge()?.fillComposerAndSend?.(promptText, true);
+  }
+
+  async function triggerNewWindow(id) {
+    const ast = ui.items.find((x) => x.id === id);
+    if (!ast) return;
+    const curSess = bridge()?.getCurrentSession?.();
+    if (curSess?.busy) {
+      toast("当前助理正在运行中，请先等待本轮结束或中止后再换新窗口", "info");
+      return;
+    }
+    const ok = await bridge()?.confirmDialog?.({
+      title: `为「${ast.name}」换新窗口？`,
+      message: "当前对话会保留在「记忆与设定 → 历史窗口」中随时可查；新窗口上下文完全干净，并自动继承最新人设与长期记忆。\n\n如果本窗口刚产出重要结论尚未记录，建议先点「沉淀记忆」再换窗。",
+      confirmText: "开启新窗口",
+      cancelText: "取消",
+    });
+    if (!ok) return;
+    try {
+      const resp = await apiJson(`/hub/api/assistants/${encodeURIComponent(id)}/new-window`, {
+        method: "POST",
+        body: JSON.stringify({ archiveOld: true }),
+      });
+      if (resp.assistant) {
+        const idx = ui.items.findIndex((x) => x.id === id);
+        if (idx >= 0) ui.items[idx] = resp.assistant;
+      }
+      syncPrimarySessionsToTree();
+      if (resp.session?.id) {
+        await bridge()?.openSessionById?.(resp.session.id);
+      }
+      renderSidebar();
+      renderBanner();
+      if (resp.reused) {
+        toast("当前窗口还是全新的空对话，直接开始聊即可", "info");
+      } else {
+        toast(`已为「${ast.name}」开启新窗口，旧窗口已归档到历史窗口`, "success");
+      }
+      bridge()?.focusComposer?.();
+    } catch (err) {
+      toast(`换新窗口失败: ${err.message}`, "error");
+    }
+  }
+
+  // ==================== 创建 / 记忆与设定弹窗 ====================
+
+  function buildNodeOptions(selectedNode) {
+    const rawNodes = bridge()?.getNodes?.() || [];
+    const fallback = [
+      { id: "mac", name: "MacBook Air" },
+      { id: "win", name: "Windows" },
+      { id: "cloud", name: "腾讯云主机" },
+    ];
+    const nodes = rawNodes.length ? rawNodes : fallback;
+    return nodes.map((n) => {
+      const sel = n.id === selectedNode ? " selected" : "";
+      return `<option value="${esc(n.id)}"${sel}>${esc(n.name || n.id)} (${esc(n.id)})</option>`;
+    }).join("");
+  }
+
+  function buildModelOptions(selectedModel) {
+    const models = bridge()?.getModels?.() || [];
+    const curKey = selectedModel && selectedModel.id ? `${selectedModel.providerID || ""}|${selectedModel.id}` : "";
+    const opts = [`<option value=""${curKey === "" ? " selected" : ""}>跟随当前全局模型选择</option>`];
+    const seen = new Set();
+    for (const m of models) {
+      const key = `${m.providerID || ""}|${m.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const label = m.effort ? `${m.name || m.id} (${m.effort})` : (m.name || m.id);
+      opts.push(`<option value="${esc(key)}"${key === curKey ? " selected" : ""}>${esc(label)}</option>`);
+    }
+    return opts.join("");
+  }
+
+  function captureFormToDraft() {
+    if (!ui.draft) return;
+    const readVal = (id) => {
+      const el = $(id);
+      return el ? el.value : null;
+    };
+    const name = readVal("ast-f-name");
+    if (name !== null) ui.draft.name = name;
+    const role = readVal("ast-f-role");
+    if (role !== null) ui.draft.role = role;
+    const avatar = readVal("ast-f-avatar");
+    if (avatar !== null) ui.draft.avatar = avatar;
+    const color = readVal("ast-f-color");
+    if (color !== null) ui.draft.color = color;
+    const nodeId = readVal("ast-f-node");
+    if (nodeId !== null) ui.draft.nodeId = nodeId;
+    const projectDir = readVal("ast-f-dir");
+    if (projectDir !== null) ui.draft.projectDir = projectDir;
+    const modelVal = readVal("ast-f-model");
+    if (modelVal !== null) {
+      if (!modelVal) {
+        ui.draft.model = null;
+      } else {
+        const sep = modelVal.indexOf("|");
+        ui.draft.model = sep >= 0
+          ? { providerID: modelVal.slice(0, sep), id: modelVal.slice(sep + 1) }
+          : { providerID: "", id: modelVal };
+      }
+    }
+    const persona = readVal("ast-f-persona");
+    if (persona !== null) ui.draft.persona = persona;
+    const memory = readVal("ast-f-memory");
+    if (memory !== null) ui.draft.memory = memory;
+  }
+
+  function renderConfigFieldsHtml(d) {
+    const emojiChips = EMOJI_PRESETS.map((em) =>
+      `<button type="button" class="ast-emoji-pick${d.avatar === em ? " active" : ""}" data-pick-emoji="${esc(em)}">${esc(em)}</button>`
+    ).join("");
+    const colorChips = COLOR_PRESETS.map((c) =>
+      `<button type="button" class="ast-color-pick${(d.color || "").toLowerCase() === c ? " active" : ""}" data-pick-color="${esc(c)}" style="background:${esc(c)};" aria-label="选择主题色 ${esc(c)}"></button>`
+    ).join("");
+
+    return `
+      <div class="ast-form-grid">
+        <label class="ast-field">
+          <span class="ast-label">助理名称 <b class="ast-req">*</b></span>
+          <input id="ast-f-name" type="text" class="ast-input" placeholder="例如：数据报表助理 / 客户支持助理" value="${esc(d.name || "")}" maxlength="40" />
+        </label>
+        <label class="ast-field">
+          <span class="ast-label">一句话职责简介</span>
+          <input id="ast-f-role" type="text" class="ast-input" placeholder="简述它专职负责哪类业务，显示在侧边栏与顶部条" value="${esc(d.role || "")}" maxlength="80" />
+        </label>
+      </div>
+
+      <div class="ast-form-grid">
+        <div class="ast-field">
+          <span class="ast-label">头像图标</span>
+          <div class="ast-emoji-bar">
+            <input id="ast-f-avatar" type="text" class="ast-input ast-avatar-input" value="${esc(d.avatar || "🤖")}" maxlength="8" />
+            <div class="ast-emoji-presets">${emojiChips}</div>
+          </div>
+        </div>
+        <div class="ast-field">
+          <span class="ast-label">主题标识色</span>
+          <div class="ast-color-bar">
+            <input id="ast-f-color" type="hidden" value="${esc(d.color || "#3b82f6")}" />
+            ${colorChips}
+          </div>
+        </div>
+      </div>
+
+      <div class="ast-form-grid">
+        <label class="ast-field">
+          <span class="ast-label">默认工作电脑</span>
+          <select id="ast-f-node" class="ast-input">${buildNodeOptions(d.nodeId || "mac")}</select>
+        </label>
+        <label class="ast-field">
+          <span class="ast-label">默认工作目录</span>
+          <input id="ast-f-dir" type="text" class="ast-input" placeholder="/Users/... 或 /opt/remote-agent-hub/workspace" value="${esc(d.projectDir || "")}" />
+        </label>
+      </div>
+
+      <label class="ast-field">
+        <span class="ast-label">默认模型（可选）</span>
+        <select id="ast-f-model" class="ast-input">${buildModelOptions(d.model)}</select>
+      </label>
+    `;
+  }
+
+  function renderMemoryFieldsHtml(d, detail) {
+    const metaHint = detail
+      ? `<div class="ast-path-hint">
+          <span>长期记忆文件：<code>${esc(detail.memoryPath || "")}</code></span>
+          <span>最近更新：${esc(formatFullTs(detail.memoryUpdatedAt))}</span>
+        </div>`
+      : `<div class="ast-path-hint"><span>创建后会自动在腾讯云工作区生成独立的 <code>persona.md</code> 与 <code>memory.md</code>，每轮对话自动注入并支持随时改写。</span></div>`;
+
+    return `
+      ${metaHint}
+      <label class="ast-field">
+        <span class="ast-label">长期记忆（memory.md）<span class="ast-sub-hint">记录本业务线的长期基线、账号环境、重要决策与待办；改动后下一轮自动生效</span></span>
+        <textarea id="ast-f-memory" class="ast-textarea ast-textarea-lg" rows="9" placeholder="# 长期记忆&#10;&#10;## 关键基线与环境&#10;- ...">${esc(d.memory || "")}</textarea>
+      </label>
+      <label class="ast-field">
+        <span class="ast-label">人设与工作规范（persona.md）<span class="ast-sub-hint">定义助理的角色定位、汇报风格与操作约束</span></span>
+        <textarea id="ast-f-persona" class="ast-textarea" rows="6" placeholder="# 人设与工作规范&#10;&#10;## 职责范围&#10;- ...">${esc(d.persona || "")}</textarea>
+      </label>
+    `;
+  }
+
+  function renderHistoryTabHtml(detail) {
+    if (!detail) return "";
+    const curRow = detail.sessionExists && detail.sessionId
+      ? `
+        <div class="ast-hist-row current" data-open-sid="${esc(detail.sessionId)}" role="button" tabindex="0">
+          <div class="ast-hist-main">
+            <span class="ast-hist-title">${esc(detail.name)}</span>
+            <span class="ast-hist-pill current">当前主窗口</span>
+          </div>
+          <div class="ast-hist-sub">${detail.messageCount || 0} 条消息 · 最近活跃 ${esc(formatFullTs(detail.lastActiveAt))}</div>
+        </div>
+      `
+      : `<div class="ast-hist-empty">尚未开启主窗口，关闭弹窗后在侧边栏点击该助理即可开启。</div>`;
+
+    const historyItems = Array.isArray(detail.history) ? detail.history : [];
+    const histRows = historyItems.length
+      ? historyItems.map((h) => {
+          if (!h.exists) {
+            return `<div class="ast-hist-row missing"><div class="ast-hist-main"><span class="ast-hist-title">历史会话已删除</span></div><div class="ast-hist-sub">${esc(h.sessionId)}</div></div>`;
+          }
+          return `
+            <div class="ast-hist-row" data-open-sid="${esc(h.sessionId)}" role="button" tabindex="0">
+              <div class="ast-hist-main">
+                <span class="ast-hist-title">${esc(h.title || "历史窗口")}</span>
+                ${h.archived ? `<span class="ast-hist-pill">已归档</span>` : ""}
+              </div>
+              <div class="ast-hist-sub">${h.messageCount || 0} 条消息 · ${esc(formatFullTs(h.updatedAt))}</div>
+            </div>
+          `;
+        }).join("")
+      : `<div class="ast-hist-empty">暂无历史窗口。点击对话顶部的「换新窗口」后，旧对话会自动归档并留在这里方便随时回看。</div>`;
+
+    return `
+      <div class="ast-hist-section">
+        <div class="ast-hist-label">当前窗口</div>
+        ${curRow}
+      </div>
+      <div class="ast-hist-section">
+        <div class="ast-hist-label">历次换窗沉淀（${historyItems.length}）</div>
+        <div class="ast-hist-list">${histRows}</div>
+      </div>
+    `;
+  }
+
+  function renderModal() {
+    if (!ui.modalOpen) return;
+    const isCreate = ui.modalMode === "create";
+    const d = ui.draft || {};
+
+    if (modalTitle) {
+      modalTitle.textContent = isCreate
+        ? "新建专属业务助理"
+        : `${d.avatar || "🤖"} ${d.name || "专属助理"}`;
+    }
+    if (modalBadge) {
+      if (!isCreate && ui.detail) {
+        modalBadge.textContent = `${ui.detail.messageCount || 0} 条消息`;
+        modalBadge.classList.remove("hidden");
+      } else {
+        modalBadge.classList.add("hidden");
+      }
+    }
+    if (modalDelete) {
+      modalDelete.classList.toggle("hidden", isCreate);
+      modalDelete.disabled = ui.saving || ui.deleting;
+    }
+    if (modalSave) {
+      const hideSave = !isCreate && ui.modalTab === "history";
+      modalSave.classList.toggle("hidden", hideSave);
+      modalSave.disabled = ui.saving || ui.deleting;
+      modalSave.textContent = ui.saving
+        ? "保存中..."
+        : (isCreate ? "创建并开启对话" : "保存改动");
+    }
+
+    if (modalTabs) {
+      if (isCreate) {
+        modalTabs.classList.add("hidden");
+        modalTabs.innerHTML = "";
+      } else {
+        const histCount = ui.detail?.history?.length || 0;
+        const tabs = [
+          ["memory", "记忆与人设"],
+          ["config", "基础配置"],
+          ["history", `历史窗口${histCount ? ` (${histCount})` : ""}`],
+        ];
+        modalTabs.innerHTML = tabs.map(([key, label]) =>
+          `<button type="button" class="ast-tab-btn${ui.modalTab === key ? " active" : ""}" data-ast-tab="${key}" role="tab" aria-selected="${ui.modalTab === key}">${esc(label)}</button>`
+        ).join("");
+        modalTabs.classList.remove("hidden");
+      }
+    }
+
+    if (isCreate) {
+      modalBody.innerHTML = `<div class="ast-form-wrap">${renderConfigFieldsHtml(d)}${renderMemoryFieldsHtml(d, null)}</div>`;
+    } else if (ui.modalTab === "memory") {
+      modalBody.innerHTML = `<div class="ast-form-wrap">${renderMemoryFieldsHtml(d, ui.detail)}</div>`;
+    } else if (ui.modalTab === "config") {
+      modalBody.innerHTML = `<div class="ast-form-wrap">${renderConfigFieldsHtml(d)}</div>`;
+    } else {
+      modalBody.innerHTML = `<div class="ast-form-wrap">${renderHistoryTabHtml(ui.detail)}</div>`;
+    }
+  }
+
+  function openCreateModal() {
+    ui.modalMode = "create";
+    ui.modalTab = "config";
+    ui.detail = null;
+    ui.draft = {
+      name: "",
+      role: "",
+      avatar: "🎯",
+      color: "#3b82f6",
+      nodeId: bridge()?.getActiveNodeId?.() || "mac",
+      projectDir: bridge()?.getActiveProjectDir?.() || "",
+      model: null,
+      persona: "",
+      memory: "",
+    };
+    ui.modalOpen = true;
+    modal.classList.remove("hidden");
+    renderModal();
+    setTimeout(() => $("ast-f-name")?.focus(), 40);
+  }
+
+  async function openEditModal(id, initialTab = "memory") {
+    try {
+      const data = await apiJson(`/hub/api/assistants/${encodeURIComponent(id)}`);
+      const detail = data.assistant;
+      if (!detail) throw new Error("未返回助理详情");
+      ui.modalMode = "edit";
+      ui.modalTab = initialTab;
+      ui.detail = detail;
+      ui.draft = {
+        id: detail.id,
+        name: detail.name || "",
+        role: detail.role || "",
+        avatar: detail.avatar || "🤖",
+        color: detail.color || "#3b82f6",
+        nodeId: detail.nodeId || "mac",
+        projectDir: detail.projectDir || "",
+        model: detail.model ? { ...detail.model } : null,
+        persona: detail.persona || "",
+        memory: detail.memory || "",
+      };
+      ui.modalOpen = true;
+      modal.classList.remove("hidden");
+      renderModal();
+    } catch (err) {
+      toast(`加载助理配置失败: ${err.message}`, "error");
+    }
+  }
+
+  function closeModal() {
+    ui.modalOpen = false;
+    modal.classList.add("hidden");
+  }
+
+  async function saveModal() {
+    if (ui.saving) return;
+    captureFormToDraft();
+    const d = ui.draft || {};
+    const name = String(d.name || "").trim();
+    if (!name) {
+      toast("请填写助理名称", "error");
+      if (ui.modalMode === "edit" && ui.modalTab !== "config") {
+        ui.modalTab = "config";
+        renderModal();
+      }
+      setTimeout(() => $("ast-f-name")?.focus(), 30);
+      return;
+    }
+
+    ui.saving = true;
+    renderModal();
+    try {
+      const payload = {
+        name,
+        role: String(d.role || "").trim(),
+        avatar: String(d.avatar || "🤖").trim() || "🤖",
+        color: String(d.color || "#3b82f6").trim() || "#3b82f6",
+        nodeId: d.nodeId || "mac",
+        projectDir: String(d.projectDir || "").trim(),
+        persona: d.persona != null ? String(d.persona) : undefined,
+        memory: d.memory != null ? String(d.memory) : undefined,
+      };
+      if (d.model && d.model.id) {
+        payload.model = d.model;
+      } else {
+        payload.clearModel = true;
+      }
+
+      if (ui.modalMode === "create") {
+        const res = await apiJson("/hub/api/assistants", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const created = res.assistant;
+        closeModal();
+        await refreshAssistants(true);
+        toast(`已创建专属助理「${name}」`, "success");
+        if (created?.id) {
+          await openAssistantChat(created.id);
+        }
+      } else {
+        await apiJson(`/hub/api/assistants/${encodeURIComponent(ui.detail.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        closeModal();
+        await refreshAssistants(true);
+        await bridge()?.refreshSessions?.();
+        toast("助理记忆与设定已保存，下一轮对话自动生效", "success");
+      }
+    } catch (err) {
+      toast(`保存失败: ${err.message}`, "error");
+    } finally {
+      ui.saving = false;
+      if (ui.modalOpen) renderModal();
+    }
+  }
+
+  async function deleteAssistantInModal() {
+    if (!ui.detail?.id || ui.deleting) return;
+    const name = ui.detail.name || "该助理";
+    const ok = await bridge()?.confirmDialog?.({
+      title: `删除专属助理「${name}」？`,
+      message: "仅移除侧边栏的助理入口，原有历史对话记录与磁盘 Markdown 记忆文件都会保留，不会误删历史内容。",
+      danger: true,
+      confirmText: "确认删除",
+      cancelText: "取消",
+    });
+    if (!ok) return;
+    ui.deleting = true;
+    renderModal();
+    try {
+      await apiJson(`/hub/api/assistants/${encodeURIComponent(ui.detail.id)}`, { method: "DELETE" });
+      closeModal();
+      await refreshAssistants(true);
+      toast(`已移除助理「${name}」`, "info");
+    } catch (err) {
+      toast(`删除失败: ${err.message}`, "error");
+    } finally {
+      ui.deleting = false;
+      if (ui.modalOpen) renderModal();
+    }
+  }
+
+  // ==================== 事件绑定 ====================
+
+  toggleBtn?.addEventListener("click", () => {
+    ui.collapsed = !ui.collapsed;
+    localStorage.setItem(COLLAPSE_KEY, ui.collapsed ? "1" : "0");
+    applyCollapseUI();
+  });
+
+  addBtn?.addEventListener("click", () => {
+    openCreateModal();
+  });
+
+  listEl.addEventListener("click", (e) => {
+    const editBtn = e.target.closest("[data-ast-edit]");
+    if (editBtn) {
+      e.stopPropagation();
+      openEditModal(editBtn.dataset.astEdit, "memory");
+      return;
+    }
+    const row = e.target.closest("[data-ast-id]");
+    if (row) {
+      openAssistantChat(row.dataset.astId);
+    }
+  });
+
+  listEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest("[data-ast-edit]")) return;
+    const row = e.target.closest("[data-ast-id]");
+    if (row) {
+      e.preventDefault();
+      openAssistantChat(row.dataset.astId);
+    }
+  });
+
+  bannerEl?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-banner-act]");
+    if (!btn) return;
+    const act = btn.dataset.bannerAct;
+    const id = btn.dataset.astId;
+    if (act === "config") {
+      openEditModal(id, "memory");
+    } else if (act === "memorize") {
+      triggerConsolidateMemory(id);
+    } else if (act === "new-window") {
+      triggerNewWindow(id);
+    } else if (act === "return-main") {
+      openAssistantChat(id);
+    }
+  });
+
+  modalTabs?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-ast-tab]");
+    if (!btn) return;
+    const nextTab = btn.dataset.astTab;
+    if (!nextTab || nextTab === ui.modalTab) return;
+    captureFormToDraft();
+    ui.modalTab = nextTab;
+    renderModal();
+  });
+
+  modalBody.addEventListener("click", (e) => {
+    const emojiBtn = e.target.closest("[data-pick-emoji]");
+    if (emojiBtn) {
+      const em = emojiBtn.dataset.pickEmoji;
+      const inp = $("ast-f-avatar");
+      if (inp) inp.value = em;
+      if (ui.draft) ui.draft.avatar = em;
+      modalBody.querySelectorAll(".ast-emoji-pick").forEach((b) => b.classList.toggle("active", b === emojiBtn));
+      return;
+    }
+    const colorBtn = e.target.closest("[data-pick-color]");
+    if (colorBtn) {
+      const c = colorBtn.dataset.pickColor;
+      const inp = $("ast-f-color");
+      if (inp) inp.value = c;
+      if (ui.draft) ui.draft.color = c;
+      modalBody.querySelectorAll(".ast-color-pick").forEach((b) => b.classList.toggle("active", b === colorBtn));
+      return;
+    }
+    const histRow = e.target.closest("[data-open-sid]");
+    if (histRow) {
+      const sid = histRow.dataset.openSid;
+      closeModal();
+      bridge()?.openSessionById?.(sid);
+    }
+  });
+
+  modalClose?.addEventListener("click", closeModal);
+  modalCancel?.addEventListener("click", closeModal);
+  modalSave?.addEventListener("click", saveModal);
+  modalDelete?.addEventListener("click", deleteAssistantInModal);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && ui.modalOpen) closeModal();
+  });
+
+  window.addEventListener("meshpilot:assistants-changed", () => {
+    refreshAssistants(true);
+  });
+
+  let syncRaf = 0;
+  window.addEventListener("meshpilot:session-ui-sync", () => {
+    if (syncRaf) return;
+    syncRaf = requestAnimationFrame(() => {
+      syncRaf = 0;
+      renderSidebar();
+      renderBanner();
+    });
+  });
+
+  applyCollapseUI();
+  if (bridge()?.isAuthenticated?.()) {
+    refreshAssistants(true);
+  }
+})();

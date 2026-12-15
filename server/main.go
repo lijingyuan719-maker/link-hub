@@ -315,9 +315,12 @@ func main() {
 	favPath := envOr("AGENTHUB_FAVORITES_PATH", "/opt/remote-agent-hub/hub-favorites.json")
 	autoPath := envOr("AGENTHUB_AUTOMATIONS_PATH", filepath.Join(filepath.Dir(favPath), "hub-automations.json"))
 	todoPath := envOr("AGENTHUB_TODOS_PATH", filepath.Join(filepath.Dir(favPath), "hub-todos.json"))
+	assistantsPath := envOr("AGENTHUB_ASSISTANTS_PATH", filepath.Join(filepath.Dir(favPath), "hub-assistants.json"))
 	mediaDir := envOr("AGENTHUB_MEDIA_DIR", filepath.Join(filepath.Dir(favPath), "media"))
 	updatesDir := envOr("AGENTHUB_UPDATES_DIR", filepath.Join(filepath.Dir(favPath), "updates"))
 	chatsDir := envOr("AGENTHUB_CHATS_DIR", "/opt/remote-agent-hub/chats")
+	workspace := envOr("AGY_WORKSPACE", "/opt/remote-agent-hub/workspace")
+	assistantsDir := envOr("AGENTHUB_ASSISTANTS_DIR", filepath.Join(workspace, "assistants"))
 	adapterName := strings.ToLower(envOr("AGENTHUB_ADAPTER", "opencode"))
 	if err := os.MkdirAll(filepath.Dir(favPath), 0700); err != nil {
 		log.Fatalf("创建数据目录失败: %v", err)
@@ -345,7 +348,6 @@ func main() {
 	var brain AgentAdapter
 	switch adapterName {
 	case "agy", "codex":
-		workspace := envOr("AGY_WORKSPACE", "/opt/remote-agent-hub/workspace")
 		var hub *CLIHub
 		if adapterName == "agy" {
 			hub = NewAGYAdapter(envOr("AGY_BIN", "/root/.local/bin/agy"), workspace,
@@ -387,6 +389,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化待办与通知管理器失败: %v", err)
 	}
+	assistants, err := NewAssistantManager(assistantsPath, assistantsDir, brain)
+	if err != nil {
+		log.Fatalf("初始化专属 AI 助理管理器失败: %v", err)
+	}
+	if hub, ok := brain.(*CLIHub); ok {
+		hub.SetAssistants(assistants)
+	}
 	mailer := NewNoticeMailerFromEnv()
 	todos.SetMailer(mailer)
 	if mailer.Enabled() {
@@ -423,6 +432,7 @@ func main() {
 		log.Fatalf("读取工作进度失败: %v", err)
 	}
 	work.register(mux, auth, nodes, brain)
+	assistants.RegisterRoutes(mux, auth, archive)
 
 	// 健康检查（不含敏感数据；公开活跃会话数与预发布版本状态供防打断热更新脚本轮询）
 	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {

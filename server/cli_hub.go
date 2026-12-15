@@ -24,6 +24,7 @@ type CLIHub struct {
 	chatsDir     string
 	nodes        *NodeManager
 	uploads      *TempUploadStore
+	assistants   *AssistantManager
 
 	mu          sync.Mutex
 	sessions    map[string]*cliSessionRecord
@@ -55,11 +56,13 @@ type cliSessionRecord struct {
 
 	Threads             map[string]engineThread `json:"engineThreads,omitempty"`
 	LastEngine          string                  `json:"lastEngine,omitempty"`
-	InjectedAgentKey    string                  `json:"injectedAgentKey,omitempty"`
-	InjectedAgentTurns  int                     `json:"injectedAgentTurns,omitempty"`
-	InjectedSkillsKey   string                  `json:"injectedSkillsKey,omitempty"`
-	InjectedSkillsTurns int                     `json:"injectedSkillsTurns,omitempty"`
-	PendingForkContext  string                  `json:"pendingForkContext,omitempty"`
+	InjectedAgentKey       string                  `json:"injectedAgentKey,omitempty"`
+	InjectedAgentTurns     int                     `json:"injectedAgentTurns,omitempty"`
+	InjectedSkillsKey      string                  `json:"injectedSkillsKey,omitempty"`
+	InjectedSkillsTurns    int                     `json:"injectedSkillsTurns,omitempty"`
+	InjectedAssistantKey   string                  `json:"injectedAssistantKey,omitempty"`
+	InjectedAssistantTurns int                     `json:"injectedAssistantTurns,omitempty"`
+	PendingForkContext     string                  `json:"pendingForkContext,omitempty"`
 	Messages            []HubMessage            `json:"messages"`
 }
 
@@ -84,6 +87,11 @@ func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, 
 // SetUploadStore 绑定临时图片上传管理器，用于每轮结束后立即清理临时图片
 func (a *CLIHub) SetUploadStore(u *TempUploadStore) {
 	a.uploads = u
+}
+
+// SetAssistants 绑定专属助理管理器，用于对话首轮与续聊自动注入助理人设与长期记忆
+func (a *CLIHub) SetAssistants(m *AssistantManager) {
+	a.assistants = m
 }
 
 func (a *CLIHub) Name() string { return a.primary }
@@ -290,15 +298,31 @@ func (a *CLIHub) ListSessions(ctx context.Context) ([]HubSession, error) {
 }
 
 func (a *CLIHub) CreateSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
-	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, false)
+	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, false, "")
 }
 
 // CreateHiddenSession 创建不展示在用户左侧对话栏的后台内部会话（用于自动化巡检、子任务等）
 func (a *CLIHub) CreateHiddenSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
-	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, true)
+	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, true, "")
 }
 
-func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool) (*HubSession, error) {
+// CreateAssistantSession 创建绑定到指定专属助理的常驻会话
+func (a *CLIHub) CreateAssistantSession(ctx context.Context, assistantID, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error) {
+	return a.createSessionInternal(ctx, title, nodeID, projectDir, model, false, strings.TrimSpace(assistantID))
+}
+
+// GetSessionInfo 返回指定会话的摘要与消息条数（用于专属助理实时状态汇总）
+func (a *CLIHub) GetSessionInfo(id string) (HubSession, int, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		return HubSession{}, 0, false
+	}
+	return sessionSummary(rec), len(rec.Messages), true
+}
+
+func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool, assistantID string) (*HubSession, error) {
 	if nodeID == "" {
 		nodeID = "mac"
 	}
@@ -314,6 +338,7 @@ func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, proje
 			CreatedAt:      now,
 			UpdatedAt:      now,
 			Hidden:         hidden,
+			AssistantID:    assistantID,
 			NodeID:         nodeID,
 			ProjectDir:     projectDir,
 			HomeNodeID:     nodeID,
