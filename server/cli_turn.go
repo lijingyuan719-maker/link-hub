@@ -153,6 +153,12 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 		rec.Archived = false
 		rec.ArchivedAt = 0
 	}
+	// 用户主动在后台隐藏子会话里发送消息时，自动解除隐藏使其进入左侧会话列表，避免切走后找不到对话
+	unhid := false
+	if !req.background && rec.Hidden {
+		rec.Hidden = false
+		unhid = true
+	}
 	rec.Busy = true
 	rec.BusyStartedAt = now
 	nodeID := rec.NodeID
@@ -198,6 +204,10 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 	}
 	msgCount := len(rec.Messages)
 	a.mu.Unlock()
+
+	if unhid {
+		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "unhidden"})
+	}
 
 	// 立刻向所有已连接设备广播本条用户消息，保证跨端 0ms 同步呈现
 	a.publishSSE("session.user.message", map[string]any{

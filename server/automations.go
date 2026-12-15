@@ -1078,6 +1078,11 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 			runErr = fmt.Errorf("创建自动化会话失败: %w", err)
 		} else {
 			targetSessionID = sess.ID
+			if snap.OriginSessionID != "" {
+				if originBrain, ok := m.brain.(OriginSessionAdapter); ok {
+					_ = originBrain.SetSessionOrigin(runCtx, sess.ID, snap.OriginSessionID)
+				}
+			}
 		}
 	}
 
@@ -1207,24 +1212,37 @@ func (m *AutomationManager) awaitRun(id, runID string, completion <-chan error) 
 }
 
 // ResolveOriginSessionID 根据某次自动化执行产生的子会话 ID，反查派发该自动化任务的主会话 ID
+// （先查活跃自动化任务，若临时任务已收尾自删则回退读取子会话自身持久化的 OriginSessionID）
 func (m *AutomationManager) ResolveOriginSessionID(runSessionID string) string {
 	sid := strings.TrimSpace(runSessionID)
 	if sid == "" {
 		return ""
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for _, t := range m.tasks {
 		if t.OriginSessionID == "" {
 			continue
 		}
 		if t.LastSessionID == sid || t.SessionID == sid {
-			return t.OriginSessionID
+			origin := t.OriginSessionID
+			m.mu.Unlock()
+			return origin
 		}
 		for _, r := range t.RecentRuns {
 			if r.SessionID == sid {
-				return t.OriginSessionID
+				origin := t.OriginSessionID
+				m.mu.Unlock()
+				return origin
 			}
+		}
+	}
+	brain := m.brain
+	m.mu.Unlock()
+	if brain != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if sess, err := brain.GetSession(ctx, sid); err == nil && sess != nil {
+			return strings.TrimSpace(sess.OriginSessionID)
 		}
 	}
 	return ""

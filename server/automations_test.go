@@ -73,6 +73,14 @@ func (f *fakeAutoBrain) SetSessionHidden(ctx context.Context, id string, hidden 
 	s.Hidden = hidden
 	return nil
 }
+func (f *fakeAutoBrain) SetSessionOrigin(ctx context.Context, id, originSessionID string) error {
+	s, ok := f.sessions[id]
+	if !ok {
+		return context.DeadlineExceeded
+	}
+	s.OriginSessionID = originSessionID
+	return nil
+}
 func (f *fakeAutoBrain) SendPrompt(ctx context.Context, id, text string, model *ModelRef) error {
 	f.sent = append(f.sent, struct {
 		id   string
@@ -389,6 +397,31 @@ func TestAutomationManager_NewSessionCreatesHiddenSession(t *testing.T) {
 	}
 	if userSess.Hidden {
 		t.Fatalf("复用用户已有可见会话不应改为 Hidden=true")
+	}
+
+	// 3. 带 OriginSessionID 的临时后台任务在跑完并自删后，仍能通过子会话自身持久化字段反查回原主会话
+	name3 := "临时守望自删回溯"
+	mode3 := "new_session"
+	task3, err := mgr.Create(AutomationInput{
+		Name:            &name3,
+		Prompt:          &prompt,
+		ScheduleKind:    &kind,
+		TimeOfDay:       &tod,
+		SessionMode:     &mode3,
+		OriginSessionID: &mainHQ,
+	})
+	if err != nil {
+		t.Fatalf("Create task3 failed: %v", err)
+	}
+	sid3, _, err := mgr.RunNow(context.Background(), task3.ID, "schedule")
+	if err != nil {
+		t.Fatalf("RunNow task3 failed: %v", err)
+	}
+	if err := mgr.Delete(task3.ID); err != nil {
+		t.Fatalf("Delete task3 failed: %v", err)
+	}
+	if gotOrigin := mgr.ResolveOriginSessionID(sid3); gotOrigin != mainHQ {
+		t.Fatalf("任务删除后 ResolveOriginSessionID(%s) = %q, want %q", sid3, gotOrigin, mainHQ)
 	}
 }
 

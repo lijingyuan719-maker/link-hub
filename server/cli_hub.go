@@ -359,6 +359,21 @@ func (a *CLIHub) SetSessionHidden(ctx context.Context, id string, hidden bool) e
 	return err
 }
 
+// SetSessionOrigin 将后台子会话持久化绑定到派发来源主会话 ID（避免自动化自删后无法回溯主会话）
+func (a *CLIHub) SetSessionOrigin(ctx context.Context, id, originSessionID string) error {
+	originSessionID = strings.TrimSpace(originSessionID)
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	rec.OriginSessionID = originSessionID
+	err := a.saveLocked(rec)
+	a.mu.Unlock()
+	return err
+}
+
 func (a *CLIHub) GetSession(ctx context.Context, id string) (*HubSession, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

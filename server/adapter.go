@@ -15,7 +15,8 @@ type HubSession struct {
 	BusyStartedAt  int64          `json:"busyStartedAt,omitempty"`
 	Archived       bool           `json:"archived,omitempty"`
 	ArchivedAt     int64          `json:"archivedAt,omitempty"`
-	Hidden         bool           `json:"hidden,omitempty"` // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
+	Hidden         bool           `json:"hidden,omitempty"`          // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
+	OriginSessionID string        `json:"originSessionId,omitempty"` // 后台/自动化子会话对应的派发主会话 ID（任务删后仍可回溯）
 	ForkedFrom     string         `json:"forkedFrom,omitempty"`
 	Outcome        string         `json:"outcome,omitempty"`
 	ResultID       string         `json:"resultId,omitempty"`
@@ -162,4 +163,9 @@ type BusyStatusProvider interface {
 type HiddenSessionAdapter interface {
 	CreateHiddenSession(ctx context.Context, title, nodeID, projectDir string, model *ModelRef) (*HubSession, error)
 	SetSessionHidden(ctx context.Context, id string, hidden bool) error
+}
+
+// OriginSessionAdapter 可选接口：将后台子会话持久化关联到派发它的主会话 ID
+type OriginSessionAdapter interface {
+	SetSessionOrigin(ctx context.Context, id, originSessionID string) error
 }

@@ -186,6 +186,52 @@ func TestAutomationOwnsTurnUntilResult(t *testing.T) {
 		t.Fatal("后台任务覆盖了前台默认模型")
 	}
 }
+
+func TestHiddenSessionAutoUnhideOnUserMessage(t *testing.T) {
+	root := t.TempDir()
+	engine := recordEngine()
+	hub := testHub(t, root, engine, engine)
+	ctx := context.Background()
+
+	hid, err := hub.CreateHiddenSession(ctx, "后台巡检子会话", "cloud", root, nil)
+	if err != nil {
+		t.Fatalf("CreateHiddenSession failed: %v", err)
+	}
+	if !hid.Hidden {
+		t.Fatal("新建后台子会话应默认 Hidden=true")
+	}
+
+	// 后台自动化执行不改变 Hidden 状态
+	bg, err := hub.startTurn(ctx, hid.ID, turnRequest{text: "后台巡检", background: true})
+	if err != nil {
+		t.Fatalf("background startTurn failed: %v", err)
+	}
+	<-engine.prompts
+	engine.results <- cliResult{parts: []HubPart{{Type: "text", Text: "巡检完成"}}}
+	if err := waitForTurn(t, bg); err != nil {
+		t.Fatalf("background turn failed: %v", err)
+	}
+	afterBG, _ := hub.GetSession(ctx, hid.ID)
+	if !afterBG.Hidden {
+		t.Fatal("后台自动化执行不应解除隐藏")
+	}
+
+	// 用户前台主动发消息后自动解除隐藏，出现在左侧列表
+	fg, err := hub.startTurn(ctx, hid.ID, turnRequest{text: "用户主动续聊"})
+	if err != nil {
+		t.Fatalf("foreground startTurn failed: %v", err)
+	}
+	<-engine.prompts
+	engine.results <- cliResult{parts: []HubPart{{Type: "text", Text: "已收到"}}}
+	if err := waitForTurn(t, fg); err != nil {
+		t.Fatalf("foreground turn failed: %v", err)
+	}
+	afterFG, _ := hub.GetSession(ctx, hid.ID)
+	if afterFG.Hidden {
+		t.Fatal("用户前台发消息后应自动取消隐藏")
+	}
+}
+
 func TestExplicitInterruption(t *testing.T) {
 	root := t.TempDir()
 	engine := recordEngine()
