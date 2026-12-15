@@ -74,29 +74,25 @@
         <span>开启新对话</span>
       </button>
 
-      <button id="continue-btn" class="sidebar-nav-btn" type="button" title="跨端继续工作，查看回复和本机草稿">
-        <span class="sidebar-nav-left">
+      <div class="sidebar-nav-grid" role="group" aria-label="快捷入口">
+        <button id="continue-btn" class="sidebar-nav-btn" type="button" title="跨端继续工作，查看回复和本机草稿">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M6 20h6m-3-4v4"/><rect x="15" y="10" width="7" height="11" rx="1.5" fill="var(--bg-sidebar)"/></svg>
-          <span>继续工作</span>
-        </span>
-        <span id="continue-badge" class="sidebar-nav-badge hidden">0</span>
-      </button>
+          <span class="sidebar-nav-label">继续工作</span>
+          <span id="continue-badge" class="sidebar-nav-badge hidden">0</span>
+        </button>
 
-      <button id="automations-btn" class="sidebar-nav-btn" type="button" title="管理云端定时自动化任务（24/7 自动执行）">
-        <span class="sidebar-nav-left">
+        <button id="automations-btn" class="sidebar-nav-btn" type="button" title="管理云端定时自动化任务（24/7 自动执行）">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
-          <span>自动化</span>
-        </span>
-        <span id="automations-count-badge" class="sidebar-nav-badge hidden">0</span>
-      </button>
+          <span class="sidebar-nav-label">自动化</span>
+          <span id="automations-count-badge" class="sidebar-nav-badge hidden">0</span>
+        </button>
 
-      <button id="todos-btn" class="sidebar-nav-btn" type="button" title="管理个人待办事项与自动化重要通知">
-        <span class="sidebar-nav-left">
+        <button id="todos-btn" class="sidebar-nav-btn" type="button" title="管理个人待办事项与自动化重要通知">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-          <span>待办与通知</span>
-        </span>
-        <span id="todos-count-badge" class="sidebar-nav-badge hidden">0</span>
-      </button>
+          <span class="sidebar-nav-label">待办通知</span>
+          <span id="todos-count-badge" class="sidebar-nav-badge hidden">0</span>
+        </button>
+      </div>
 
       <div class="search-row">
         <div class="search-wrap">

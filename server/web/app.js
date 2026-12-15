@@ -32,6 +32,7 @@
     draftModel: { providerID: "", id: "" },
     drafts: new Map(), // 按会话保存未发送的输入框草稿
     unreadDoneSessions: new Set(),
+    busyWatch: new Map(), // 「运行」视图追踪表：运行中及刚结束的会话均保留在此，避免结束后突然消失
     activeAutomationBySession: new Map(), // 按会话记录当前启用中的云端自动化任务（用于侧边栏实时时钟标记）
     streaming: false,
     sendingSessions: new Set(),
@@ -1802,17 +1803,46 @@
     return `${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
-  function renderSessionItem(s) {
+  function markBusyWatch(sessionID, busy, outcome = "") {
+    if (!sessionID) return;
+    if (busy) {
+      state.busyWatch.set(sessionID, { done: false, outcome: "", doneAt: 0 });
+      return;
+    }
+    const prev = state.busyWatch.get(sessionID);
+    if (!prev) return;
+    if (!prev.done) {
+      state.busyWatch.set(sessionID, {
+        done: true,
+        outcome: outcome || prev.outcome || "succeeded",
+        doneAt: Date.now(),
+      });
+    } else if (outcome) {
+      prev.outcome = outcome;
+    }
+    // 最多保留最近 20 条已结束记录，避免长时间驻留无限累积
+    const doneEntries = [...state.busyWatch.entries()].filter(([, v]) => v.done);
+    if (doneEntries.length > 20) {
+      doneEntries.sort((a, b) => (a[1].doneAt || 0) - (b[1].doneAt || 0));
+      for (let i = 0; i < doneEntries.length - 20; i++) {
+        state.busyWatch.delete(doneEntries[i][0]);
+      }
+    }
+  }
+
+  function renderSessionItem(s, busyDoneInfo = null) {
     const active = s.id === state.currentSessionId ? "active" : "";
-    const busyCls = s.busy ? "is-busy" : "";
+    const busyCls = s.busy ? "is-busy" : (busyDoneInfo ? `is-busy-done is-${busyDoneInfo.cls}` : "");
     const archCls = s.archived ? "is-archived" : "";
-    const relTm = s.busy ? "运行中" : formatRelativeTime(s.updatedAt);
+    const relTm = s.busy ? "运行中" : (busyDoneInfo ? busyDoneInfo.label : formatRelativeTime(s.updatedAt));
     const fullTm = formatTime(s.updatedAt);
     const hasDraft = state.drafts.has(s.id) && s.id !== state.currentSessionId;
     const draftTag = hasDraft ? `<span class="session-draft-tag">草稿</span>` : "";
     const statusDot = s.busy
       ? `<span class="session-busy-dot" title="后台运行中"></span>`
-      : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : "");
+      : (busyDoneInfo
+        ? `<span class="session-done-dot ${busyDoneInfo.cls}" title="${esc(busyDoneInfo.label)}"></span>`
+        : (state.unreadDoneSessions.has(s.id) ? `<span class="session-unread-dot" title="有新回复"></span>` : ""));
     const autoList = state.activeAutomationBySession.get(s.id) || [];
     const autoTip = autoList.length
       ? `已激活定时自动化：${autoList.map((a) => `${a.name}${a.nextRunAt ? `（下次 ${formatAutoClockNext(a.nextRunAt)}）` : ""}`).join("；")}`
@@ -1867,7 +1897,10 @@
     if (terms.length || view !== "projects") {
       const projectNames = new Map(state.favorites.map((f) => [`${f.nodeId || "mac"}|${f.projectDir}`, f.label]));
       const results = state.sessions.filter((s) => {
-        if (view === "busy" && (!s.busy || s.archived)) return false;
+        if (view === "busy") {
+          if (s.archived) return false;
+          if (!s.busy && !state.busyWatch.has(s.id)) return false;
+        }
         if (view === "drafts" && !state.drafts.has(s.id)) return false;
         if (!terms.length && view === "recent" && s.archived) return false;
         const haystack = [s.title, s.nodeId, nodeDisplayName(s.nodeId), s.projectDir, sessionHomeDir(s),
@@ -1875,10 +1908,43 @@
           s.model?.providerID, s.model?.id, s.archived ? "已归档" : ""].join(" ").toLowerCase();
         return terms.every((term) => haystack.includes(term));
       }).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      const html = results.map((s) => {
+
+      const renderHitRow = (s, busyDoneInfo = null) => {
         const meta = [s.archived ? "已归档" : "", nodeDisplayName(s.nodeId), shortDir(s.projectDir || ""), s.model?.providerID === "codex" ? "Codex" : ""].filter(Boolean).join(" · ");
-        return `<div class="session-hit">${renderSessionItem(s)}<div class="session-hit-meta" data-jump="${esc(s.id)}">${esc(meta)}</div></div>`;
-      }).join("") || `<p class="session-no-hit">${terms.length ? "没有匹配的会话" : view === "busy" ? "没有运行中的任务" : view === "drafts" ? "没有未发送的草稿" : "暂无会话"}</p>`;
+        return `<div class="session-hit">${renderSessionItem(s, busyDoneInfo)}<div class="session-hit-meta" data-jump="${esc(s.id)}">${esc(meta)}</div></div>`;
+      };
+
+      let html = "";
+      if (view === "busy" && results.length) {
+        const runningList = results.filter((s) => s.busy);
+        const finishedList = results.filter((s) => !s.busy).sort((a, b) => {
+          const da = state.busyWatch.get(a.id)?.doneAt || a.updatedAt || 0;
+          const db = state.busyWatch.get(b.id)?.doneAt || b.updatedAt || 0;
+          return db - da;
+        });
+        const doneLabel = (s) => {
+          const oc = state.busyWatch.get(s.id)?.outcome || s.outcome || "succeeded";
+          if (oc === "failed") return { cls: "failed", label: "执行失败" };
+          if (oc === "interrupted") return { cls: "interrupted", label: "已中止" };
+          return { cls: "done", label: "已完成" };
+        };
+        const parts = [];
+        if (runningList.length) {
+          parts.push(runningList.map((s) => renderHitRow(s)).join(""));
+        }
+        if (finishedList.length) {
+          parts.push(
+            `<div class="busy-section-head"><span>已结束 (${finishedList.length})</span><button type="button" class="busy-clear-btn" data-busy-clear="1">清空</button></div>` +
+            finishedList.map((s) => renderHitRow(s, doneLabel(s))).join("")
+          );
+        }
+        html = parts.join("");
+      } else {
+        html = results.map((s) => renderHitRow(s)).join("");
+      }
+      if (!html) {
+        html = `<p class="session-no-hit">${terms.length ? "没有匹配的会话" : view === "busy" ? "没有运行中的任务" : view === "drafts" ? "没有未发送的草稿" : "暂无会话"}</p>`;
+      }
       if (el._lastHtml !== html) { el.innerHTML = html; el._lastHtml = html; }
       return;
     }
@@ -3227,6 +3293,21 @@
   function applySessions(sessions) {
     state.sessions = sessions || [];
     state.unreadDoneSessions = new Set(state.sessions.filter(s => s.unreadResult).map(s => s.id));
+    const byId = new Map();
+    for (const s of state.sessions) {
+      byId.set(s.id, s);
+      if (s.busy && !s.archived) {
+        markBusyWatch(s.id, true);
+      }
+    }
+    for (const [id, entry] of [...state.busyWatch.entries()]) {
+      const s = byId.get(id);
+      if (!s || s.archived) {
+        state.busyWatch.delete(id);
+      } else if (!s.busy && !entry.done) {
+        markBusyWatch(id, false, s.outcome || "succeeded");
+      }
+    }
   }
   let restartSession = null;
   function loadSessions() {
@@ -3644,10 +3725,18 @@
     return m;
   }
 
-  function syncSessionBusy(sessionID, busy) {
+  function syncSessionBusy(sessionID, busy, outcome = "") {
     const s = state.sessions.find((x) => x.id === sessionID);
-    if (s && Boolean(s.busy) !== Boolean(busy)) {
-      s.busy = Boolean(busy);
+    const nextBusy = Boolean(busy);
+    if (nextBusy) {
+      markBusyWatch(sessionID, true);
+    } else if (s?.busy || state.busyWatch.has(sessionID)) {
+      if (!state.busyWatch.has(sessionID)) markBusyWatch(sessionID, true);
+      markBusyWatch(sessionID, false, outcome || s?.outcome || "succeeded");
+    }
+    if (s && Boolean(s.busy) !== nextBusy) {
+      s.busy = nextBusy;
+      if (!nextBusy && outcome) s.outcome = outcome;
       renderSessions();
     }
     return s;
@@ -3931,7 +4020,8 @@
         if (ev.type === "session.execution.succeeded") {
           state.unreadDoneSessions.add(sid);
         }
-        const bgSess = syncSessionBusy(sid, false);
+        const outcome = ev.type.replace("session.execution.", "");
+        const bgSess = syncSessionBusy(sid, false, outcome);
         renderSessions();
         if (ev.type === "session.execution.succeeded" && bgSess && bgSess.title) {
           showToast(`「${bgSess.title}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
@@ -3986,7 +4076,8 @@
       lastStreamDeltaAt = Date.now();
       stopLiveTimer();
       state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
-      syncSessionBusy(sid, false);
+      const outcome = ev.type.replace("session.execution.", "");
+      syncSessionBusy(sid, false, outcome);
       updateSendButton();
       Promise.all([
         api(messagesUrl(sid)),
@@ -4959,10 +5050,23 @@
     const mode = e.target.closest("[data-session-view]")?.dataset.sessionView;
     if (!mode) return;
     state.sessionView = mode;
+    if (mode === "busy") {
+      for (const s of state.sessions) {
+        if (s.busy && !s.archived) markBusyWatch(s.id, true);
+      }
+    }
     if (mode === "projects") sessionSearch.value = "";
     resetSessionView();
   });
   $("session-list").addEventListener("click", (e) => {
+    if (e.target.closest("[data-busy-clear]")) {
+      e.stopPropagation();
+      for (const [id, entry] of [...state.busyWatch.entries()]) {
+        if (entry.done) state.busyWatch.delete(id);
+      }
+      renderSessions();
+      return;
+    }
     const id = e.target.closest("[data-jump]")?.dataset.jump;
     if (id) selectSession(id);
   });

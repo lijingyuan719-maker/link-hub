@@ -421,6 +421,48 @@ body.native-desktop .sidebar-head .new-chat-btn {
 }
 .session-hit { min-width: 0; cursor: pointer; }
 .session-hit:hover { background: var(--bg-hover); border-radius: 8px; }
+.busy-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 2px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.busy-section-head:first-child {
+  border-top: none;
+  margin-top: 0;
+  padding-top: 2px;
+}
+.busy-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-light);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.busy-clear-btn:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.session-done-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.session-done-dot.done { background: #16a34a; }
+.session-done-dot.failed { background: #dc2626; }
+.session-done-dot.interrupted { background: #d97706; }
+.session-item.is-busy-done.is-done .session-time { color: #16a34a; font-weight: 500; }
+.session-item.is-busy-done.is-failed .session-time { color: #dc2626; font-weight: 500; }
+.session-item.is-busy-done.is-interrupted .session-time { color: #d97706; font-weight: 500; }
 .session-item.search-focus { box-shadow: inset 0 0 0 1.5px var(--accent); }
 .session-list {
   flex: 1;
@@ -5294,50 +5336,74 @@ body.rdp-standalone .link-wtab.active {
   .bdock-viewport { height: 220px; }
 }
 
-/* ==================== 侧边栏导航入口与云端自动化管理弹窗 ==================== */
+/* ==================== 侧边栏导航入口（三合一紧凑单行）与云端自动化管理弹窗 ==================== */
+.sidebar-nav-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+  flex-shrink: 0;
+}
 .sidebar-nav-btn {
+  position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: calc(100% - 20px);
-  margin: 0 10px 8px;
-  padding: 7px 11px;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 4px 6px;
   border-radius: 9px;
   border: 1px solid var(--border);
-  background: transparent;
+  background: var(--bg-card);
   color: var(--text);
-  font-size: 13px;
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s, color 0.14s;
+  transition: background 0.14s, border-color 0.14s, color 0.14s, transform 0.12s;
 }
 .sidebar-nav-btn:hover {
   background: var(--bg-hover);
   border-color: var(--border-strong);
 }
-.sidebar-nav-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.sidebar-nav-btn:active {
+  transform: scale(0.98);
 }
-.sidebar-nav-left .icon-svg {
+.sidebar-nav-btn .icon-svg {
   width: 15px;
   height: 15px;
   color: var(--accent);
+  flex-shrink: 0;
+}
+.sidebar-nav-label {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .sidebar-nav-badge {
-  min-width: 20px;
-  height: 18px;
-  padding: 0 6px;
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-nav-badge.is-alert {
+  background: #ef4444;
+  color: #fff;
 }
 
 .auto-modal-card {
@@ -6254,6 +6320,7 @@ body.diagram-modal-open { overflow: hidden; }
 .todo-status-dot.urgent { background: #dc2626; }
 .todo-status-dot.warn { background: #d97706; }
 .todo-status-dot.unread { background: var(--accent); }
+.todo-status-dot.done { background: #16a34a; opacity: 0.7; }
 .todo-status-dot.read { background: var(--border-strong); }
 
 .todo-check-btn {
@@ -6350,19 +6417,22 @@ body.diagram-modal-open { overflow: hidden; }
 .todo-row-quick {
   display: flex;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
 }
 .todo-mini-btn {
-  height: 24px;
-  padding: 0 8px;
+  height: 25px;
+  padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: transparent;
+  background: var(--bg-card);
   color: var(--text-sub);
   font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 .todo-mini-btn:hover {
   border-color: var(--accent);
@@ -6374,9 +6444,29 @@ body.diagram-modal-open { overflow: hidden; }
   color: var(--accent);
   background: var(--accent-soft);
 }
+.todo-mini-btn.done-btn {
+  border-color: rgba(22, 163, 74, 0.42);
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.08);
+}
+.todo-mini-btn.done-btn:hover {
+  border-color: #16a34a;
+  background: rgba(22, 163, 74, 0.16);
+  color: #15803d;
+}
+[data-theme="dark"] .todo-mini-btn.done-btn {
+  border-color: rgba(74, 222, 128, 0.35);
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.12);
+}
+[data-theme="dark"] .todo-mini-btn.done-btn:hover {
+  border-color: #4ade80;
+  background: rgba(74, 222, 128, 0.2);
+  color: #86efac;
+}
 
 .todo-row-expand {
-  padding: 10px 14px 12px 39px;
+  padding: 10px 14px 12px 31px;
   background: var(--bg-soft);
   border-top: 1px dashed var(--border);
   display: flex;
@@ -6469,9 +6559,9 @@ body.diagram-modal-open { overflow: hidden; }
   .todo-body { padding: 10px 10px 14px; }
   .todo-tabs { width: 100%; }
   .todo-tab { flex: 1; justify-content: center; padding: 5px 6px; }
-  .todo-row-head { display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 10px; gap: 8px; }
-  .todo-row-quick { grid-column: 2; flex-wrap: wrap; gap: 8px; }
-  .todo-row-quick .todo-mini-btn, .todo-alert-actions .todo-mini-btn { min-height: 34px; padding: 0 10px; font-size: 13px; }
+  .todo-row-head { display: flex; align-items: flex-start; padding: 10px; gap: 8px; }
+  .todo-row-quick { flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .todo-row-quick .todo-mini-btn, .todo-alert-actions .todo-mini-btn { min-height: 32px; padding: 0 11px; font-size: 12.5px; }
   .todo-row-expand { padding: 10px 12px 12px 16px; }
 }
 

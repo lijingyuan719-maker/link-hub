@@ -1241,7 +1241,7 @@ test("跨端结果列表、进度回写与本机草稿互不覆盖", async (t) =
   assert(!p.posts.length);
 });
 
-test("慢网络通知可回到原主会话、查看执行结果、稍后提醒，不自动发消息", async (t) => {
+test("慢网络通知可查看对话与回到原主会话且去掉冗余按钮，不自动发消息", async (t) => {
   const item = {
     id: "nt1",
     kind: "notice",
@@ -1269,19 +1269,17 @@ test("慢网络通知可回到原主会话、查看执行结果、稍后提醒�
   t.after(() => p.close());
   await select(p, "s0");
   await p.fill("#composer-input", "不覆盖我");
-  const act = async (action) => {
-    await p.evaluate(() => MeshPilotTodos.open("notice", "nt1"));
-    await p.waitForSelector(".todo-row.is-flash");
-    await p.click('.todo-row-ops [data-todo-action="' + action + '"]');
-  };
-  await act("snooze");
-  await p.waitForSelector("[data-todo-action=unsnooze]");
-  assert(writes[0].snoozeUntil > Date.now());
-  await p.click("[data-todo-action=unsnooze]");
-  await p.waitForSelector("[data-todo-action=snooze]");
-  await act("result");
+  await p.evaluate(() => MeshPilotTodos.open("notice", "nt1"));
+  await p.waitForSelector(".todo-row.is-flash");
+  // 已去掉 15 分钟后、补充指令、发邮件、转为待办
+  for (const removed of ["snooze", "reply", "convert", "resend-mail"]) {
+    assert.equal(await p.locator(`[data-todo-action="${removed}"]`).count(), 0);
+  }
+  await p.click('.todo-row-quick [data-todo-action="result"]');
   await p.waitForFunction(() => MeshPilotBridge.getCurrentSessionId() === "s1");
-  await act("reply");
+  await p.evaluate(() => MeshPilotTodos.open("notice", "nt1"));
+  await p.waitForSelector(".todo-row-ops [data-todo-action=jump]");
+  await p.click(".todo-row-ops [data-todo-action=jump]");
   await p.waitForFunction(() => MeshPilotBridge.getCurrentSessionId() === "s0");
   assert.equal(await p.inputValue("#composer-input"), "不覆盖我");
   assert(writes.some((x) => x.read));
@@ -1647,9 +1645,12 @@ for (const width of [1360, 375, 320]) {
         await p.locator("#todo-body").getByText("查看结果").count(),
         0,
       );
+      assert.equal(await p.locator(".todo-check-btn").count(), 0);
+      assert.equal(await p.locator("[data-todo-action=start]").count(), 0);
       assert(await current.locator(ask).isVisible());
-      assert(await current.getByText("查看进度").isVisible());
-      assert(await manual.getByText("开始处理").isVisible());
+      assert(await current.getByText("完成").isVisible());
+      assert(await current.getByText("查看对话").isVisible());
+      assert(await manual.getByText("完成").isVisible());
       assert(await manual.locator(ask).isVisible());
       assert(
         await p.evaluate(() =>
