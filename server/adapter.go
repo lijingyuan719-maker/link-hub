@@ -49,11 +49,12 @@ type HubActiveTask struct {
 
 // HubQueuedPrompt 表示会话忙时排队等待顺序执行的待发指令摘要
 type HubQueuedPrompt struct {
-	QueueID    string `json:"queueId"`
-	Text       string `json:"text"`
-	Preview    string `json:"preview,omitempty"`
-	EnqueuedAt int64  `json:"enqueuedAt"`
-	ImageCount int    `json:"imageCount,omitempty"`
+	QueueID       string `json:"queueId"`
+	UserMessageID string `json:"userMessageId,omitempty"`
+	Text          string `json:"text"`
+	Preview       string `json:"preview,omitempty"`
+	EnqueuedAt    int64  `json:"enqueuedAt"`
+	ImageCount    int    `json:"imageCount,omitempty"`
 }
 
 // ModelRef 表示模型标识

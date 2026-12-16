@@ -489,3 +489,72 @@ func TestAssistantControlledBackgroundDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCoalescedMessagesStayAfterActiveTurn(t *testing.T) {
+	eng := newKeyedEngine()
+	hub := testHub(t, t.TempDir(), eng, eng)
+	ctx := context.Background()
+	sess, err := hub.CreateSession(ctx, "顺序验证", "cloud", "/tmp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 第一轮开始执行（尚未结束）
+	r1, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第一条长任务", dispatchMode: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run1 := <-eng.started
+
+	// 2. 第一轮仍在执行时，用户连续发来两条排队消息
+	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第二条补充", dispatchMode: "auto"})
+	if err != nil || r2.mode != "coalesced" {
+		t.Fatalf("期望第二条进入排队合批: mode=%q err=%v", r2.mode, err)
+	}
+	r3, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第三条补充", dispatchMode: "auto"})
+	if err != nil || r3.mode != "coalesced" {
+		t.Fatalf("期望第三条进入排队合批: mode=%q err=%v", r3.mode, err)
+	}
+
+	// 3. 验证第一轮执行期间，GetMessages 返回的顺序严格为 [u1, a1(live), u2, u3]（绝不能把 u2/u3 顶到 a1 上面）
+	liveMsgs, err := hub.GetMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(liveMsgs) != 4 {
+		t.Fatalf("期望忙时共 4 条消息 [u1, a1, u2, u3]，实际=%d: %+v", len(liveMsgs), liveMsgs)
+	}
+	if liveMsgs[0].Role != "user" || liveMsgs[1].Role != "assistant" || liveMsgs[2].ID != r2.userMessageID || liveMsgs[3].ID != r3.userMessageID {
+		t.Fatalf("忙时消息顺序错位，新消息被顶到了旧回复上面: [%s:%s, %s:%s, %s:%s, %s:%s]",
+			liveMsgs[0].Role, liveMsgs[0].ID, liveMsgs[1].Role, liveMsgs[1].ID, liveMsgs[2].Role, liveMsgs[2].ID, liveMsgs[3].Role, liveMsgs[3].ID)
+	}
+
+	// 校验 session 摘要中 queuedItems 带有 userMessageId
+	hs, err := hub.GetSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hs.QueuedItems) != 2 || hs.QueuedItems[0].UserMessageID != r2.userMessageID || hs.QueuedItems[1].UserMessageID != r3.userMessageID {
+		t.Fatalf("queuedItems 缺少精确 userMessageId: %+v", hs.QueuedItems)
+	}
+
+	// 4. 第一轮结束落盘，紧接着自动触发第二轮合批，验证最终永久顺序仍为 [u1, a1, u2, u3, a2]
+	run1.result <- cliResult{threadID: "th1", parts: []HubPart{{Type: "text", Text: "第一条回复完成"}}}
+	if err := waitForTurn(t, r1); err != nil {
+		t.Fatal(err)
+	}
+	run2 := <-eng.started
+	run2.result <- cliResult{threadID: "th1", parts: []HubPart{{Type: "text", Text: "第二三条合并回复完成"}}}
+	// 等待第二轮落盘结束
+	for i := 0; i < 60; i++ {
+		finalMsgs, _ := hub.GetMessages(ctx, sess.ID)
+		if len(finalMsgs) == 5 && finalMsgs[4].Role == "assistant" && extractMessagePlainText(finalMsgs[4]) != "" {
+			if finalMsgs[0].Role != "user" || finalMsgs[1].Role != "assistant" || finalMsgs[2].ID != r2.userMessageID || finalMsgs[3].ID != r3.userMessageID {
+				t.Fatalf("完成后最终落盘顺序错位: %+v", finalMsgs)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("等待合批回复完成超时")
+}

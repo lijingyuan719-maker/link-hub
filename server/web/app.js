@@ -2677,10 +2677,36 @@
     return `<div class="agent-work tail-live"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Thinking</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
   }
 
+  function getQueuedUserIdSet() {
+    const set = new Set();
+    for (const q of (Array.isArray(state.queuedItems) ? state.queuedItems : [])) {
+      if (q && q.userMessageId) set.add(q.userMessageId);
+    }
+    return set;
+  }
+
+  function isUserMsgQueued(m, queuedSet) {
+    if (!m || m.role !== "user") return false;
+    if (queuedSet && m.id && queuedSet.has(m.id)) return true;
+    return Boolean(m.queued);
+  }
+
+  function clearStaleQueuedFlags() {
+    const queuedSet = getQueuedUserIdSet();
+    for (const m of state.messages) {
+      if (m && m.queued && (!m.id || !String(m.id).startsWith("local-")) && !queuedSet.has(m.id)) {
+        delete m.queued;
+      }
+    }
+  }
+
   function buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx = -1, lastAssistantIdx = -1) {
     const parts = m.parts || [];
     const msgId = m.id || `msg-${mIdx}`;
-    const activeTurnMatch = lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1);
+    const mainActiveTask = (Array.isArray(state.activeTasks) ? state.activeTasks : []).find((t) => t && !t.parallel && t.assistantMessageId);
+    const activeTurnMatch = mainActiveTask
+      ? (mainActiveTask.assistantMessageId === m.id)
+      : (lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1));
     const isLiveTurn = Boolean(m.pending) || (state.streaming && activeTurnMatch && !m.taskId);
 
     // 仅由主助理后台派发的异步交付卡片，顶部附带极简柔和标签；普通对话不叠加多余引用条
@@ -2873,10 +2899,11 @@
 
     const sc = $("chat-scroll");
     const prevScrollTop = sc ? sc.scrollTop : 0;
+    const queuedUserIds = getQueuedUserIdSet();
     let lastUserIdx = -1;
     let lastAssistantIdx = -1;
     for (let i = totalMsgs - 1; i >= 0; i--) {
-      if (lastUserIdx < 0 && state.messages[i].role === "user") lastUserIdx = i;
+      if (lastUserIdx < 0 && state.messages[i].role === "user" && !isUserMsgQueued(state.messages[i], queuedUserIds)) lastUserIdx = i;
       if (lastAssistantIdx < 0 && state.messages[i].role === "assistant") lastAssistantIdx = i;
       if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
     }
@@ -2966,11 +2993,13 @@
       renderWelcomeFavorites();
     } else {
       welcome.classList.add("hidden");
+      clearStaleQueuedFlags();
       const totalMsgs = state.messages.length;
+      const queuedUserIds = getQueuedUserIdSet();
       let lastUserIdx = -1;
       let lastAssistantIdx = -1;
       for (let i = totalMsgs - 1; i >= 0; i--) {
-        if (lastUserIdx < 0 && state.messages[i].role === "user") lastUserIdx = i;
+        if (lastUserIdx < 0 && state.messages[i].role === "user" && !isUserMsgQueued(state.messages[i], queuedUserIds)) lastUserIdx = i;
         if (lastAssistantIdx < 0 && state.messages[i].role === "assistant") lastAssistantIdx = i;
         if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
       }
@@ -2996,12 +3025,17 @@
           const userForkBtn = canForkUser
             ? `<button class="msg-action-btn" type="button" data-fork-msg="${esc(m.id)}" title="从此处分叉出独立新对话">${FORK_SVG}<span>分叉</span></button>`
             : "";
+          const isQueued = isUserMsgQueued(m, queuedUserIds);
+          const queuedHintHtml = isQueued
+            ? `<div class="user-queued-hint"><span class="user-queued-dot"></span><span>排队中 · 等当前回复完成后自动处理</span></div>`
+            : "";
           desiredRows.push({
             key: `u:${uid}`,
             className: "msg-row user",
             msgId: uid,
             innerHtml: `
               <div class="bubble-user">${imgs}${renderUserBubbleBody(m.text)}</div>
+              ${queuedHintHtml}
               <div class="msg-actions">
                 <button class="msg-action-btn" type="button" data-edit-msg="${esc(copyKey)}" title="填入输入框编辑重发">${EDIT_SVG}<span>编辑</span></button>
                 <button class="msg-action-btn" type="button" data-copy-msg="${esc(copyKey)}" title="复制问题">${COPY_SVG}<span>复制</span></button>
@@ -3030,7 +3064,9 @@
           innerHtml: `<div class="bubble-assistant">${body}</div>${actionsHtml}`,
         });
       }
-      if (state.streaming && totalMsgs > 0 && state.messages[totalMsgs - 1].role !== "assistant") {
+      const tailMsg = totalMsgs > 0 ? state.messages[totalMsgs - 1] : null;
+      const tailIsQueuedUser = Boolean(tailMsg && isUserMsgQueued(tailMsg, queuedUserIds));
+      if (state.streaming && tailMsg && tailMsg.role !== "assistant" && !tailIsQueuedUser) {
         desiredRows.push({
           key: "a:pending-virtual",
           className: "msg-row assistant",
@@ -4213,6 +4249,8 @@
         state.totalMessages = Math.max(state.totalMessages || 0, state.messages.length);
         writeSessionCache(sid, state.messages, state.totalMessages, state.hasMoreHistory);
         scheduleRenderMessages(state.autoScrollLocked ? "auto" : "none", null);
+      } else if (ev.type === "session.queue.changed") {
+        scheduleRenderMessages("none", null);
       }
       updateSendButton();
       return;
@@ -4584,13 +4622,14 @@
         state.streamStartedAt = Date.now();
       }
       if (isBusyCoalesce) {
-        // 忙时连发：直接落一条干净的用户气泡，不叠出第二个思考占位，等主助理统一合批接住
+        // 忙时连发：直接落一条干净的用户气泡并标明排队状态，绝不叠出第二个思考占位，等上一轮完成后自动衔接
         state.messages.push({
           id: localId,
           role: "user",
           text: optimisticText || text,
           previewUrls,
           createdAt: nowMs,
+          queued: true,
         });
       } else {
         if (shouldInterrupt) {
@@ -4673,9 +4712,10 @@
       const localMsg = state.messages.find((m) => m.id === localId);
       if (localMsg && promptRes?.userMessageId) localMsg.id = promptRes.userMessageId;
       if (promptRes?.mode === "coalesced") {
-        // 确保不会残留多余的 pending 占位（如刚好遇上并发临界）
+        // 确保不会残留多余的 pending 占位（如刚好遇上并发临界），并稳稳滚到最新发出的排队气泡
         state.messages = state.messages.filter((m) => m.id !== pendingId);
-        renderMessages("none");
+        if (localMsg) localMsg.queued = true;
+        renderMessages("force");
         updateSendButton();
         return true;
       }

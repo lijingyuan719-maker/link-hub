@@ -349,11 +349,12 @@ func (a *CLIHub) queuedItemsLocked(id string) []HubQueuedPrompt {
 			preview = fmt.Sprintf("[%d 个附件]", len(item.images))
 		}
 		out = append(out, HubQueuedPrompt{
-			QueueID:    item.id,
-			Text:       item.text,
-			Preview:    truncateRunes(preview, 44),
-			EnqueuedAt: item.enqueuedAt,
-			ImageCount: len(item.images),
+			QueueID:       item.id,
+			UserMessageID: item.userMessageID,
+			Text:          item.text,
+			Preview:       truncateRunes(preview, 44),
+			EnqueuedAt:    item.enqueuedAt,
+			ImageCount:    len(item.images),
 		})
 	}
 	return out
@@ -692,6 +693,33 @@ func cloneHubMessage(m *HubMessage) HubMessage {
 	return cp
 }
 
+// insertBeforeQueuedIdxLocked 返回第一条处于忙时待合批队列中的用户消息在 rec.Messages 里的下标；
+// 若当前没有排队消息则返回 len(rec.Messages)，确保正在执行或刚完成的上一轮回复始终位于后续排队消息之前，不被顶乱时间线。
+func (a *CLIHub) insertBeforeQueuedIdxLocked(rec *cliSessionRecord, id string) int {
+	if rec == nil {
+		return 0
+	}
+	q := a.queuedTurns[id]
+	if len(q) == 0 {
+		return len(rec.Messages)
+	}
+	queuedIDs := make(map[string]struct{}, len(q))
+	for _, it := range q {
+		if it != nil && it.userMessageID != "" {
+			queuedIDs[it.userMessageID] = struct{}{}
+		}
+	}
+	if len(queuedIDs) == 0 {
+		return len(rec.Messages)
+	}
+	for i, m := range rec.Messages {
+		if _, ok := queuedIDs[m.ID]; ok {
+			return i
+		}
+	}
+	return len(rec.Messages)
+}
+
 func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -699,12 +727,19 @@ func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, erro
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
 	}
-	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+1)
-	copy(out, rec.Messages)
-	// 仅在前台聊天流中呈现主线正在生成的回复；后台派发的子任务静默运行，完成后再整卡交付，避免多流互顶刷屏
-	if live, ok := a.activeTurns[id]; ok && live != nil {
-		out = append(out, cloneHubMessage(live))
+	// 仅在前台聊天流中呈现主线正在生成的回复；若用户忙时连发了新消息排队，
+	// 正在生成的上一轮回复必须插在排队新消息之前，避免新消息被顶到旧回复上方。
+	live := a.activeTurns[id]
+	if live == nil {
+		out := make([]HubMessage, len(rec.Messages))
+		copy(out, rec.Messages)
+		return out, nil
 	}
+	ins := a.insertBeforeQueuedIdxLocked(rec, id)
+	out := make([]HubMessage, 0, len(rec.Messages)+1)
+	out = append(out, rec.Messages[:ins]...)
+	out = append(out, cloneHubMessage(live))
+	out = append(out, rec.Messages[ins:]...)
 	return out, nil
 }
 

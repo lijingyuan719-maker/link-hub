@@ -8371,3 +8371,20 @@ body.diagram-modal-open { overflow: hidden; }
   .dev-card-ops { width: 100%; justify-content: flex-end; }
   .dev-form-row.two, .dev-form-row.three { grid-template-columns: 1fr; }
 }
+
+.user-queued-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.user-queued-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0.85;
+  animation: pulseDot 1.6s ease-in-out infinite;
+}

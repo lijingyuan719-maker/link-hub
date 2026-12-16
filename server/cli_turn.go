@@ -727,6 +727,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	} else {
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
+		var toInsert []HubMessage
 		if len(result.parts) > 0 {
 			savedAssistant = HubMessage{
 				ID:           t.assistantID,
@@ -737,14 +738,14 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 				ReplyToID:    t.replyToID,
 				ReplyPreview: t.replyPreview,
 			}
-			rec.Messages = append(rec.Messages, savedAssistant)
+			toInsert = append(toInsert, savedAssistant)
 		}
 		if err != nil {
 			note := err.Error()
 			if errors.Is(err, context.Canceled) {
 				note = "已中止生成"
 			}
-			rec.Messages = append(rec.Messages, HubMessage{
+			toInsert = append(toInsert, HubMessage{
 				ID:        newSessionID(),
 				Role:      "error",
 				CreatedAt: now,
@@ -768,6 +769,15 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 				worklogAnswer = extractMessagePlainText(savedAssistant)
 			}
 		}
+		// 将本轮结果精准插在忙时排队的新用户消息之前，彻底避免旧回复落到新问题下面造成错位
+		insIdx := a.insertBeforeQueuedIdxLocked(rec, id)
+		if len(toInsert) > 0 {
+			nextMsgs := make([]HubMessage, 0, len(rec.Messages)+len(toInsert))
+			nextMsgs = append(nextMsgs, rec.Messages[:insIdx]...)
+			nextMsgs = append(nextMsgs, toInsert...)
+			nextMsgs = append(nextMsgs, rec.Messages[insIdx:]...)
+			rec.Messages = nextMsgs
+		}
 		if result.threadID != "" {
 			if rec.Threads == nil {
 				rec.Threads = make(map[string]engineThread)
@@ -775,7 +785,11 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 			th := rec.Threads[t.model.ProviderID]
 			th.ID = result.threadID
 			if err == nil {
-				th.Through = rec.Messages[len(rec.Messages)-1].ID
+				if savedAssistant.ID != "" {
+					th.Through = savedAssistant.ID
+				} else if insIdx > 0 {
+					th.Through = rec.Messages[insIdx-1].ID
+				}
 			}
 			rec.Threads[t.model.ProviderID] = th
 			if t.model.ProviderID == "agy" {
