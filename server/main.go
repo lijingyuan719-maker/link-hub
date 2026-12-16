@@ -393,6 +393,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化专属 AI 助理管理器失败: %v", err)
 	}
+	assistants.SetWorkspaceDeps(todos, automations)
 	if hub, ok := brain.(*CLIHub); ok {
 		hub.SetAssistants(assistants)
 	}
@@ -1223,10 +1224,11 @@ func main() {
 	mux.HandleFunc("POST /hub/api/sessions/{id}/prompt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		var req struct {
-			Text      string        `json:"text"`
-			Images    []PromptImage `json:"images"`
-			Model     *ModelRef     `json:"model"`
-			Interrupt bool          `json:"interrupt"`
+			Text         string        `json:"text"`
+			Images       []PromptImage `json:"images"`
+			Model        *ModelRef     `json:"model"`
+			Interrupt    bool          `json:"interrupt"`
+			DispatchMode string        `json:"dispatchMode"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
@@ -1248,13 +1250,24 @@ func main() {
 		resp := map[string]any{"ok": true}
 		if starter, ok := brain.(turnStarter); ok {
 			receipt, err := starter.startTurn(r.Context(), id, turnRequest{
-				text: req.Text, images: validImages, model: req.Model, interrupt: req.Interrupt,
+				text:         req.Text,
+				images:       validImages,
+				model:        req.Model,
+				interrupt:    req.Interrupt,
+				dispatchMode: req.DispatchMode,
 			})
 			if err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
 				return
 			}
 			resp["userMessageId"] = receipt.userMessageID
+			resp["mode"] = receipt.mode
+			if receipt.taskID != "" {
+				resp["taskId"] = receipt.taskID
+			}
+			if receipt.queueID != "" {
+				resp["queueId"] = receipt.queueID
+			}
 		} else {
 			if req.Interrupt {
 				if err := brain.Interrupt(r.Context(), id); err != nil {
@@ -1283,6 +1296,58 @@ func main() {
 			_ = archive.SyncSession(ctx, brain, sid)
 		}(id)
 		writeJSON(w, http.StatusOK, resp)
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/tasks/{taskId}/cancel", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		if hub, ok := brain.(*CLIHub); ok {
+			if err := hub.CancelTask(r.Context(), id, taskID); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		if err := brain.Interrupt(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("DELETE /hub/api/sessions/{id}/queue/{queueId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		queueID := r.PathValue("queueId")
+		hub, ok := brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持排队队列"})
+			return
+		}
+		if err := hub.CancelQueuedPrompt(id, queueID); err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/queue/{queueId}/parallel", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		queueID := r.PathValue("queueId")
+		hub, ok := brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持并发派发"})
+			return
+		}
+		receipt, err := hub.PromoteQueuedToParallel(r.Context(), id, queueID)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"mode":          receipt.mode,
+			"taskId":        receipt.taskID,
+			"queueId":       receipt.queueID,
+			"userMessageId": receipt.userMessageID,
+		})
 	}))
 	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

@@ -85,11 +85,19 @@ func NewAGYAdapter(agyBin, workspaceDir, proxyURL, chatsDir string, nodes *NodeM
 	return newCLIHub("agy", agy, workspaceDir, chatsDir, nodes)
 }
 func (a *agyRuntime) discard(id string) {
+	prefix := id + "#"
+	var toClose []*agyWorker
 	a.mu.Lock()
-	w := a.workers[id]
-	delete(a.workers, id)
+	for k, w := range a.workers {
+		if k == id || strings.HasPrefix(k, prefix) {
+			if w != nil {
+				toClose = append(toClose, w)
+			}
+			delete(a.workers, k)
+		}
+	}
 	a.mu.Unlock()
-	if w != nil {
+	for _, w := range toClose {
 		w.close()
 	}
 }
@@ -295,8 +303,14 @@ func (a *agyRuntime) acquireWorker(sessionID, convID, modelID string) (*agyWorke
 		stale = cur
 		delete(a.workers, sessionID)
 	}
-	// 常驻热进程最多保留 4 个，淘汰最久未用的空闲进程
-	if len(a.workers) >= 4 {
+	// 常驻热进程最多保留 4 个空闲进程，淘汰最久未用的空闲进程（不驱逐正在运行中的并发子任务）
+	idleCount := 0
+	for _, wk := range a.workers {
+		if !wk.busy {
+			idleCount++
+		}
+	}
+	if idleCount >= 4 {
 		var oldestID string
 		var oldestTime time.Time
 		for sid, wk := range a.workers {
@@ -332,22 +346,28 @@ func (a *agyRuntime) acquireWorker(sessionID, convID, modelID string) (*agyWorke
 
 func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	sessionID, convID, assistantMsgID, model, fullPrompt := t.sessionID, t.threadID, t.assistantID, t.model, t.prompt
+	workerKey := strings.TrimSpace(t.workerKey)
+	if workerKey == "" {
+		workerKey = sessionID
+	}
+	ephemeral := t.ephemeral
 	var w *agyWorker
 	var turnCompletedCleanly bool
 	defer func() {
+		shouldClose := ephemeral || !turnCompletedCleanly
 		a.mu.Lock()
 		if w != nil {
 			w.busy = false
 			w.lastUsed = time.Now()
-			if !turnCompletedCleanly || !w.isAlive() {
-				if a.workers[sessionID] == w {
-					delete(a.workers, sessionID)
+			if shouldClose || !w.isAlive() {
+				if a.workers[workerKey] == w {
+					delete(a.workers, workerKey)
 				}
 			}
 		}
 
 		a.mu.Unlock()
-		if w != nil && !turnCompletedCleanly {
+		if w != nil && shouldClose {
 			w.close()
 		}
 	}()
@@ -358,7 +378,7 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	}
 
 	var err error
-	w, err = a.acquireWorker(sessionID, convID, modelID)
+	w, err = a.acquireWorker(workerKey, convID, modelID)
 	if err != nil {
 		return cliResult{err: fmt.Errorf("启动 AGY 失败: %v", err)}
 	}
@@ -373,11 +393,11 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	if _, werr := w.stdin.Write(inLine); werr != nil {
 		w.close()
 		a.mu.Lock()
-		if a.workers[sessionID] == w {
-			delete(a.workers, sessionID)
+		if a.workers[workerKey] == w {
+			delete(a.workers, workerKey)
 		}
 		a.mu.Unlock()
-		w, err = a.acquireWorker(sessionID, convID, modelID)
+		w, err = a.acquireWorker(workerKey, convID, modelID)
 		if err != nil {
 			return cliResult{err: fmt.Errorf("重启 AGY 会话失败: %v", err)}
 		}

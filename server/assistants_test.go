@@ -186,3 +186,90 @@ func TestAssistantOpenSessionAndNewWindowLifecycle(t *testing.T) {
 		t.Fatalf("主会话被删后 OpenSession 应自动重建: sess3=%v err=%v", sess3, err)
 	}
 }
+
+func TestAssistantWorklogSearchAndWorkspace(t *testing.T) {
+	hub, mgr, root := newTestHubAndAssistants(t)
+	ctx := context.Background()
+
+	todos, err := NewTodoManager(filepath.Join(root, "hub-todos.json"), hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	autos, err := NewAutomationManager(filepath.Join(root, "hub-automations.json"), hub, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetWorkspaceDeps(todos, autos)
+
+	// 验证预置并发策略：日常办公默认 parallel，Link 开发默认 queue
+	if mode, maxC := mgr.DispatchPolicy("ast_office"); mode != "parallel" || maxC != 3 {
+		t.Fatalf("ast_office 默认并发策略错误: mode=%s max=%d", mode, maxC)
+	}
+	if mode, _ := mgr.DispatchPolicy("ast_link_dev"); mode != "queue" {
+		t.Fatalf("ast_link_dev 默认并发策略应为 queue，实际: %s", mode)
+	}
+
+	// 打开办公助理并模拟旧窗口与换新窗口
+	sess1, _, err := mgr.OpenSession(ctx, "ast_office")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.mu.Lock()
+	hub.sessions[sess1.ID].Messages = append(hub.sessions[sess1.ID].Messages,
+		HubMessage{ID: "u1", Role: "user", Text: "帮我查一下 H704 会议室明天能不能订"},
+		HubMessage{ID: "a1", Role: "assistant", Parts: []HubPart{{Type: "text", Text: "已确认明天 15:00 H704 会议室空闲，可预订。"}}},
+	)
+	hub.mu.Unlock()
+
+	// 写入自动工作日志
+	mgr.AppendWorklog("ast_office", sess1.ID, "帮我查一下 H704 会议室明天能不能订", "已确认明天 15:00 H704 会议室空闲", true)
+
+	// 换新窗口后，新窗口 Prompt 应自动继承近期 worklog.md 摘要
+	sess2, _, _, err := mgr.NewWindow(ctx, "ast_office", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptCtx, ok := mgr.BuildPromptContext("ast_office")
+	if !ok || !strings.Contains(promptCtx.FullBlock, "<ASSISTANT_RECENT_WORKLOG") || !strings.Contains(promptCtx.FullBlock, "H704") {
+		t.Fatalf("换新窗口后 Prompt 应自动携带近期工作日志摘要:\n%s", promptCtx.FullBlock)
+	}
+	if !strings.Contains(promptCtx.FullBlock, "link-assistant search office") {
+		t.Fatalf("Prompt 应引导助理主动自检索历史档案:\n%s", promptCtx.FullBlock)
+	}
+
+	// 跨窗检索应能通过 slug 命中已归档旧窗口与 worklog.md
+	hits, err := mgr.Search("office", "H704", 10)
+	if err != nil {
+		t.Fatalf("跨窗检索失败: %v", err)
+	}
+	hasWorklog, hasSession := false, false
+	for _, h := range hits {
+		if h.Source == "worklog" {
+			hasWorklog = true
+		}
+		if h.Source == "session" && h.SessionID == sess1.ID && h.Archived {
+			hasSession = true
+		}
+	}
+	if !hasWorklog || !hasSession {
+		t.Fatalf("跨窗检索应同时命中 worklog 与已归档旧窗口: %+v", hits)
+	}
+
+	// 关联待办与自动化聚合到专属工作台视图
+	todoTitle := "预订明天 H704 会议室"
+	if _, _, err := todos.Create(TodoInput{Title: &todoTitle, SessionID: &sess2.ID}); err != nil {
+		t.Fatal(err)
+	}
+	autoName := "日常办公助理晨间邮件巡检"
+	autoPrompt := "巡检未读邮件"
+	if _, err := autos.Create(AutomationInput{Name: &autoName, Prompt: &autoPrompt, OriginSessionID: &sess2.ID}); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := mgr.GetWorkspace("office")
+	if err != nil {
+		t.Fatalf("GetWorkspace 失败: %v", err)
+	}
+	if len(ws.Todos) != 1 || len(ws.Automations) != 1 || !strings.Contains(ws.Worklog, "H704") {
+		t.Fatalf("助理工作台聚合结果异常: %+v", ws)
+	}
+}

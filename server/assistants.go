@@ -14,46 +14,61 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	maxAssistantFileBytes   = 24 * 1024 // 单份 persona.md / memory.md 注入上限（防止误塞大文件撑爆上下文）
-	maxAssistantHistorySize = 30
+	maxAssistantFileBytes    = 24 * 1024  // 单份 persona.md / memory.md 注入上限（防止误塞大文件撑爆上下文）
+	maxAssistantWorklogDisk  = 256 * 1024 // worklog.md 磁盘滚动保留上限
+	maxAssistantWorklogView  = 16 * 1024  // 界面展示的近期工作日志上限
+	maxAssistantWorklogBrief = 3200       // 注入上下文的近期工作日志摘要上限
+	maxAssistantHistorySize  = 30
 )
 
 // Assistant 表示一个绑定独立人设、长期记忆文件与常驻主对话窗口的专属业务 AI 助理。
 type Assistant struct {
-	ID         string    `json:"id"`
-	Slug       string    `json:"slug"`
-	Name       string    `json:"name"`
-	Avatar     string    `json:"avatar"`
-	Color      string    `json:"color"`
-	Role       string    `json:"role"`
-	NodeID     string    `json:"nodeId"`
-	ProjectDir string    `json:"projectDir"`
-	Model      *ModelRef `json:"model,omitempty"`
-	SessionID  string    `json:"sessionId,omitempty"`
-	HistoryIDs []string  `json:"historyIds,omitempty"`
-	SortOrder  int       `json:"sortOrder"`
-	CreatedAt  int64     `json:"createdAt"`
-	UpdatedAt  int64     `json:"updatedAt"`
+	ID              string    `json:"id"`
+	Slug            string    `json:"slug"`
+	Name            string    `json:"name"`
+	Avatar          string    `json:"avatar"`
+	Color           string    `json:"color"`
+	Role            string    `json:"role"`
+	NodeID          string    `json:"nodeId"`
+	ProjectDir      string    `json:"projectDir"`
+	Model           *ModelRef `json:"model,omitempty"`
+	ConcurrencyMode string    `json:"concurrencyMode,omitempty"` // parallel（默认多线并派） | queue（默认串行排队，适合代码开发）
+	MaxConcurrency  int       `json:"maxConcurrency,omitempty"`  // 单助理最大并发任务数（1..5，默认 3）
+	AutoWorklog     *bool     `json:"autoWorklog,omitempty"`     // 完成后自动写入 worklog.md（默认 true）
+	SessionID       string    `json:"sessionId,omitempty"`
+	HistoryIDs      []string  `json:"historyIds,omitempty"`
+	SortOrder       int       `json:"sortOrder"`
+	CreatedAt       int64     `json:"createdAt"`
+	UpdatedAt       int64     `json:"updatedAt"`
 }
 
-// AssistantView 用于列表返回，实时融合主对话窗口状态与记忆文件元信息。
+// AssistantView 用于列表返回，实时融合主对话窗口状态、并发任务、关联事务与记忆文件元信息。
 type AssistantView struct {
 	Assistant
-	Busy            bool   `json:"busy"`
-	BusyStartedAt   int64  `json:"busyStartedAt,omitempty"`
-	LastActiveAt    int64  `json:"lastActiveAt,omitempty"`
-	MessageCount    int    `json:"messageCount"`
-	SessionExists   bool   `json:"sessionExists"`
-	PersonaPath     string `json:"personaPath"`
-	MemoryPath      string `json:"memoryPath"`
-	MemoryUpdatedAt int64  `json:"memoryUpdatedAt,omitempty"`
-	MemorySize      int    `json:"memorySize"`
+	Busy              bool   `json:"busy"`
+	BusyStartedAt     int64  `json:"busyStartedAt,omitempty"`
+	ActiveTaskCount   int    `json:"activeTaskCount,omitempty"`
+	QueuedCount       int    `json:"queuedCount,omitempty"`
+	OpenTodoCount     int    `json:"openTodoCount,omitempty"`
+	UnreadNoticeCount int    `json:"unreadNoticeCount,omitempty"`
+	ActiveAutoCount   int    `json:"activeAutoCount,omitempty"`
+	LastActiveAt      int64  `json:"lastActiveAt,omitempty"`
+	MessageCount      int    `json:"messageCount"`
+	SessionExists     bool   `json:"sessionExists"`
+	PersonaPath       string `json:"personaPath"`
+	MemoryPath        string `json:"memoryPath"`
+	MemoryUpdatedAt   int64  `json:"memoryUpdatedAt,omitempty"`
+	MemorySize        int    `json:"memorySize"`
+	WorklogPath       string `json:"worklogPath"`
+	WorklogUpdatedAt  int64  `json:"worklogUpdatedAt,omitempty"`
+	WorklogSize       int    `json:"worklogSize"`
 }
 
 // AssistantHistoryItem 表示该助理历次「换新窗口」沉淀下来的历史对话窗口。
@@ -67,28 +82,54 @@ type AssistantHistoryItem struct {
 	Exists       bool   `json:"exists"`
 }
 
-// AssistantDetail 用于「记忆与设定」弹窗，包含完整人设、记忆正文与历史窗口列表。
+// AssistantDetail 用于「记忆与设定」弹窗，包含完整人设、记忆正文、近期工作日志与历史窗口列表。
 type AssistantDetail struct {
 	AssistantView
 	Persona string                 `json:"persona"`
 	Memory  string                 `json:"memory"`
+	Worklog string                 `json:"worklog"`
 	History []AssistantHistoryItem `json:"history"`
+}
+
+// AssistantSearchHit 表示跨长期记忆、自动工作日志与历次窗口的检索命中条目。
+type AssistantSearchHit struct {
+	Source       string `json:"source"` // memory | worklog | session
+	SessionID    string `json:"sessionId,omitempty"`
+	SessionTitle string `json:"sessionTitle,omitempty"`
+	Archived     bool   `json:"archived,omitempty"`
+	MessageID    string `json:"messageId,omitempty"`
+	Role         string `json:"role,omitempty"`
+	Snippet      string `json:"snippet"`
+	Timestamp    int64  `json:"timestamp,omitempty"`
+	Score        int    `json:"score,omitempty"`
+}
+
+// AssistantWorkspace 聚合该助理关联的待办、通知、定时巡检与自动工作日志，提供「以事为中心」的 Bot 工作台视图。
+type AssistantWorkspace struct {
+	AssistantID string           `json:"assistantId"`
+	Todos       []TodoItem       `json:"todos"`
+	Notices     []TodoItem       `json:"notices"`
+	Automations []AutomationTask `json:"automations"`
+	Worklog     string           `json:"worklog"`
 }
 
 // AssistantInput 用于创建或局部更新专属助理配置与人设/记忆文件。
 type AssistantInput struct {
-	Name       *string   `json:"name,omitempty"`
-	Slug       *string   `json:"slug,omitempty"`
-	Avatar     *string   `json:"avatar,omitempty"`
-	Color      *string   `json:"color,omitempty"`
-	Role       *string   `json:"role,omitempty"`
-	NodeID     *string   `json:"nodeId,omitempty"`
-	ProjectDir *string   `json:"projectDir,omitempty"`
-	Model      *ModelRef `json:"model,omitempty"`
-	ClearModel bool      `json:"clearModel,omitempty"`
-	SortOrder  *int      `json:"sortOrder,omitempty"`
-	Persona    *string   `json:"persona,omitempty"`
-	Memory     *string   `json:"memory,omitempty"`
+	Name            *string   `json:"name,omitempty"`
+	Slug            *string   `json:"slug,omitempty"`
+	Avatar          *string   `json:"avatar,omitempty"`
+	Color           *string   `json:"color,omitempty"`
+	Role            *string   `json:"role,omitempty"`
+	NodeID          *string   `json:"nodeId,omitempty"`
+	ProjectDir      *string   `json:"projectDir,omitempty"`
+	Model           *ModelRef `json:"model,omitempty"`
+	ClearModel      bool      `json:"clearModel,omitempty"`
+	ConcurrencyMode *string   `json:"concurrencyMode,omitempty"`
+	MaxConcurrency  *int      `json:"maxConcurrency,omitempty"`
+	AutoWorklog     *bool     `json:"autoWorklog,omitempty"`
+	SortOrder       *int      `json:"sortOrder,omitempty"`
+	Persona         *string   `json:"persona,omitempty"`
+	Memory          *string   `json:"memory,omitempty"`
 }
 
 // AssistantPromptContext 供 CLIHub.buildPromptPrefix 按内容哈希自动注入。
@@ -111,16 +152,24 @@ type assistantSessionHost interface {
 	GetSessionInfo(id string) (HubSession, int, bool)
 }
 
-// AssistantManager 负责专属 AI 助理的持久化注册表、Markdown 人设/记忆文件以及主会话生命周期管理。
+type assistantHistorySearcher interface {
+	SearchAssistantMessages(assistantID string, extraSessionIDs []string, query string, limit int) []AssistantSearchHit
+}
+
+// AssistantManager 负责专属 AI 助理的持久化注册表、Markdown 人设/记忆/工作日志以及主会话生命周期管理。
 type AssistantManager struct {
 	storePath     string
 	assistantsDir string
 	brain         AgentAdapter
 	host          assistantSessionHost
+	searcher      assistantHistorySearcher
 	pub           EventPublisher
+	todos         *TodoManager
+	automations   *AutomationManager
 
-	mu    sync.RWMutex
-	items map[string]*Assistant
+	mu        sync.RWMutex
+	worklogMu sync.Mutex
+	items     map[string]*Assistant
 }
 
 var assistantSlugUnsafeRe = regexp.MustCompile(`[^a-z0-9_-]+`)
@@ -143,6 +192,10 @@ func NewAssistantManager(storePath, assistantsDir string, brain AgentAdapter) (*
 	if h, ok := brain.(assistantSessionHost); ok {
 		host = h
 	}
+	var searcher assistantHistorySearcher
+	if s, ok := brain.(assistantHistorySearcher); ok {
+		searcher = s
+	}
 	var pub EventPublisher
 	if p, ok := brain.(EventPublisher); ok {
 		pub = p
@@ -152,6 +205,7 @@ func NewAssistantManager(storePath, assistantsDir string, brain AgentAdapter) (*
 		assistantsDir: filepath.Clean(assistantsDir),
 		brain:         brain,
 		host:          host,
+		searcher:      searcher,
 		pub:           pub,
 		items:         make(map[string]*Assistant),
 	}
@@ -159,6 +213,54 @@ func NewAssistantManager(storePath, assistantsDir string, brain AgentAdapter) (*
 		return nil, err
 	}
 	return m, nil
+}
+
+// SetWorkspaceDeps 挂载待办与自动化管理器，用于聚合每个助理的专属事务视图与实时角标。
+func (m *AssistantManager) SetWorkspaceDeps(todos *TodoManager, automations *AutomationManager) {
+	m.mu.Lock()
+	m.todos = todos
+	m.automations = automations
+	m.mu.Unlock()
+}
+
+func defaultConcurrencyMode(id, slug string) string {
+	lowID := strings.ToLower(strings.TrimSpace(id))
+	lowSlug := strings.ToLower(strings.TrimSpace(slug))
+	if lowID == "ast_link_dev" || lowSlug == "link-dev" {
+		return "queue"
+	}
+	return "parallel"
+}
+
+func normalizeConcurrencyMode(raw, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "parallel", "concurrent":
+		return "parallel"
+	case "queue", "serial":
+		return "queue"
+	default:
+		if fallback == "queue" {
+			return "queue"
+		}
+		return "parallel"
+	}
+}
+
+func normalizeMaxConcurrency(n int) int {
+	if n <= 0 {
+		return 3
+	}
+	if n > 5 {
+		return 5
+	}
+	return n
+}
+
+func autoWorklogEnabled(item *Assistant) bool {
+	if item == nil || item.AutoWorklog == nil {
+		return true
+	}
+	return *item.AutoWorklog
 }
 
 func newAssistantID() string {
@@ -241,6 +343,10 @@ func (m *AssistantManager) memoryPath(slug string) string {
 	return filepath.Join(m.assistantsDir, slug, "memory.md")
 }
 
+func (m *AssistantManager) worklogPath(slug string) string {
+	return filepath.Join(m.assistantsDir, slug, "worklog.md")
+}
+
 func (m *AssistantManager) loadOrSeed() error {
 	data, err := os.ReadFile(m.storePath)
 	if err != nil {
@@ -267,6 +373,8 @@ func (m *AssistantManager) loadOrSeed() error {
 		if strings.TrimSpace(item.Avatar) == "" {
 			item.Avatar = "🤖"
 		}
+		item.ConcurrencyMode = normalizeConcurrencyMode(item.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
+		item.MaxConcurrency = normalizeMaxConcurrency(item.MaxConcurrency)
 		m.items[item.ID] = item
 		// 仅确保目录存在，不覆盖已有 Markdown 文件
 		_ = os.MkdirAll(filepath.Join(m.assistantsDir, item.Slug), 0700)
@@ -419,18 +527,22 @@ func (m *AssistantManager) seedDefaults() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for idx, sp := range specs {
+		autoLog := true
 		item := &Assistant{
-			ID:         sp.ID,
-			Slug:       sp.Slug,
-			Name:       sp.Name,
-			Avatar:     sp.Avatar,
-			Color:      normalizeAssistantColor(sp.Color),
-			Role:       sp.Role,
-			NodeID:     normalizeAssistantNode(sp.NodeID),
-			ProjectDir: sp.ProjectDir,
-			SortOrder:  idx + 1,
-			CreatedAt:  now,
-			UpdatedAt:  now,
+			ID:              sp.ID,
+			Slug:            sp.Slug,
+			Name:            sp.Name,
+			Avatar:          sp.Avatar,
+			Color:           normalizeAssistantColor(sp.Color),
+			Role:            sp.Role,
+			NodeID:          normalizeAssistantNode(sp.NodeID),
+			ProjectDir:      sp.ProjectDir,
+			ConcurrencyMode: defaultConcurrencyMode(sp.ID, sp.Slug),
+			MaxConcurrency:  3,
+			AutoWorklog:     &autoLog,
+			SortOrder:       idx + 1,
+			CreatedAt:       now,
+			UpdatedAt:       now,
 		}
 		m.items[item.ID] = item
 		if err := ensureFileIfMissing(m.personaPath(item.Slug), sp.Persona); err != nil {
@@ -488,6 +600,12 @@ func cloneAssistant(src *Assistant) *Assistant {
 		return nil
 	}
 	cp := *src
+	cp.ConcurrencyMode = normalizeConcurrencyMode(src.ConcurrencyMode, defaultConcurrencyMode(src.ID, src.Slug))
+	cp.MaxConcurrency = normalizeMaxConcurrency(src.MaxConcurrency)
+	if src.AutoWorklog != nil {
+		b := *src.AutoWorklog
+		cp.AutoWorklog = &b
+	}
 	if src.Model != nil {
 		m := *src.Model
 		cp.Model = &m
@@ -509,26 +627,159 @@ func (m *AssistantManager) publishChanged(action, id string) {
 	})
 }
 
+func (m *AssistantManager) findByIDOrSlugLocked(idOrSlug string) (*Assistant, bool) {
+	key := strings.TrimSpace(idOrSlug)
+	if key == "" {
+		return nil, false
+	}
+	if item, ok := m.items[key]; ok {
+		return item, true
+	}
+	low := strings.ToLower(key)
+	for _, item := range m.items {
+		if strings.ToLower(item.Slug) == low {
+			return item, true
+		}
+	}
+	return nil, false
+}
+
+// DispatchPolicy 返回指定助理的忙时并发分发策略与最大并发数（供 CLIHub 调度使用）。
+func (m *AssistantManager) DispatchPolicy(assistantID string) (string, int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	item, ok := m.findByIDOrSlugLocked(assistantID)
+	if !ok {
+		return "queue", 3
+	}
+	mode := normalizeConcurrencyMode(item.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
+	maxConc := normalizeMaxConcurrency(item.MaxConcurrency)
+	return mode, maxConc
+}
+
+func assistantSessionSet(item *Assistant) map[string]struct{} {
+	set := make(map[string]struct{}, 1+len(item.HistoryIDs))
+	if sid := strings.TrimSpace(item.SessionID); sid != "" {
+		set[sid] = struct{}{}
+	}
+	for _, h := range item.HistoryIDs {
+		if h = strings.TrimSpace(h); h != "" {
+			set[h] = struct{}{}
+		}
+	}
+	return set
+}
+
+func todoMatchesAssistant(it TodoItem, item *Assistant, sids map[string]struct{}) bool {
+	if it.SessionID != "" {
+		if _, ok := sids[it.SessionID]; ok {
+			return true
+		}
+	}
+	if it.OriginSessionID != "" {
+		if _, ok := sids[it.OriginSessionID]; ok {
+			return true
+		}
+	}
+	lowSlug := strings.ToLower(strings.TrimSpace(item.Slug))
+	lowName := strings.ToLower(strings.TrimSpace(item.Name))
+	lowSrc := strings.ToLower(it.Source)
+	if lowName != "" && strings.Contains(lowSrc, lowName) {
+		return true
+	}
+	if lowSlug != "" && len(lowSlug) >= 3 && strings.Contains(lowSrc, lowSlug) {
+		return true
+	}
+	for _, tag := range it.Tags {
+		lt := strings.ToLower(strings.TrimSpace(tag))
+		if lt != "" && (lt == lowSlug || lt == lowName) {
+			return true
+		}
+	}
+	return false
+}
+
+func automationMatchesAssistant(t AutomationTask, item *Assistant, sids map[string]struct{}) bool {
+	for _, sid := range []string{t.SessionID, t.OriginSessionID, t.LastSessionID} {
+		if sid != "" {
+			if _, ok := sids[sid]; ok {
+				return true
+			}
+		}
+	}
+	lowName := strings.ToLower(strings.TrimSpace(item.Name))
+	lowSlug := strings.ToLower(strings.TrimSpace(item.Slug))
+	lowTaskName := strings.ToLower(t.Name)
+	if lowName != "" && strings.Contains(lowTaskName, lowName) {
+		return true
+	}
+	if lowSlug != "" && len(lowSlug) >= 4 && strings.Contains(lowTaskName, lowSlug) {
+		return true
+	}
+	// 具体项目仓库目录完全一致时归属该助理（排除泛用根目录）
+	pDir := strings.TrimRight(strings.TrimSpace(item.ProjectDir), "/")
+	tDir := strings.TrimRight(strings.TrimSpace(t.ProjectDir), "/")
+	if pDir != "" && tDir != "" && pDir == tDir &&
+		pDir != "/Users/lijingyuan/project" && pDir != "/opt/remote-agent-hub/workspace" {
+		return true
+	}
+	return false
+}
+
 func (m *AssistantManager) buildViewLocked(item *Assistant) AssistantView {
 	cp := *cloneAssistant(item)
 	pPath := m.personaPath(item.Slug)
 	mPath := m.memoryPath(item.Slug)
+	wPath := m.worklogPath(item.Slug)
 	view := AssistantView{
 		Assistant:   cp,
 		PersonaPath: pPath,
 		MemoryPath:  mPath,
+		WorklogPath: wPath,
 	}
 	if st, err := os.Stat(mPath); err == nil {
 		view.MemoryUpdatedAt = st.ModTime().UnixMilli()
 		view.MemorySize = int(st.Size())
+	}
+	if st, err := os.Stat(wPath); err == nil {
+		view.WorklogUpdatedAt = st.ModTime().UnixMilli()
+		view.WorklogSize = int(st.Size())
 	}
 	if m.host != nil && strings.TrimSpace(item.SessionID) != "" {
 		if hs, count, ok := m.host.GetSessionInfo(item.SessionID); ok {
 			view.SessionExists = true
 			view.Busy = hs.Busy
 			view.BusyStartedAt = hs.BusyStartedAt
+			view.ActiveTaskCount = len(hs.ActiveTasks)
+			if view.ActiveTaskCount == 0 && hs.Busy {
+				view.ActiveTaskCount = 1
+			}
+			view.QueuedCount = hs.QueuedCount
 			view.LastActiveAt = hs.UpdatedAt
 			view.MessageCount = count
+		}
+	}
+	sids := assistantSessionSet(item)
+	if m.todos != nil {
+		allTodos, _ := m.todos.List("", "", false)
+		for _, td := range allTodos {
+			if !todoMatchesAssistant(td, item, sids) {
+				continue
+			}
+			if td.Kind == "notice" {
+				if !td.Read {
+					view.UnreadNoticeCount++
+				}
+			} else if td.Status != "done" {
+				view.OpenTodoCount++
+			}
+		}
+	}
+	if m.automations != nil {
+		for _, au := range m.automations.List() {
+			if au != nil && au.Enabled && automationMatchesAssistant(*au, item, sids) {
+				view.ActiveAutoCount++
+			}
 		}
 	}
 	return view
@@ -551,10 +802,10 @@ func (m *AssistantManager) List() []AssistantView {
 	return out
 }
 
-// GetDetail 返回单个助理的完整配置、人设、长期记忆正文以及历史窗口列表。
+// GetDetail 返回单个助理的完整配置、人设、长期记忆正文、近期工作日志以及历史窗口列表。
 func (m *AssistantManager) GetDetail(id string) (*AssistantDetail, error) {
 	m.mu.RLock()
-	item, ok := m.items[strings.TrimSpace(id)]
+	item, ok := m.findByIDOrSlugLocked(id)
 	if !ok {
 		m.mu.RUnlock()
 		return nil, fmt.Errorf("未找到专属助理: %s", id)
@@ -565,6 +816,7 @@ func (m *AssistantManager) GetDetail(id string) (*AssistantDetail, error) {
 
 	personaBytes, _ := os.ReadFile(view.PersonaPath)
 	memoryBytes, _ := os.ReadFile(view.MemoryPath)
+	worklogText := readTailCapped(view.WorklogPath, maxAssistantWorklogView)
 	history := make([]AssistantHistoryItem, 0, len(historyIDs))
 	for _, sid := range historyIDs {
 		sid = strings.TrimSpace(sid)
@@ -588,6 +840,7 @@ func (m *AssistantManager) GetDetail(id string) (*AssistantDetail, error) {
 		AssistantView: view,
 		Persona:       string(personaBytes),
 		Memory:        string(memoryBytes),
+		Worklog:       worklogText,
 		History:       history,
 	}, nil
 }
@@ -640,18 +893,33 @@ func (m *AssistantManager) Create(in AssistantInput) (*AssistantDetail, error) {
 	}
 	id := newAssistantID()
 	slug := m.uniqueSlugLocked(preferredSlug, "")
+	concMode := defaultConcurrencyMode(id, slug)
+	if in.ConcurrencyMode != nil {
+		concMode = normalizeConcurrencyMode(*in.ConcurrencyMode, concMode)
+	}
+	maxConc := 3
+	if in.MaxConcurrency != nil {
+		maxConc = normalizeMaxConcurrency(*in.MaxConcurrency)
+	}
+	autoLog := true
+	if in.AutoWorklog != nil {
+		autoLog = *in.AutoWorklog
+	}
 	item := &Assistant{
-		ID:         id,
-		Slug:       slug,
-		Name:       name,
-		Avatar:     avatar,
-		Color:      color,
-		Role:       role,
-		NodeID:     nodeID,
-		ProjectDir: projectDir,
-		SortOrder:  sortOrder,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:              id,
+		Slug:            slug,
+		Name:            name,
+		Avatar:          avatar,
+		Color:           color,
+		Role:            role,
+		NodeID:          nodeID,
+		ProjectDir:      projectDir,
+		ConcurrencyMode: concMode,
+		MaxConcurrency:  maxConc,
+		AutoWorklog:     &autoLog,
+		SortOrder:       sortOrder,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	if in.Model != nil && strings.TrimSpace(in.Model.ID) != "" {
 		cp := *in.Model
@@ -736,6 +1004,16 @@ func (m *AssistantManager) Update(ctx context.Context, id string, in AssistantIn
 	}
 	if in.SortOrder != nil {
 		item.SortOrder = *in.SortOrder
+	}
+	if in.ConcurrencyMode != nil {
+		item.ConcurrencyMode = normalizeConcurrencyMode(*in.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
+	}
+	if in.MaxConcurrency != nil {
+		item.MaxConcurrency = normalizeMaxConcurrency(*in.MaxConcurrency)
+	}
+	if in.AutoWorklog != nil {
+		b := *in.AutoWorklog
+		item.AutoWorklog = &b
 	}
 	if in.Persona != nil {
 		if err := writeFileAtomic(m.personaPath(item.Slug), []byte(*in.Persona), 0600); err != nil {
@@ -956,7 +1234,213 @@ func (m *AssistantManager) NewWindow(ctx context.Context, id string, archiveOld 
 	return created, &view, false, nil
 }
 
-// BuildPromptContext 实时读取磁盘上的 persona.md 与 memory.md 并生成带内容哈希的注入块。
+// AppendWorklog 在助理每轮实质任务完成后自动追加一条精炼结构化工作日志到 worklog.md，零额外模型开销，跨换窗自动留痕。
+func (m *AssistantManager) AppendWorklog(assistantID, sessionID, userText, answerText string, parallel bool) {
+	m.mu.RLock()
+	item, ok := m.findByIDOrSlugLocked(assistantID)
+	if !ok || !autoWorklogEnabled(item) {
+		m.mu.RUnlock()
+		return
+	}
+	id := item.ID
+	slug := item.Slug
+	wPath := m.worklogPath(slug)
+	m.mu.RUnlock()
+
+	qClean := strings.Join(strings.Fields(strings.TrimSpace(userText)), " ")
+	aClean := strings.Join(strings.Fields(strings.TrimSpace(answerText)), " ")
+	if aClean == "" {
+		return
+	}
+	// 跳过纯“沉淀记忆”整理指令本身和极短寒暄
+	if strings.Contains(qClean, "更新到你的长期记忆文件") && strings.Contains(qClean, "memory.md") {
+		return
+	}
+	if len([]rune(qClean)) < 4 && len([]rune(aClean)) < 16 {
+		return
+	}
+
+	tag := ""
+	if parallel {
+		tag = " `[并行]`"
+	}
+	stamp := time.Now().Format("2006-01-02 15:04")
+	entry := fmt.Sprintf("- **%s**%s 问：%s → 答：%s *(sid:%s)*\n",
+		stamp,
+		tag,
+		truncateRunes(qClean, 80),
+		truncateRunes(aClean, 220),
+		strings.TrimSpace(sessionID),
+	)
+
+	m.worklogMu.Lock()
+	defer m.worklogMu.Unlock()
+
+	existing, err := os.ReadFile(wPath)
+	var buf strings.Builder
+	if err != nil || len(bytesTrimSpace(existing)) == 0 {
+		buf.WriteString("# 自动工作日志\n\n")
+		buf.WriteString(entry)
+	} else {
+		buf.Write(existing)
+		if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(entry)
+	}
+	content := buf.String()
+	if len(content) > maxAssistantWorklogDisk {
+		// 保留标题 + 尾部最新记录
+		tail := content[len(content)-maxAssistantWorklogDisk+4096:]
+		if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
+			tail = tail[nl+1:]
+		}
+		content = "# 自动工作日志\n\n" + tail
+	}
+	if err := writeFileAtomic(wPath, []byte(content), 0600); err != nil {
+		log.Printf("[assistants] 写入自动工作日志失败 (%s): %v", slug, err)
+		return
+	}
+	m.publishChanged("worklog-updated", id)
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+// Search 跨该助理的 memory.md、worklog.md 以及当前和历次换窗保存的全部会话记录进行全文检索。
+func (m *AssistantManager) Search(idOrSlug, query string, limit int) ([]AssistantSearchHit, error) {
+	q := strings.TrimSpace(query)
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	m.mu.RLock()
+	item, ok := m.findByIDOrSlugLocked(idOrSlug)
+	if !ok {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("未找到专属助理: %s", idOrSlug)
+	}
+	id := item.ID
+	mPath := m.memoryPath(item.Slug)
+	wPath := m.worklogPath(item.Slug)
+	sessionIDs := make([]string, 0, 1+len(item.HistoryIDs))
+	if strings.TrimSpace(item.SessionID) != "" {
+		sessionIDs = append(sessionIDs, item.SessionID)
+	}
+	sessionIDs = append(sessionIDs, item.HistoryIDs...)
+	searcher := m.searcher
+	m.mu.RUnlock()
+
+	if q == "" {
+		return []AssistantSearchHit{}, nil
+	}
+	terms := strings.Fields(strings.ToLower(q))
+	var hits []AssistantSearchHit
+
+	scanMarkdown := func(source, path string, baseScore int) {
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 {
+			return
+		}
+		var ts int64
+		if st, err := os.Stat(path); err == nil {
+			ts = st.ModTime().UnixMilli()
+		}
+		lines := strings.Split(string(raw), "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := strings.TrimSpace(lines[i])
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			low := strings.ToLower(line)
+			okAll := true
+			for _, term := range terms {
+				if !strings.Contains(low, term) {
+					okAll = false
+					break
+				}
+			}
+			if !okAll {
+				continue
+			}
+			hits = append(hits, AssistantSearchHit{
+				Source:    source,
+				Snippet:   buildSearchSnippet(line, terms[0], 200),
+				Timestamp: ts,
+				Score:     baseScore,
+			})
+			if len(hits) >= limit {
+				break
+			}
+		}
+	}
+
+	scanMarkdown("memory", mPath, 100)
+	scanMarkdown("worklog", wPath, 80)
+
+	if searcher != nil {
+		sessHits := searcher.SearchAssistantMessages(id, sessionIDs, q, limit)
+		hits = append(hits, sessHits...)
+	}
+
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Score != hits[j].Score {
+			return hits[i].Score > hits[j].Score
+		}
+		return hits[i].Timestamp > hits[j].Timestamp
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits, nil
+}
+
+// GetWorkspace 汇总该助理关联的待办、通知、定时巡检任务与自动工作日志。
+func (m *AssistantManager) GetWorkspace(idOrSlug string) (*AssistantWorkspace, error) {
+	m.mu.RLock()
+	item, ok := m.findByIDOrSlugLocked(idOrSlug)
+	if !ok {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("未找到专属助理: %s", idOrSlug)
+	}
+	cp := cloneAssistant(item)
+	wPath := m.worklogPath(item.Slug)
+	todosMgr := m.todos
+	autoMgr := m.automations
+	m.mu.RUnlock()
+
+	sids := assistantSessionSet(cp)
+	ws := &AssistantWorkspace{
+		AssistantID: cp.ID,
+		Todos:       make([]TodoItem, 0),
+		Notices:     make([]TodoItem, 0),
+		Automations: make([]AutomationTask, 0),
+		Worklog:     readTailCapped(wPath, maxAssistantWorklogView),
+	}
+	if todosMgr != nil {
+		all, _ := todosMgr.List("", "", false)
+		for _, td := range all {
+			if !todoMatchesAssistant(td, cp, sids) {
+				continue
+			}
+			if td.Kind == "notice" {
+				ws.Notices = append(ws.Notices, td)
+			} else {
+				ws.Todos = append(ws.Todos, td)
+			}
+		}
+	}
+	if autoMgr != nil {
+		for _, au := range autoMgr.List() {
+			if au != nil && automationMatchesAssistant(*au, cp, sids) {
+				ws.Automations = append(ws.Automations, *au)
+			}
+		}
+	}
+	return ws, nil
+}
+
+// BuildPromptContext 实时读取磁盘上的 persona.md、memory.md 与近期 worklog.md，并生成带内容哈希的注入块。
 func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantPromptContext, bool) {
 	id := strings.TrimSpace(assistantID)
 	if id == "" {
@@ -969,15 +1453,19 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 		return AssistantPromptContext{}, false
 	}
 	name := item.Name
+	slug := item.Slug
 	role := item.Role
-	pPath := m.personaPath(item.Slug)
-	mPath := m.memoryPath(item.Slug)
+	concMode := normalizeConcurrencyMode(item.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
+	pPath := m.personaPath(slug)
+	mPath := m.memoryPath(slug)
+	wPath := m.worklogPath(slug)
 	m.mu.RUnlock()
 
 	personaText := readTrimmedCapped(pPath, maxAssistantFileBytes)
 	memoryText := readTrimmedCapped(mPath, maxAssistantFileBytes)
+	worklogBrief := readTailLinesCapped(wPath, 12, maxAssistantWorklogBrief)
 
-	sum := sha256.Sum256([]byte(name + "\x00" + role + "\x00" + personaText + "\x00" + memoryText))
+	sum := sha256.Sum256([]byte(name + "\x00" + role + "\x00" + concMode + "\x00" + personaText + "\x00" + memoryText + "\x00" + worklogBrief))
 	hash := hex.EncodeToString(sum[:8])
 
 	var b strings.Builder
@@ -994,9 +1482,16 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 	} else {
 		b.WriteString(fmt.Sprintf("<ASSISTANT_MEMORY path=%q>(当前为空，待沉淀)</ASSISTANT_MEMORY>\n", mPath))
 	}
-	b.WriteString(fmt.Sprintf("[记忆维护约定]: 上述专属助理记忆文件位于腾讯云服务器本地路径 %s。当用户要求「沉淀记忆」或本轮产出了值得长期保留的新结论、核心配置、决策或待跟进项时，请直接使用云端本机文件工具（read_file/edit_file/write_file，不要去 Mac/Win 节点找该路径）将精炼要点更新进该文件，保持结构清晰、条目简洁。\n", mPath))
+	if worklogBrief != "" {
+		b.WriteString(fmt.Sprintf("<ASSISTANT_RECENT_WORKLOG path=%q>\n%s\n</ASSISTANT_RECENT_WORKLOG>\n", wPath, worklogBrief))
+	}
+	b.WriteString(fmt.Sprintf("[助理协作与记忆铁律]:\n"+
+		"1. 主动并行拆解（多调子智能体）：当单条请求包含 ≥2 个独立子目标，或需要跨多文件/多服务器/多平台并行核验时，优先并行调用多个 `invoke_subagent` 同时推进再汇总结论（注意：代码仓库类修改不对同一文件并发写入；浏览器操作优先用 `new_page` 避开抢占当前标签页）。\n"+
+		"2. 主动自查历史档案（绝不推给用户去翻旧窗口）：用户问起“上次/之前做过的某件事、命令、参数、审批或结论”而当前上下文没有时，先在云端执行 `link-assistant search %s \"<关键词>\"` 或直接读取 `%s` 检索历次窗口与工作日志，找到后再直给结论。\n"+
+		"3. 长期记忆与事务闭环：上述专属助理记忆文件位于腾讯云服务器本地路径 %s（请直接使用云端本机文件工具 read_file/edit_file/write_file 读写，不要去 Mac/Win 节点找）；产出值得长期保留的新基线/决策时主动更新进去。跨天事项用 `link-todo` 记账，超 5 分钟长任务用 `link-auto` 挂后台巡检。\n",
+		slug, wPath, mPath))
 
-	brief := fmt.Sprintf("[专属助理身份]: 继续以「%s」身份与上文已注入的人设/长期记忆作答（记忆文件位于腾讯云本机 %s，有重要新结论或被要求沉淀记忆时直接更新该文件）。\n", name, mPath)
+	brief := fmt.Sprintf("[专属助理身份]: 继续以「%s」身份与上文人设/记忆作答（复杂多线调研优先并行调 `invoke_subagent`；需回查旧事用 `link-assistant search %s \"关键词\"`；重要新结论直接更新腾讯云 `%s`）。\n", name, slug, mPath)
 
 	return AssistantPromptContext{
 		ID:            id,
@@ -1005,6 +1500,46 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 		FullBlock:     b.String(),
 		BriefReminder: brief,
 	}, true
+}
+
+func readTailCapped(path string, maxBytes int) string {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	if len(data) <= maxBytes {
+		return strings.TrimSpace(string(data))
+	}
+	tail := string(data[len(data)-maxBytes:])
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
+		tail = tail[nl+1:]
+	}
+	return "[...较早记录已省略，完整内容位于磁盘 worklog.md]\n" + strings.TrimSpace(tail)
+}
+
+func readTailLinesCapped(path string, maxLines, maxBytes int) string {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	rawLines := strings.Split(string(data), "\n")
+	picked := make([]string, 0, maxLines)
+	size := 0
+	for i := len(rawLines) - 1; i >= 0 && len(picked) < maxLines; i-- {
+		line := strings.TrimSpace(rawLines[i])
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if size+len(line) > maxBytes && len(picked) > 0 {
+			break
+		}
+		picked = append(picked, line)
+		size += len(line) + 1
+	}
+	for l, r := 0, len(picked)-1; l < r; l, r = l+1, r-1 {
+		picked[l], picked[r] = picked[r], picked[l]
+	}
+	return strings.Join(picked, "\n")
 }
 
 func readTrimmedCapped(path string, maxBytes int) string {
@@ -1089,6 +1624,33 @@ func (m *AssistantManager) RegisterRoutes(mux *http.ServeMux, auth *AuthManager,
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("GET /hub/api/assistants/{id}/search", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+		hits, err := m.Search(id, q, limit)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"query": q,
+			"hits":  hits,
+		})
+	}))
+
+	mux.HandleFunc("GET /hub/api/assistants/{id}/workspace", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		ws, err := m.GetWorkspace(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"workspace": ws,
+		})
 	}))
 
 	mux.HandleFunc("POST /hub/api/assistants/{id}/open", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {

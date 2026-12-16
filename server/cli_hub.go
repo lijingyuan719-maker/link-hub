@@ -26,15 +26,33 @@ type CLIHub struct {
 	uploads      *TempUploadStore
 	assistants   *AssistantManager
 
-	mu          sync.Mutex
-	sessions    map[string]*cliSessionRecord
-	paths       map[string]string // sessionID -> .json 文件路径
-	cancels     map[string]context.CancelFunc
-	activeTurns map[string]*HubMessage
-	turnDone    map[string]chan struct{}
+	mu           sync.Mutex
+	sessions     map[string]*cliSessionRecord
+	paths        map[string]string // sessionID -> .json 文件路径
+	cancels      map[string]context.CancelFunc
+	activeTurns  map[string]*HubMessage
+	mainTurnMeta map[string]*HubActiveTask
+	turnDone     map[string]chan struct{}
+	subTurns     map[string]map[string]*activeSubTurn
+	queuedTurns  map[string][]*queuedPromptItem
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
+}
+
+type activeSubTurn struct {
+	meta   HubActiveTask
+	msg    *HubMessage
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+type queuedPromptItem struct {
+	id         string
+	text       string
+	images     []PromptImage
+	model      *ModelRef
+	enqueuedAt int64
 }
 
 type cliEngine interface {
@@ -54,8 +72,8 @@ type cliSessionRecord struct {
 	HubSession
 	AGYConversationID string `json:"agyConversationId,omitempty"`
 
-	Threads             map[string]engineThread `json:"engineThreads,omitempty"`
-	LastEngine          string                  `json:"lastEngine,omitempty"`
+	Threads                map[string]engineThread `json:"engineThreads,omitempty"`
+	LastEngine             string                  `json:"lastEngine,omitempty"`
 	InjectedAgentKey       string                  `json:"injectedAgentKey,omitempty"`
 	InjectedAgentTurns     int                     `json:"injectedAgentTurns,omitempty"`
 	InjectedSkillsKey      string                  `json:"injectedSkillsKey,omitempty"`
@@ -63,7 +81,8 @@ type cliSessionRecord struct {
 	InjectedAssistantKey   string                  `json:"injectedAssistantKey,omitempty"`
 	InjectedAssistantTurns int                     `json:"injectedAssistantTurns,omitempty"`
 	PendingForkContext     string                  `json:"pendingForkContext,omitempty"`
-	Messages            []HubMessage            `json:"messages"`
+	PendingParallelDigest  []string                `json:"pendingParallelDigest,omitempty"`
+	Messages               []HubMessage            `json:"messages"`
 }
 
 func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, nodes *NodeManager) *CLIHub {
@@ -76,7 +95,10 @@ func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, 
 		paths:        make(map[string]string),
 		cancels:      make(map[string]context.CancelFunc),
 		activeTurns:  make(map[string]*HubMessage),
+		mainTurnMeta: make(map[string]*HubActiveTask),
 		turnDone:     make(map[string]chan struct{}),
+		subTurns:     make(map[string]map[string]*activeSubTurn),
+		queuedTurns:  make(map[string][]*queuedPromptItem),
 		sseSubs:      make(map[chan []byte]struct{}),
 	}
 	_ = os.MkdirAll(a.chatsDir, 0700)
@@ -216,9 +238,13 @@ func isCriticalSSEEvent(evType string) bool {
 		"session.execution.succeeded",
 		"session.execution.failed",
 		"session.execution.interrupted",
+		"session.task.started",
+		"session.task.finished",
+		"session.queue.changed",
 		"session.list.changed",
 		"continuity.changed",
 		"automations.changed",
+		"assistants.changed",
 		"todos.changed":
 		return true
 	default:
@@ -261,6 +287,77 @@ func (a *CLIHub) publishSSE(evType string, data map[string]any) {
 	}
 }
 
+func (a *CLIHub) activeTasksLocked(id string) []HubActiveTask {
+	out := make([]HubActiveTask, 0, 1+len(a.subTurns[id]))
+	if meta := a.mainTurnMeta[id]; meta != nil {
+		out = append(out, *meta)
+	} else if live := a.activeTurns[id]; live != nil {
+		out = append(out, HubActiveTask{
+			TaskID:             "main",
+			AssistantMessageID: live.ID,
+			ReplyToID:          live.ReplyToID,
+			Label:              live.TaskLabel,
+			StartedAt:          live.CreatedAt,
+			Parallel:           false,
+		})
+	}
+	for _, st := range a.subTurns[id] {
+		if st != nil {
+			out = append(out, st.meta)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt != out[j].StartedAt {
+			return out[i].StartedAt < out[j].StartedAt
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	return out
+}
+
+func (a *CLIHub) queuedItemsLocked(id string) []HubQueuedPrompt {
+	q := a.queuedTurns[id]
+	if len(q) == 0 {
+		return nil
+	}
+	out := make([]HubQueuedPrompt, 0, len(q))
+	for _, item := range q {
+		if item == nil {
+			continue
+		}
+		preview := strings.Join(strings.Fields(strings.TrimSpace(item.text)), " ")
+		if preview == "" && len(item.images) > 0 {
+			preview = fmt.Sprintf("[%d 个附件]", len(item.images))
+		}
+		out = append(out, HubQueuedPrompt{
+			QueueID:    item.id,
+			Text:       item.text,
+			Preview:    truncateRunes(preview, 44),
+			EnqueuedAt: item.enqueuedAt,
+			ImageCount: len(item.images),
+		})
+	}
+	return out
+}
+
+func (a *CLIHub) earliestBusyStartedLocked(id string) int64 {
+	var earliest int64
+	for _, t := range a.activeTasksLocked(id) {
+		if t.StartedAt > 0 && (earliest == 0 || t.StartedAt < earliest) {
+			earliest = t.StartedAt
+		}
+	}
+	return earliest
+}
+
+func (a *CLIHub) totalActiveParallelLocked() int {
+	total := 0
+	for _, m := range a.subTurns {
+		total += len(m)
+	}
+	return total
+}
+
 // 只有真正完成的末条回复代表新结果；改名、移目录不会制造未读。
 func sessionSummary(rec *cliSessionRecord) HubSession {
 	hs := rec.HubSession
@@ -284,12 +381,38 @@ func sessionSummary(rec *cliSessionRecord) HubSession {
 	return hs
 }
 
+func (a *CLIHub) sessionSummaryLocked(rec *cliSessionRecord) HubSession {
+	hs := sessionSummary(rec)
+	activeTasks := a.activeTasksLocked(rec.ID)
+	queued := a.queuedItemsLocked(rec.ID)
+	if len(activeTasks) > 0 {
+		hs.ActiveTasks = activeTasks
+		hs.Busy = true
+		hs.Outcome = ""
+		hs.ResultID = ""
+		hs.ResultAt = 0
+		if earliest := a.earliestBusyStartedLocked(rec.ID); earliest > 0 {
+			hs.BusyStartedAt = earliest
+		}
+	} else {
+		hs.ActiveTasks = nil
+	}
+	if len(queued) > 0 {
+		hs.QueuedCount = len(queued)
+		hs.QueuedItems = queued
+	} else {
+		hs.QueuedCount = 0
+		hs.QueuedItems = nil
+	}
+	return hs
+}
+
 func (a *CLIHub) ListSessions(ctx context.Context) ([]HubSession, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	out := make([]HubSession, 0, len(a.sessions))
 	for _, rec := range a.sessions {
-		out = append(out, sessionSummary(rec))
+		out = append(out, a.sessionSummaryLocked(rec))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].UpdatedAt > out[j].UpdatedAt
@@ -319,7 +442,7 @@ func (a *CLIHub) GetSessionInfo(id string) (HubSession, int, bool) {
 	if !ok {
 		return HubSession{}, 0, false
 	}
-	return sessionSummary(rec), len(rec.Messages), true
+	return a.sessionSummaryLocked(rec), len(rec.Messages), true
 }
 
 func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool, assistantID string) (*HubSession, error) {
@@ -406,7 +529,7 @@ func (a *CLIHub) GetSession(ctx context.Context, id string) (*HubSession, error)
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
 	}
-	hs := sessionSummary(rec)
+	hs := a.sessionSummaryLocked(rec)
 	return &hs, nil
 }
 
@@ -456,9 +579,17 @@ func (a *CLIHub) SetSessionArchived(ctx context.Context, id string, archived boo
 		a.mu.Unlock()
 		return fmt.Errorf("会话不存在: %s", id)
 	}
-	var cancelFn context.CancelFunc
+	var cancelFns []context.CancelFunc
 	if archived {
-		cancelFn = a.cancels[id]
+		if fn := a.cancels[id]; fn != nil {
+			cancelFns = append(cancelFns, fn)
+		}
+		for _, st := range a.subTurns[id] {
+			if st != nil && st.cancel != nil {
+				cancelFns = append(cancelFns, st.cancel)
+			}
+		}
+		delete(a.queuedTurns, id)
 		rec.Busy = false
 		rec.BusyStartedAt = 0
 		rec.Archived = true
@@ -469,8 +600,8 @@ func (a *CLIHub) SetSessionArchived(ctx context.Context, id string, archived boo
 	}
 	err := a.saveLocked(rec)
 	a.mu.Unlock()
-	if cancelFn != nil {
-		cancelFn()
+	for _, fn := range cancelFns {
+		fn()
 	}
 	if archived {
 		a.discard(id)
@@ -487,11 +618,20 @@ func (a *CLIHub) SetSessionArchived(ctx context.Context, id string, archived boo
 
 func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 	a.mu.Lock()
+	var cancelFns []context.CancelFunc
 	if cancel, ok := a.cancels[id]; ok {
-		cancel()
+		cancelFns = append(cancelFns, cancel)
 		delete(a.cancels, id)
 	}
+	for _, st := range a.subTurns[id] {
+		if st != nil && st.cancel != nil {
+			cancelFns = append(cancelFns, st.cancel)
+		}
+	}
+	delete(a.subTurns, id)
+	delete(a.queuedTurns, id)
 	delete(a.activeTurns, id)
+	delete(a.mainTurnMeta, id)
 	if prev, ok := a.paths[id]; ok {
 		_ = os.Remove(prev)
 		a.pruneEmptyDirs(filepath.Dir(prev))
@@ -499,6 +639,9 @@ func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 	}
 	delete(a.sessions, id)
 	a.mu.Unlock()
+	for _, fn := range cancelFns {
+		fn()
+	}
 	a.discard(id)
 	a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "deleted"})
 	return nil
@@ -525,9 +668,24 @@ func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, erro
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
 	}
-	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+1)
-	copy(out, rec.Messages)
+	var liveList []*HubMessage
 	if live, ok := a.activeTurns[id]; ok && live != nil {
+		liveList = append(liveList, live)
+	}
+	for _, st := range a.subTurns[id] {
+		if st != nil && st.msg != nil {
+			liveList = append(liveList, st.msg)
+		}
+	}
+	sort.Slice(liveList, func(i, j int) bool {
+		if liveList[i].CreatedAt != liveList[j].CreatedAt {
+			return liveList[i].CreatedAt < liveList[j].CreatedAt
+		}
+		return liveList[i].ID < liveList[j].ID
+	})
+	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+len(liveList))
+	copy(out, rec.Messages)
+	for _, live := range liveList {
 		out = append(out, cloneHubMessage(live))
 	}
 	return out, nil
@@ -786,17 +944,33 @@ func (a *CLIHub) BusySessions() []BusySessionInfo {
 		}
 		_, hasActive := a.activeTurns[id]
 		_, hasCancel := a.cancels[id]
-		if rec.Busy || hasActive || hasCancel {
+		hasSubs := len(a.subTurns[id]) > 0
+		hasQueue := len(a.queuedTurns[id]) > 0
+		if rec.Busy || hasActive || hasCancel || hasSubs || hasQueue {
 			seen[id] = struct{}{}
+			startedAt := rec.BusyStartedAt
+			if earliest := a.earliestBusyStartedLocked(id); earliest > 0 && (startedAt == 0 || earliest < startedAt) {
+				startedAt = earliest
+			}
 			out = append(out, BusySessionInfo{
 				ID:            rec.ID,
 				Title:         rec.Title,
 				NodeID:        rec.NodeID,
-				BusyStartedAt: rec.BusyStartedAt,
+				BusyStartedAt: startedAt,
 			})
 		}
 	}
 	for id := range a.activeTurns {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, BusySessionInfo{ID: id})
+	}
+	for id, subs := range a.subTurns {
+		if len(subs) == 0 {
+			continue
+		}
 		if _, ok := seen[id]; ok {
 			continue
 		}
@@ -816,28 +990,46 @@ func (a *CLIHub) FlushActiveTurnsOnShutdown() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now().UnixMilli()
-	for sid, live := range a.activeTurns {
+	affected := make(map[string]struct{})
+	for sid := range a.activeTurns {
+		affected[sid] = struct{}{}
+	}
+	for sid, subs := range a.subTurns {
+		if len(subs) > 0 {
+			affected[sid] = struct{}{}
+		}
+	}
+	for sid := range affected {
 		rec, ok := a.sessions[sid]
 		if !ok {
 			delete(a.activeTurns, sid)
+			delete(a.mainTurnMeta, sid)
+			delete(a.subTurns, sid)
 			continue
 		}
-		if live != nil && len(live.Parts) > 0 {
+		flushMsg := func(live *HubMessage) {
+			if live == nil || len(live.Parts) == 0 {
+				return
+			}
 			cp := cloneHubMessage(live)
 			for i := range cp.Parts {
 				if cp.Parts[i].Type == "tool" && cp.Parts[i].Status == "running" {
 					cp.Parts[i].Status = "error"
 				}
 			}
-			exists := false
 			for _, existing := range rec.Messages {
 				if existing.ID == cp.ID {
-					exists = true
-					break
+					return
 				}
 			}
-			if !exists {
-				rec.Messages = append(rec.Messages, cp)
+			rec.Messages = append(rec.Messages, cp)
+		}
+		if live := a.activeTurns[sid]; live != nil {
+			flushMsg(live)
+		}
+		for _, st := range a.subTurns[sid] {
+			if st != nil {
+				flushMsg(st.msg)
 			}
 		}
 		rec.Messages = append(rec.Messages, HubMessage{
@@ -850,8 +1042,140 @@ func (a *CLIHub) FlushActiveTurnsOnShutdown() {
 		rec.Busy = false
 		rec.BusyStartedAt = 0
 		delete(a.activeTurns, sid)
+		delete(a.mainTurnMeta, sid)
+		delete(a.subTurns, sid)
+		delete(a.queuedTurns, sid)
 		_ = a.saveLocked(rec)
 	}
+}
+
+// SearchAssistantMessages 在指定助理的所有主/历史会话消息中按关键词检索命中片段，供前端检索与 AI 自查使用。
+func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []string, query string, limit int) []AssistantSearchHit {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	terms := strings.Fields(strings.ToLower(q))
+	if len(terms) == 0 {
+		return nil
+	}
+	idSet := make(map[string]struct{}, len(extraSessionIDs))
+	for _, sid := range extraSessionIDs {
+		sid = strings.TrimSpace(sid)
+		if sid != "" {
+			idSet[sid] = struct{}{}
+		}
+	}
+
+	a.mu.Lock()
+	var targets []*cliSessionRecord
+	for _, rec := range a.sessions {
+		if rec == nil {
+			continue
+		}
+		if assistantID != "" && rec.AssistantID == assistantID {
+			targets = append(targets, rec)
+			continue
+		}
+		if _, ok := idSet[rec.ID]; ok {
+			targets = append(targets, rec)
+		}
+	}
+	var hits []AssistantSearchHit
+	for _, rec := range targets {
+		for _, m := range rec.Messages {
+			if m.Role != "user" && m.Role != "assistant" {
+				continue
+			}
+			body := extractMessagePlainText(m)
+			if body == "" {
+				continue
+			}
+			lower := strings.ToLower(body)
+			score := 0
+			matchedAll := true
+			firstPos := -1
+			for _, term := range terms {
+				idx := strings.Index(lower, term)
+				if idx < 0 {
+					matchedAll = false
+					break
+				}
+				if firstPos < 0 || idx < firstPos {
+					firstPos = idx
+				}
+				score += 10
+				if strings.Count(lower, term) > 1 {
+					score += 3
+				}
+			}
+			if !matchedAll {
+				continue
+			}
+			snippet := buildSearchSnippet(body, terms[0], 180)
+			hits = append(hits, AssistantSearchHit{
+				Source:       "session",
+				SessionID:    rec.ID,
+				SessionTitle: rec.Title,
+				Archived:     rec.Archived,
+				MessageID:    m.ID,
+				Role:         m.Role,
+				Snippet:      snippet,
+				Timestamp:    m.CreatedAt,
+				Score:        score,
+			})
+		}
+	}
+	a.mu.Unlock()
+
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Timestamp != hits[j].Timestamp {
+			return hits[i].Timestamp > hits[j].Timestamp
+		}
+		return hits[i].Score > hits[j].Score
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits
+}
+
+func buildSearchSnippet(text, firstTerm string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(strings.TrimSpace(text)), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxRunes {
+		return clean
+	}
+	lowerClean := strings.ToLower(clean)
+	byteIdx := strings.Index(lowerClean, strings.ToLower(firstTerm))
+	if byteIdx < 0 {
+		return string(runes[:maxRunes]) + "…"
+	}
+	runePos := len([]rune(clean[:byteIdx]))
+	start := runePos - maxRunes/3
+	if start < 0 {
+		start = 0
+	}
+	end := start + maxRunes
+	if end > len(runes) {
+		end = len(runes)
+		start = end - maxRunes
+		if start < 0 {
+			start = 0
+		}
+	}
+	prefix := ""
+	suffix := ""
+	if start > 0 {
+		prefix = "…"
+	}
+	if end < len(runes) {
+		suffix = "…"
+	}
+	return prefix + string(runes[start:end]) + suffix
 }
 
 // SubscribeEvents 订阅当前大脑适配器的实时事件流

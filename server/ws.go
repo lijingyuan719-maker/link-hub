@@ -291,6 +291,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 									"sessionID":      req.SessionID,
 									"busy":           sess.Busy,
 									"busyStartedAt":  busyStarted,
+									"activeTasks":    sess.ActiveTasks,
+									"queuedItems":    sess.QueuedItems,
 									"messageCount":   len(msgs),
 									"lastMessageID":  lastID,
 									"lastContentSig": lastSig,
@@ -314,13 +316,15 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 								stale := (req.MessageCount != nil && *req.MessageCount != msgCount) ||
 									(req.LastMessageID != "" && req.LastMessageID != lastID) ||
 									(req.LastContentSig != nil && *req.LastContentSig != lastSig)
-								if !sess.Busy && !stale {
+								if !sess.Busy && !stale && len(sess.QueuedItems) == 0 {
 									st, _ := json.Marshal(map[string]any{
 										"type": "session.status",
 										"data": map[string]any{
 											"sessionID":      req.SessionID,
 											"busy":           false,
 											"busyStartedAt":  0,
+											"activeTasks":    sess.ActiveTasks,
+											"queuedItems":    sess.QueuedItems,
 											"messageCount":   msgCount,
 											"lastMessageID":  lastID,
 											"lastContentSig": lastSig,
@@ -342,6 +346,8 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request, brain AgentAdapter,
 											"sessionID":      req.SessionID,
 											"busy":           sess.Busy,
 											"busyStartedAt":  busyStarted,
+											"activeTasks":    sess.ActiveTasks,
+											"queuedItems":    sess.QueuedItems,
 											"partial":        true,
 											"total":          msgCount,
 											"lastMessageID":  lastID,

@@ -230,6 +230,7 @@
 
         <!-- 底部双层精致输入卡 -->
         <div id="mobile-context-slot" class="mobile-context-slot mobile-only"></div>
+        <div id="concurrent-task-bar" class="concurrent-task-bar hidden"></div>
         <div id="attachment-bar" class="attachment-bar hidden"></div>
         <div class="composer-box">
           <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入任务或问题..."></textarea>
@@ -278,6 +279,7 @@
               </div>
             </div>
             <div class="composer-actions">
+              <button id="busy-mode-btn" class="busy-mode-btn hidden" type="button" title="切换忙时发送方式（并行子任务 / 顺序排队）"></button>
               <button id="stop-btn" class="stop-btn hidden" type="button" title="停止当前生成" aria-label="停止当前生成">
                 <svg class="icon-svg" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
               </button>

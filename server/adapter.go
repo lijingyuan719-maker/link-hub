@@ -7,30 +7,52 @@ import (
 
 // HubSession 表示前端展示的统一会话，CLI 的原生线程与这一层的 ID 分开维护。
 type HubSession struct {
-	ID             string         `json:"id"`
-	Title          string         `json:"title"`
-	CreatedAt      int64          `json:"createdAt"`
-	UpdatedAt      int64          `json:"updatedAt"`
-	Busy           bool           `json:"busy"`
-	BusyStartedAt  int64          `json:"busyStartedAt,omitempty"`
-	Archived       bool           `json:"archived,omitempty"`
-	ArchivedAt     int64          `json:"archivedAt,omitempty"`
-	Hidden          bool           `json:"hidden,omitempty"`          // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
-	OriginSessionID string         `json:"originSessionId,omitempty"` // 后台/自动化子会话对应的派发主会话 ID（任务删后仍可回溯）
-	AssistantID     string         `json:"assistantId,omitempty"`     // 专属助理 ID（绑定某位常驻 AI 助理的人设与记忆）
-	ForkedFrom      string         `json:"forkedFrom,omitempty"`
-	Outcome        string         `json:"outcome,omitempty"`
-	ResultID       string         `json:"resultId,omitempty"`
-	ResultAt       int64          `json:"resultAt,omitempty"`
-	UnreadResult   bool           `json:"unreadResult,omitempty"`
-	OpenedAt       int64          `json:"openedAt,omitempty"`
-	OpenedFrom     string         `json:"openedFrom,omitempty"`
-	NodeID         string         `json:"nodeId"`
-	ProjectDir     string         `json:"projectDir"`
-	HomeNodeID     string         `json:"homeNodeId,omitempty"`     // 左侧目录树固定归属机器（切换工作机器时保持不变）
-	HomeProjectDir string         `json:"homeProjectDir,omitempty"` // 左侧目录树固定归属项目目录（切换工作目录时保持不变）
-	Model          *ModelRef      `json:"model,omitempty"`
-	Metadata       map[string]any `json:"metadata,omitempty"`
+	ID              string            `json:"id"`
+	Title           string            `json:"title"`
+	CreatedAt       int64             `json:"createdAt"`
+	UpdatedAt       int64             `json:"updatedAt"`
+	Busy            bool              `json:"busy"`
+	BusyStartedAt   int64             `json:"busyStartedAt,omitempty"`
+	Archived        bool              `json:"archived,omitempty"`
+	ArchivedAt      int64             `json:"archivedAt,omitempty"`
+	Hidden          bool              `json:"hidden,omitempty"`          // 后台/自动化内部子会话，默认不在用户左侧会话栏展示
+	OriginSessionID string            `json:"originSessionId,omitempty"` // 后台/自动化子会话对应的派发主会话 ID（任务删后仍可回溯）
+	AssistantID     string            `json:"assistantId,omitempty"`     // 专属助理 ID（绑定某位常驻 AI 助理的人设与记忆）
+	ForkedFrom      string            `json:"forkedFrom,omitempty"`
+	Outcome         string            `json:"outcome,omitempty"`
+	ResultID        string            `json:"resultId,omitempty"`
+	ResultAt        int64             `json:"resultAt,omitempty"`
+	UnreadResult    bool              `json:"unreadResult,omitempty"`
+	OpenedAt        int64             `json:"openedAt,omitempty"`
+	OpenedFrom      string            `json:"openedFrom,omitempty"`
+	NodeID          string            `json:"nodeId"`
+	ProjectDir      string            `json:"projectDir"`
+	HomeNodeID      string            `json:"homeNodeId,omitempty"`     // 左侧目录树固定归属机器（切换工作机器时保持不变）
+	HomeProjectDir  string            `json:"homeProjectDir,omitempty"` // 左侧目录树固定归属项目目录（切换工作目录时保持不变）
+	Model           *ModelRef         `json:"model,omitempty"`
+	ActiveTasks     []HubActiveTask   `json:"activeTasks,omitempty"` // 当前正在执行中的主线与并行子任务列表
+	QueuedCount     int               `json:"queuedCount,omitempty"` // 当前排队待执行的指令条数
+	QueuedItems     []HubQueuedPrompt `json:"queuedItems,omitempty"` // 排队中的指令摘要列表
+	Metadata        map[string]any    `json:"metadata,omitempty"`
+}
+
+// HubActiveTask 表示会话中当前正在运行的主线任务或并行子任务
+type HubActiveTask struct {
+	TaskID             string `json:"taskId"`
+	AssistantMessageID string `json:"assistantMessageId"`
+	ReplyToID          string `json:"replyToId,omitempty"`
+	Label              string `json:"label,omitempty"`
+	StartedAt          int64  `json:"startedAt"`
+	Parallel           bool   `json:"parallel,omitempty"`
+}
+
+// HubQueuedPrompt 表示会话忙时排队等待顺序执行的待发指令摘要
+type HubQueuedPrompt struct {
+	QueueID    string `json:"queueId"`
+	Text       string `json:"text"`
+	Preview    string `json:"preview,omitempty"`
+	EnqueuedAt int64  `json:"enqueuedAt"`
+	ImageCount int    `json:"imageCount,omitempty"`
 }
 
 // ModelRef 表示模型标识
@@ -54,12 +76,16 @@ type HubPart struct {
 
 // HubMessage 表示统一消息条目
 type HubMessage struct {
-	ID        string    `json:"id"`
-	Role      string    `json:"role"` // user | assistant | error
-	CreatedAt int64     `json:"createdAt"`
-	Model     *ModelRef `json:"model,omitempty"`
-	Text      string    `json:"text,omitempty"`
-	Parts     []HubPart `json:"parts,omitempty"`
+	ID           string    `json:"id"`
+	Role         string    `json:"role"` // user | assistant | error
+	CreatedAt    int64     `json:"createdAt"`
+	Model        *ModelRef `json:"model,omitempty"`
+	Text         string    `json:"text,omitempty"`
+	Parts        []HubPart `json:"parts,omitempty"`
+	ReplyToID    string    `json:"replyToId,omitempty"`    // 指向所回复的用户消息 ID（并发乱序回复溯源）
+	ReplyPreview string    `json:"replyPreview,omitempty"` // 所回复用户消息的精简摘要
+	TaskID       string    `json:"taskId,omitempty"`       // 并行子任务 ID（主线对话为空）
+	TaskLabel    string    `json:"taskLabel,omitempty"`    // 并行子任务简短标签
 }
 
 // HubModel 表示可供用户选择的模型

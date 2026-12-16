@@ -309,3 +309,186 @@ echo '{"method":"turn/completed","params":{"threadId":"thread-a","turn":{"id":"T
 		})
 	}
 }
+
+type keyedRun struct {
+	turn   *cliTurn
+	result chan cliResult
+}
+
+type keyedEngine struct {
+	started chan keyedRun
+}
+
+func newKeyedEngine() *keyedEngine {
+	return &keyedEngine{started: make(chan keyedRun, 16)}
+}
+func (*keyedEngine) ListModels(context.Context) ([]HubModel, error)           { return nil, nil }
+func (*keyedEngine) discard(string)                                           {}
+func (*keyedEngine) warm(string, *ModelRef) bool                              { return false }
+func (*keyedEngine) title(context.Context, string, *ModelRef) (string, error) { return "测试", nil }
+func (k *keyedEngine) run(ctx context.Context, turn *cliTurn) cliResult {
+	ch := make(chan cliResult, 1)
+	k.started <- keyedRun{turn: turn, result: ch}
+	select {
+	case res := <-ch:
+		return res
+	case <-ctx.Done():
+		return cliResult{err: ctx.Err()}
+	}
+}
+
+func TestParallelSubtaskAndDigestHandoff(t *testing.T) {
+	root := t.TempDir()
+	eng := newKeyedEngine()
+	hub := testHub(t, root, eng, eng)
+	mgr, err := NewAssistantManager(filepath.Join(root, "hub-assistants.json"), filepath.Join(root, "assistants"), hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.SetAssistants(mgr)
+
+	ctx := context.Background()
+	// ast_office 默认并发模式为 parallel
+	sess, _, err := mgr.OpenSession(ctx, "ast_office")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 启动主线任务 A
+	recA, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "查一下今天 Teams 未读", dispatchMode: "auto"})
+	if err != nil || recA.mode != "main" {
+		t.Fatalf("主线派发异常: rec=%+v err=%v", recA, err)
+	}
+	runA := <-eng.started
+
+	// 2. A 未完成时再发任务 B，应自动裂变为并行子任务（不打断 A，也不排队等待）
+	recB, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "顺便查下飞书还剩几个席位", dispatchMode: "auto"})
+	if err != nil || recB.mode != "parallel" || recB.taskID == "" {
+		t.Fatalf("忙时并行派发失败: rec=%+v err=%v", recB, err)
+	}
+	runB := <-eng.started
+	if !runB.turn.ephemeral || runB.turn.workerKey == "" || runB.turn.threadID != "" {
+		t.Fatalf("并行子任务应使用独立临时 worker: %+v", runB.turn)
+	}
+
+	info, _ := hub.GetSession(ctx, sess.ID)
+	if !info.Busy || len(info.ActiveTasks) != 2 {
+		t.Fatalf("应同时存在 2 个活跃任务: %+v", info)
+	}
+
+	// 3. 任务 B 先于任务 A 完成，结果带 ReplyToID 回流，且会话保持 Busy（A 仍在跑）
+	runB.result <- cliResult{parts: []HubPart{{Type: "text", Text: "飞书增补包还剩 4 席"}}}
+	if err := waitForTurn(t, recB); err != nil {
+		t.Fatalf("并行子任务 B 失败: %v", err)
+	}
+	infoAfterB, _ := hub.GetSession(ctx, sess.ID)
+	if !infoAfterB.Busy || len(infoAfterB.ActiveTasks) != 1 || infoAfterB.ActiveTasks[0].TaskID != "main" {
+		t.Fatalf("B 完成后主线 A 应仍保持活跃: %+v", infoAfterB)
+	}
+
+	// 4. 任务 A 随后完成
+	runA.result <- cliResult{threadID: "t_main_1", parts: []HubPart{{Type: "text", Text: "Teams 有 2 条未读"}}}
+	if err := waitForTurn(t, recA); err != nil {
+		t.Fatalf("主线任务 A 失败: %v", err)
+	}
+	infoIdle, _ := hub.GetSession(ctx, sess.ID)
+	if infoIdle.Busy || len(infoIdle.ActiveTasks) != 0 {
+		t.Fatalf("全部完成后应回归空闲: %+v", infoIdle)
+	}
+
+	// 验证 B 的回复带引用溯源字段
+	msgs, _ := hub.GetMessages(ctx, sess.ID)
+	foundB := false
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.TaskID == recB.taskID {
+			foundB = true
+			if m.ReplyToID != recB.userMessageID || !strings.Contains(m.ReplyPreview, "飞书") {
+				t.Fatalf("并行子任务回复缺少原问题引用溯源: %+v", m)
+			}
+		}
+	}
+	if !foundB {
+		t.Fatalf("未在主时间线中找到并行子任务回复: %+v", msgs)
+	}
+
+	// 5. 下一轮主线追问 C 应自动注入 B 的并行结论摘要，确保上下文不断层
+	recC, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "把徐江平加进刚才那 4 个席位", dispatchMode: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runC := <-eng.started
+	if !strings.Contains(runC.turn.prompt, "飞书增补包还剩 4 席") {
+		t.Fatalf("下一轮主线未自动收到期间并行子任务结论汇总:\n%s", runC.turn.prompt)
+	}
+	runC.result <- cliResult{threadID: "t_main_1", parts: []HubPart{{Type: "text", Text: "好的已准备邀请"}}}
+	if err := waitForTurn(t, recC); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSingleTaskCancelAndQueueDrain(t *testing.T) {
+	root := t.TempDir()
+	eng := newKeyedEngine()
+	hub := testHub(t, root, eng, eng)
+	mgr, err := NewAssistantManager(filepath.Join(root, "hub-assistants.json"), filepath.Join(root, "assistants"), hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub.SetAssistants(mgr)
+	ctx := context.Background()
+
+	// ast_link_dev 默认并发模式为 queue（适合同一代码仓库防冲突）
+	sess, _, err := mgr.OpenSession(ctx, "ast_link_dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec1, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "修改服务端接口", dispatchMode: "auto"})
+	if err != nil || rec1.mode != "main" {
+		t.Fatalf("第一轮启动失败: rec=%+v err=%v", rec1, err)
+	}
+	run1 := <-eng.started
+
+	// 忙时再发一条消息，代码开发助理默认自动进入排队而不打断第一轮
+	recQ, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "顺便补充单测", dispatchMode: "auto"})
+	if err != nil || recQ.mode != "queued" || recQ.queueID == "" {
+		t.Fatalf("queue 模式下忙时应自动排队: rec=%+v err=%v", recQ, err)
+	}
+	// 同时测试显式并行派发 + 单任务独立中止（不影响主线）
+	recSub, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "查一下线上内存", dispatchMode: "parallel"})
+	if err != nil || recSub.mode != "parallel" {
+		t.Fatalf("显式并行失败: rec=%+v err=%v", recSub, err)
+	}
+	<-eng.started
+	if err := hub.CancelTask(ctx, sess.ID, recSub.taskID); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(waitForTurn(t, recSub), context.Canceled) {
+		t.Fatal("单独中止并行子任务应返回 Canceled")
+	}
+
+	// 主线完成后，排队中的第二条指令应自动出队启动
+	run1.result <- cliResult{threadID: "dev1", parts: []HubPart{{Type: "text", Text: "接口改完了"}}}
+	if err := waitForTurn(t, rec1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case run2 := <-eng.started:
+		if !strings.Contains(run2.turn.prompt, "顺便补充单测") {
+			t.Fatalf("排队项内容不匹配: %s", run2.turn.prompt)
+		}
+		run2.result <- cliResult{threadID: "dev1", parts: []HubPart{{Type: "text", Text: "单测已补齐"}}}
+	case <-time.After(3 * time.Second):
+		t.Fatal("主线结束后排队项未自动出队执行")
+	}
+
+	// 等待状态完全空闲
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		info, _ := hub.GetSession(ctx, sess.ID)
+		if !info.Busy && info.QueuedCount == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("队列执行完毕后会话未回归空闲")
+}

@@ -35,7 +35,11 @@
     busyWatch: new Map(), // 「运行」视图追踪表：运行中及刚结束的会话均保留在此，避免结束后突然消失
     activeAutomationBySession: new Map(), // 按会话记录当前启用中的云端自动化任务（用于侧边栏实时时钟标记）
     assistantPrimarySessionIds: new Set(), // 置顶于「我的助理」区域的常驻主会话 ID（避免与下方项目树重复）
+    assistantPolicyBySession: new Map(), // 按会话缓存助理并发策略（concurrencyMode / maxConcurrency）
     streaming: false,
+    activeTasks: [], // 当前会话正在执行中的主线与并行子任务
+    queuedItems: [], // 当前会话排队等待的待发指令
+    busySendOverride: "", // 忙时发送临时覆盖：""(跟随默认) | "parallel" | "queue"
     sendingSessions: new Set(),
     get sending() { return this.sendingSessions.has(this.currentSessionId); },
     streamStartedAt: 0,
@@ -555,6 +559,14 @@
     if (state.livePhase) {
       wrap.querySelectorAll(".msg-row.assistant:last-child .pending-phase-text").forEach((el) => {
         el.textContent = state.livePhase;
+      });
+    }
+    const ctb = $("concurrent-task-bar");
+    if (ctb && !ctb.classList.contains("hidden")) {
+      const now = Date.now();
+      ctb.querySelectorAll(".ctb-timer[data-started-at]").forEach((el) => {
+        const ts = Number(el.dataset.startedAt || 0);
+        if (ts > 0) el.textContent = formatDurationSec(Math.max(0, now - ts));
       });
     }
   }
@@ -2438,6 +2450,20 @@
     if (rawName === "enter_plan_mode") {
       return { verb: "进入规划模式", target: "", dim: true };
     }
+    if (rawName === "invoke_subagent" && inp && typeof inp === "object") {
+      const role = String(inp.Role || inp.TypeName || "子智能体").trim();
+      const brief = String(inp.Prompt || "").replace(/\s+/g, " ").trim().slice(0, 76);
+      return { verb: `🤖 子智能体 · ${role}`, target: brief, dim: false, subagent: true };
+    }
+    if (rawName === "define_subagent" && inp && typeof inp === "object") {
+      return { verb: "🤖 定义子智能体", target: String(inp.Name || inp.Description || "").slice(0, 64), dim: true, subagent: true };
+    }
+    if (rawName === "send_message" && inp && typeof inp === "object") {
+      return { verb: "💬 协同子智能体", target: String(inp.Message || "").replace(/\s+/g, " ").slice(0, 72), dim: false, subagent: true };
+    }
+    if (rawName === "manage_subagents" && inp && typeof inp === "object") {
+      return { verb: "🤖 管理子智能体", target: String(inp.Action || ""), dim: true, subagent: true };
+    }
     if (rawName === "call_mcp_tool" && inp && typeof inp === "object") {
       const srv = MCP_SERVER_LABELS[inp.ServerName] || inp.ServerName || "远程工具";
       const tn = inp.ToolName || "调用";
@@ -2592,7 +2618,7 @@
         }
       }
       return `
-        <div class="work-step ${info.dim ? "dim" : ""}">
+        <div class="work-step ${info.dim ? "dim" : ""} ${info.subagent ? "is-subagent" : ""}">
           <div class="work-step-row" data-toggle-step="${esc(stepKey)}" data-tool-id="${esc(p.toolId || "")}" data-omitted="${p.detailOmitted ? "1" : ""}">
             <span class="work-step-icon ${stCls}">${stIcon}</span>
             <span class="work-step-verb">${esc(info.verb)}</span>
@@ -2639,8 +2665,23 @@
   function buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx = -1, lastAssistantIdx = -1) {
     const parts = m.parts || [];
     const msgId = m.id || `msg-${mIdx}`;
+    const matchedLiveTask = Array.isArray(state.activeTasks)
+      ? state.activeTasks.find((t) => t && t.assistantMessageId === msgId)
+      : null;
     const activeTurnMatch = lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1);
-    const isLiveTurn = (state.streaming || Boolean(m.pending)) && activeTurnMatch;
+    const isLiveTurn = Boolean(matchedLiveTask) || Boolean(m.pending) ||
+      (state.streaming && (!state.activeTasks || state.activeTasks.length === 0) && activeTurnMatch);
+
+    // 并发子任务或乱序回流回复：顶部呈现轻量引用条（点击直达原提问气泡），绝不串台
+    const prevMsg = mIdx > 0 ? state.messages[mIdx - 1] : null;
+    const isOutOfOrderReply = Boolean(m.replyToId && (!prevMsg || prevMsg.role !== "user" || prevMsg.id !== m.replyToId));
+    const showQuoteBar = Boolean((m.taskId || isOutOfOrderReply) && (m.replyPreview || m.taskLabel));
+    const quoteBarHtml = showQuoteBar
+      ? `<button type="button" class="reply-quote-bar" ${m.replyToId ? `data-jump-msg-id="${esc(m.replyToId)}"` : ""} title="定位到对应的原消息">
+          <span class="reply-quote-text">↩ 回复：${esc(m.replyPreview || m.taskLabel)}</span>
+          ${m.taskId ? `<span class="reply-parallel-tag">⚡ 并行</span>` : ""}
+        </button>`
+      : "";
 
     // 提取本轮结构化执行节点快照（取最新一次有效 update_steps/update_plan）与已提交的执行方案卡
     let latestStepsSnap = null;
@@ -2741,8 +2782,9 @@
       ? buildTailLiveIndicatorHtml(state.livePhase || "正在继续思考与执行…")
       : "";
 
-    const pendingPhase = state.livePhase || "云端正在运行中，等待回复…";
-    const body = (planCardsHtml + stepsCardHtml + timelineHtml + passiveMediaHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
+    const pendingPhase = m.taskId ? "并行子代理正在执行…" : (state.livePhase || "云端正在运行中，等待回复…");
+    const coreBody = (planCardsHtml + stepsCardHtml + timelineHtml + passiveMediaHtml + tailLiveHtml) || (isLiveTurn ? buildPendingPlaceholderHtml(pendingPhase) : "");
+    const body = quoteBarHtml + coreBody;
 
     let actionsHtml = "";
     if (!isLiveTurn && textBlocks.length > 0) {
@@ -2806,25 +2848,39 @@
     const wrap = $("messages-wrap");
     if (!wrap || !state.currentSessionId || !state.messages.length) return false;
     const totalMsgs = state.messages.length;
-    const mIdx = totalMsgs - 1;
+    let mIdx = -1;
+    for (let i = totalMsgs - 1; i >= 0; i--) {
+      const cand = state.messages[i];
+      if (cand && cand.role === "assistant" && (cand.id || `msg-${i}`) === msgId) {
+        mIdx = i;
+        break;
+      }
+    }
+    if (mIdx < 0) return false;
     const m = state.messages[mIdx];
-    if (!m || m.role !== "assistant" || (m.id || `msg-${mIdx}`) !== msgId) return false;
 
-    const rows = wrap.querySelectorAll(".msg-row.assistant");
-    const lastRow = rows[rows.length - 1];
-    if (!lastRow || lastRow.dataset.msgId !== msgId) return false;
+    const escapedId = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(msgId) : msgId;
+    const targetRow = wrap.querySelector(`.msg-row.assistant[data-msg-id="${escapedId}"]`);
+    if (!targetRow) return false;
 
-    const bubble = lastRow.querySelector(".bubble-assistant");
+    const bubble = targetRow.querySelector(".bubble-assistant");
     if (!bubble) return false;
 
     const sc = $("chat-scroll");
     const prevScrollTop = sc ? sc.scrollTop : 0;
-    const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs, mIdx - 1, mIdx);
+    let lastUserIdx = -1;
+    let lastAssistantIdx = -1;
+    for (let i = totalMsgs - 1; i >= 0; i--) {
+      if (lastUserIdx < 0 && state.messages[i].role === "user") lastUserIdx = i;
+      if (lastAssistantIdx < 0 && state.messages[i].role === "assistant") lastAssistantIdx = i;
+      if (lastUserIdx >= 0 && lastAssistantIdx >= 0) break;
+    }
+    const { body } = buildAssistantInnerHtml(m, mIdx, totalMsgs, lastUserIdx, lastAssistantIdx);
     const hScrolls = captureHorizontalScrolls(bubble);
     bubble.innerHTML = body;
     restoreHorizontalScrolls(bubble, hScrolls);
     // 同步清理 _lastInnerHtml 标记，避免后续完整 diff 认为整行未更新
-    lastRow._lastInnerHtml = "";
+    targetRow._lastInnerHtml = "";
 
     if (scrollMode === "force" || (scrollMode === "auto" && state.autoScrollLocked)) {
       scrollChatToBottom();
@@ -3049,29 +3105,124 @@
     updateSendButton();
   }
 
+  function resolveBusyDispatchMode() {
+    if (state.busySendOverride === "parallel" || state.busySendOverride === "queue") {
+      return state.busySendOverride;
+    }
+    const pol = state.currentSessionId ? state.assistantPolicyBySession.get(state.currentSessionId) : null;
+    if (pol && pol.concurrencyMode === "parallel") return "parallel";
+    return "queue";
+  }
+
+  function jumpToMessageId(msgId) {
+    if (!msgId) return false;
+    const wrap = $("messages-wrap");
+    if (!wrap) return false;
+    const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(msgId) : msgId;
+    const row = wrap.querySelector(`[data-msg-id="${escaped}"]`);
+    if (!row) return false;
+    const sc = $("chat-scroll");
+    if (sc) {
+      state.autoScrollLocked = false;
+      sc.scrollTop += row.getBoundingClientRect().top - sc.getBoundingClientRect().top - 24;
+      lastChatScrollTop = sc.scrollTop;
+      state.autoScrollLocked = isNearBottom(sc);
+      updateScrollBottomBtn();
+    }
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      row.animate([{ backgroundColor: "var(--accent-soft)" }, { backgroundColor: "transparent" }], 1400);
+    }
+    return true;
+  }
+
+  function renderConcurrentTaskBar() {
+    const bar = $("concurrent-task-bar");
+    if (!bar) return;
+    const tasks = Array.isArray(state.activeTasks) ? state.activeTasks : [];
+    const queue = Array.isArray(state.queuedItems) ? state.queuedItems : [];
+    if (!state.currentSessionId || (tasks.length === 0 && queue.length === 0)) {
+      bar.classList.add("hidden");
+      if (bar.innerHTML) bar.innerHTML = "";
+      return;
+    }
+    const now = Date.now();
+    const taskChips = tasks.map((t) => {
+      const dur = t.startedAt ? formatDurationSec(Math.max(0, now - t.startedAt)) : "0.0s";
+      const icon = t.parallel ? "⚡" : "●";
+      const label = t.label || (t.parallel ? "并行子任务" : "主线执行");
+      return `
+        <div class="ctb-chip ${t.parallel ? "is-parallel" : "is-main"}">
+          <button type="button" class="ctb-chip-jump" data-jump-msg-id="${esc(t.assistantMessageId || t.replyToId || "")}" title="定位到该任务实时输出">
+            <span class="ctb-dot" aria-hidden="true">${icon}</span>
+            <span class="ctb-label">${esc(label)}</span>
+            <span class="ctb-timer" data-started-at="${Number(t.startedAt || 0)}">${esc(dur)}</span>
+          </button>
+          <button type="button" class="ctb-chip-x" data-cancel-task="${esc(t.taskId || "main")}" title="仅中止此任务" aria-label="中止此任务">✕</button>
+        </div>
+      `;
+    }).join("");
+
+    const queueChips = queue.map((q) => `
+      <div class="ctb-chip is-queued">
+        <span class="ctb-dot" aria-hidden="true">📥</span>
+        <span class="ctb-label" title="${esc(q.text || "")}">排队：${esc(q.preview || q.text || "")}</span>
+        <button type="button" class="ctb-chip-act" data-promote-queue="${esc(q.queueId)}" title="不等主线，立刻作为并行子任务启动">⚡并行</button>
+        <button type="button" class="ctb-chip-x" data-cancel-queue="${esc(q.queueId)}" title="取消该排队指令" aria-label="取消排队">✕</button>
+      </div>
+    `).join("");
+
+    const summaryTag = tasks.length >= 2
+      ? `<span class="ctb-head-tag">并行中 (${tasks.length})</span>`
+      : (tasks.length === 1 && queue.length > 0 ? `<span class="ctb-head-tag">运行 + 排队</span>` : "");
+
+    bar.innerHTML = `${summaryTag}<div class="ctb-list">${taskChips}${queueChips}</div>`;
+    bar.classList.remove("hidden");
+  }
+
   function updateSendButton() {
     syncTopbarStreamingUI();
+    renderConcurrentTaskBar();
     const btn = $("send-btn");
     const stopBtn = $("stop-btn");
+    const modeBtn = $("busy-mode-btn");
     const sendIcon = btn ? btn.querySelector(".icon-send") : null;
     const stopIcon = btn ? btn.querySelector(".icon-stop") : null;
     const input = $("composer-input");
     const hasContent = Boolean((input && input.value.trim()) || state.attachments.length);
+    const busyMode = resolveBusyDispatchMode();
+
     if (input) {
-      input.placeholder = state.streaming
-        ? "运行中：直接输入新指令可中途打断并接续执行..."
-        : "输入任务或问题...";
+      if (state.streaming) {
+        input.placeholder = busyMode === "parallel"
+          ? "运行中：想到什么直接发，将立即并行起子任务处理（互不打断）..."
+          : "运行中：想到什么直接发，将自动排队接续执行（不会打断当前任务）...";
+      } else {
+        input.placeholder = "输入任务或问题...";
+      }
+    }
+    if (modeBtn) {
+      modeBtn.classList.toggle("hidden", !state.streaming);
+      if (state.streaming) {
+        modeBtn.classList.toggle("is-parallel", busyMode === "parallel");
+        modeBtn.textContent = busyMode === "parallel" ? "⚡ 并行" : "📥 排队";
+        modeBtn.title = busyMode === "parallel"
+          ? "当前忙时模式：立即并行派发子任务（点击切换为顺序排队）"
+          : "当前忙时模式：顺序排队接续执行（点击切换为立即并行子任务）";
+      }
     }
     if (stopBtn) {
       stopBtn.classList.toggle("hidden", !state.streaming);
       stopBtn.disabled = !state.streaming;
+      stopBtn.title = state.activeTasks.length > 1 ? "停止全部运行中任务" : "停止当前生成";
     }
     if (!btn) return;
     if (state.streaming) {
       btn.classList.remove("stop", "idle");
       btn.classList.toggle("steer", hasContent);
       btn.classList.toggle("hidden", !hasContent);
-      btn.title = state.sending ? "正在切换指令..." : "打断当前步骤并发送新指令";
+      btn.title = state.sending
+        ? "正在派发..."
+        : (busyMode === "parallel" ? "立即并行派发子任务（不打断当前任务）" : "加入待执行队列（当前完成后自动执行）");
       if (sendIcon) sendIcon.classList.remove("hidden");
       if (stopIcon) stopIcon.classList.add("hidden");
       btn.disabled = state.sending;
@@ -3592,7 +3743,11 @@
     state.currentSessionId = id;
     if (isSwitching) {
       state.loadingMoreHistory = false;
-      state.streaming = Boolean(currentSession()?.busy);
+      state.busySendOverride = "";
+      const curS = currentSession();
+      state.streaming = Boolean(curS?.busy);
+      state.activeTasks = Array.isArray(curS?.activeTasks) ? curS.activeTasks : [];
+      state.queuedItems = Array.isArray(curS?.queuedItems) ? curS.queuedItems : [];
       ensureSessionGroupExpanded(id);
     }
     state.streamStartedAt = 0;
@@ -3660,11 +3815,18 @@
       }
       const sess = currentSession();
       const isBusy = typeof res.busy === "boolean" ? res.busy : Boolean(sess && sess.busy);
+      const nextActiveTasks = Array.isArray(res.session?.activeTasks) ? res.session.activeTasks : (isBusy ? (sess?.activeTasks || []) : []);
+      const nextQueuedItems = Array.isArray(res.session?.queuedItems) ? res.session.queuedItems : [];
       if (sess) {
         sess.busy = isBusy;
+        sess.activeTasks = nextActiveTasks;
+        sess.queuedItems = nextQueuedItems;
+        sess.queuedCount = nextQueuedItems.length;
         if (res.busyStartedAt) sess.busyStartedAt = res.busyStartedAt;
       }
       state.streaming = isBusy;
+      state.activeTasks = nextActiveTasks;
+      state.queuedItems = nextQueuedItems;
       if (isBusy) {
         state.streamStartedAt = res.busyStartedAt || (sess && sess.busyStartedAt) || state.streamStartedAt || Date.now();
         startLiveTimer();
@@ -3711,6 +3873,9 @@
     try { sessionStorage.removeItem("agenthub_last_session"); } catch {}
     state.messages = [];
     state.streaming = false;
+    state.activeTasks = [];
+    state.queuedItems = [];
+    state.busySendOverride = "";
     stopLiveTimer();
     state.autoScrollLocked = true;
     closeMobileDrawer();
@@ -3893,6 +4058,14 @@
         const nextSig = calcLocalLastContentSig();
         const changed = (freshLastId !== prevMeta.lastMessageID) || (total !== prevMeta.messageCount) || (nextSig !== prevMeta.lastContentSig);
         writeSessionCache(sid, fresh, total, hasMore);
+        if (Array.isArray(r.session?.activeTasks)) {
+          state.activeTasks = r.session.activeTasks;
+        } else if (r.busy === false) {
+          state.activeTasks = [];
+        }
+        if (Array.isArray(r.session?.queuedItems)) {
+          state.queuedItems = r.session.queuedItems;
+        }
         let busyChanged = false;
         if (typeof r.busy === "boolean") {
           busyChanged = (r.busy !== prevBusy);
@@ -3918,6 +4091,9 @@
 
   function reconcileServerSyncState(d) {
     if (!d || !d.sessionID || d.sessionID !== state.currentSessionId || state.sending) return;
+    if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+    if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
+    renderConcurrentTaskBar();
     const meta = getLocalSyncMeta();
     const serverLastId = d.lastMessageID || "";
     const serverCount = typeof d.messageCount === "number" ? d.messageCount : -1;
@@ -3973,6 +4149,9 @@
           return;
         }
         state.streaming = busy;
+        if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+        else if (!busy) state.activeTasks = [];
+        if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
         if (busy) {
           if (d.busyStartedAt) state.streamStartedAt = d.busyStartedAt;
           startLiveTimer();
@@ -4003,6 +4182,9 @@
         writeSessionCache(d.sessionID, state.messages, state.totalMessages, state.hasMoreHistory);
         const busy = Boolean(d.busy);
         state.streaming = busy;
+        if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+        else if (!busy) state.activeTasks = [];
+        if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
         if (busy) {
           if (d.busyStartedAt) state.streamStartedAt = d.busyStartedAt;
           startLiveTimer();
@@ -4020,24 +4202,40 @@
 
     const sid = d.sessionID;
     if (!sid || sid !== state.currentSessionId) {
-      if (ev.type === "session.user.message" || ev.type === "session.execution.started") {
+      if (ev.type === "session.user.message" || ev.type === "session.execution.started" || ev.type === "session.task.started") {
         state.sessionCache.delete(sid);
         if (!syncSessionBusy(sid, true)) {
           scheduleLoadSessions();
         }
       } else if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
         state.sessionCache.delete(sid);
+        const stillBusy = Number(d.remainingActive || 0) > 0;
         if (ev.type === "session.execution.succeeded") {
           state.unreadDoneSessions.add(sid);
         }
         const outcome = ev.type.replace("session.execution.", "");
-        const bgSess = syncSessionBusy(sid, false, outcome);
+        const bgSess = syncSessionBusy(sid, stillBusy, stillBusy ? "" : outcome);
         renderSessions();
         if (ev.type === "session.execution.succeeded" && bgSess && bgSess.title) {
-          showToast(`「${bgSess.title}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
+          const tag = d.parallel && d.taskLabel ? ` · ${d.taskLabel}` : "";
+          showToast(`「${bgSess.title}${tag}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
         }
         scheduleLoadSessions();
+      } else if (ev.type === "session.queue.changed" || ev.type === "session.task.finished") {
+        scheduleLoadSessions();
       }
+      return;
+    }
+
+    if (ev.type === "session.task.started" || ev.type === "session.task.finished" || ev.type === "session.queue.changed") {
+      if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+      if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
+      const busy = state.activeTasks.length > 0;
+      if (ev.type !== "session.queue.changed") {
+        state.streaming = busy;
+        syncSessionBusy(sid, busy);
+      }
+      updateSendButton();
       return;
     }
 
@@ -4048,18 +4246,32 @@
       if (typeof d.messageCount === "number" && d.messageCount > (state.totalMessages || 0)) {
         state.totalMessages = d.messageCount;
       }
+      if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+      if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
       state.streaming = true;
-      state.streamStartedAt = d.busyStartedAt || Date.now();
+      if (!state.streamStartedAt || !d.parallel) {
+        state.streamStartedAt = d.busyStartedAt || Date.now();
+      }
       lastStreamDeltaAt = Date.now();
-      state.livePhase = "收到新消息，Agent 正在思考…";
+      state.livePhase = d.parallel ? "并行子代理已启动，正在处理…" : "收到新消息，Agent 正在思考…";
       if (d.assistantMessageID) {
-        const lastMsg = state.messages[state.messages.length - 1];
-        if (lastMsg && lastMsg.role === "assistant" && lastMsg.pending) {
-          lastMsg.id = d.assistantMessageID;
-          lastMsg.pending = false;
-        } else {
-          ensureAssistantMsg(d.assistantMessageID);
+        let targetMsg = null;
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          if (state.messages[i] && state.messages[i].role === "assistant" && state.messages[i].pending) {
+            targetMsg = state.messages[i];
+            break;
+          }
         }
+        if (targetMsg) {
+          targetMsg.id = d.assistantMessageID;
+          targetMsg.pending = false;
+        } else {
+          targetMsg = ensureAssistantMsg(d.assistantMessageID);
+        }
+        if (d.replyToID) targetMsg.replyToId = d.replyToID;
+        if (d.replyPreview) targetMsg.replyPreview = d.replyPreview;
+        if (d.parallel && d.taskID) targetMsg.taskId = d.taskID;
+        if (d.taskLabel) targetMsg.taskLabel = d.taskLabel;
       }
       writeSessionCache(sid, state.messages, state.totalMessages || state.messages.length, state.hasMoreHistory);
       startLiveTimer();
@@ -4070,6 +4282,7 @@
     }
 
     if (ev.type === "session.execution.started") {
+      if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
       state.streaming = true;
       state.streamStartedAt = d.busyStartedAt || state.streamStartedAt || Date.now();
       lastStreamDeltaAt = Date.now();
@@ -4082,12 +4295,18 @@
     }
 
     if (ev.type === "session.execution.succeeded" || ev.type === "session.execution.failed" || ev.type === "session.execution.interrupted") {
-      state.streaming = false;
+      const stillBusy = Number(d.remainingActive || 0) > 0;
+      if (Array.isArray(d.activeTasks)) state.activeTasks = d.activeTasks;
+      else if (!stillBusy) state.activeTasks = [];
+      if (Array.isArray(d.queuedItems)) state.queuedItems = d.queuedItems;
+      state.streaming = stillBusy;
       lastStreamDeltaAt = Date.now();
-      stopLiveTimer();
-      state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
+      if (!stillBusy) {
+        stopLiveTimer();
+        state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
+      }
       const outcome = ev.type.replace("session.execution.", "");
-      syncSessionBusy(sid, false, outcome);
+      syncSessionBusy(sid, stillBusy, stillBusy ? "" : outcome);
       updateSendButton();
       Promise.all([
         api(messagesUrl(sid)),
@@ -4101,7 +4320,13 @@
           state.totalMessages = total;
           state.hasMoreHistory = hasMore;
           writeSessionCache(sid, fresh, total, hasMore);
-          if (typeof mr.busy === "boolean") state.streaming = mr.busy;
+          if (Array.isArray(mr.session?.activeTasks)) state.activeTasks = mr.session.activeTasks;
+          if (Array.isArray(mr.session?.queuedItems)) state.queuedItems = mr.session.queuedItems;
+          if (typeof mr.busy === "boolean") {
+            state.streaming = mr.busy;
+            if (mr.busy) startLiveTimer();
+            else stopLiveTimer();
+          }
           renderMessages(state.autoScrollLocked ? "auto" : "none");
         }
         applySessions(sr.sessions);
@@ -4360,10 +4585,16 @@
     // 发送对象在点击时确定；上传、新建会话等异步步骤不能重新读取当前标签。
     const target = opts.target || { id: state.currentSessionId, model: activeModel() };
     const shouldInterrupt = Boolean(opts.interrupt);
+    const dispatchMode = String(opts.dispatchMode || (shouldInterrupt ? "interrupt" : "auto"));
+    const isBusyNonInterrupt = Boolean(opts.wasStreaming && !shouldInterrupt && target.id);
+    const expectQueued = isBusyNonInterrupt && dispatchMode === "queue";
+    const expectParallel = isBusyNonInterrupt && dispatchMode === "parallel";
     const nowMs = Date.now();
     const localId = "local-" + nowMs;
     const pendingId = "pending-" + nowMs;
-    if (state.currentSessionId === target.id) {
+    const optimisticPreview = String(optimisticText || text || "").replace(/\s+/g, " ").trim().slice(0, 48);
+
+    if (state.currentSessionId === target.id && !expectQueued) {
       state.autoScrollLocked = true;
       state.streaming = true;
       if (shouldInterrupt || !state.streamStartedAt) {
@@ -4372,6 +4603,8 @@
       if (shouldInterrupt) {
         state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
         state.livePhase = "正在打断当前步骤并切换新指令…";
+      } else if (expectParallel) {
+        state.livePhase = "正在派发并行子任务…";
       } else {
         state.livePhase = target.id ? "正在建立云端连接…" : "正在创建对话并连接云端…";
       }
@@ -4389,6 +4622,9 @@
           role: "assistant",
           pending: true,
           createdAt: nowMs,
+          replyToId: localId,
+          replyPreview: optimisticPreview,
+          taskId: expectParallel ? "sub_pending" : "",
           parts: [],
         }
       );
@@ -4427,14 +4663,32 @@
       }
 
       syncSessionBusy(target.id, true);
-      if (state.currentSessionId === target.id) {
-        state.livePhase = shouldInterrupt ? "正在切换新指令…" : "正在发送指令至云端中枢…";
+      if (state.currentSessionId === target.id && !expectQueued) {
+        state.livePhase = shouldInterrupt
+          ? "正在切换新指令…"
+          : (expectParallel ? "正在启动并行子代理…" : "正在发送指令至云端中枢…");
         refreshLivePhaseDOM();
       }
       const promptRes = await api(`/hub/api/sessions/${encodeURIComponent(target.id)}/prompt`, {
         method: "POST",
-        body: JSON.stringify({ text, images: uploadedImages, model: target.model, interrupt: shouldInterrupt }),
+        body: JSON.stringify({
+          text,
+          images: uploadedImages,
+          model: target.model,
+          interrupt: shouldInterrupt,
+          dispatchMode,
+        }),
       });
+      if (promptRes?.mode === "queued") {
+        // 已进入排队队列（显式排队或触发并发上限自动降级为排队）
+        if (state.currentSessionId === target.id) {
+          state.messages = state.messages.filter((m) => m.id !== localId && m.id !== pendingId);
+          renderMessages("none");
+          updateSendButton();
+        }
+        showToast(expectParallel ? "已达并发上限，已自动加入排队队列" : "已加入待执行队列，当前完成后自动执行", "info", 2800);
+        return true;
+      }
       if (promptRes?.userMessageId && previewUrls.length) state.previewUrls[promptRes.userMessageId] = previewUrls;
       if (state.currentSessionId !== target.id) {
         state.sessionCache.delete(target.id);
@@ -4442,19 +4696,26 @@
       }
       const localMsg = state.messages.find((m) => m.id === localId);
       if (localMsg && promptRes?.userMessageId) localMsg.id = promptRes.userMessageId;
+      const pendMsg = state.messages.find((m) => m.id === pendingId);
+      if (pendMsg) {
+        if (promptRes?.userMessageId) pendMsg.replyToId = promptRes.userMessageId;
+        if (promptRes?.mode === "parallel" && promptRes?.taskId) pendMsg.taskId = promptRes.taskId;
+      }
       if (state.messages.some((m) => m.id === pendingId && m.pending)) {
-        state.livePhase = "已连上云端大脑，正在唤醒 Agent…";
+        state.livePhase = promptRes?.mode === "parallel" ? "并行子代理已就绪，正在执行…" : "已连上云端大脑，正在唤醒 Agent…";
         refreshLivePhaseDOM();
       }
       return true;
     } catch (err) {
-      if (target.id) {
+      if (target.id && !isBusyNonInterrupt) {
         syncSessionBusy(target.id, false);
         state.sessionCache.delete(target.id);
       }
       if (state.currentSessionId === target.id) {
-        state.streaming = false;
-        stopLiveTimer();
+        if (!isBusyNonInterrupt) {
+          state.streaming = false;
+          stopLiveTimer();
+        }
         state.messages = state.messages.filter((m) => m.id !== pendingId && m.id !== localId);
         state.messages.push({ id: "err-" + Date.now(), role: "error", text: err.message, createdAt: Date.now() });
         renderMessages("force");
@@ -4475,6 +4736,8 @@
       syncSessionBusy(sid, false);
       if (state.currentSessionId !== sid) return;
       state.streaming = false;
+      state.activeTasks = [];
+      state.queuedItems = [];
       stopLiveTimer();
       state.messages = state.messages.filter((m) => !(m.pending && (!m.parts || !m.parts.length)));
       updateSendButton();
@@ -4502,7 +4765,9 @@
     state.attachments = [];
     saveCurrentDraft();
     renderAttachments();
-    state.streamStartedAt = Date.now();
+    if (!wasStreaming || !state.streamStartedAt) {
+      state.streamStartedAt = Date.now();
+    }
     const sendNode = findNode(activeNodeId());
     if (sendNode && sendNode.hasLocalMcp && !sendNode.online && LOCAL_CLIENT_NODE_ID && sendNode.id === LOCAL_CLIENT_NODE_ID) {
       state.livePhase = `正在确认本机 (${sendNode.name}) 隧道连接…`;
@@ -4515,7 +4780,8 @@
       state.livePhase = uploadAttachments.some((a) => a.kind === "file") ? "正在上传附件文件…" : "正在上传附件图片…";
       startLiveTimer();
     } else if (wasStreaming) {
-      state.livePhase = "正在打断当前步骤并切换新指令…";
+      const dm = resolveBusyDispatchMode();
+      state.livePhase = dm === "parallel" ? "正在派发并行子任务…" : "正在加入待执行队列…";
       startLiveTimer();
     }
     updateSendButton();
@@ -4537,7 +4803,13 @@
 
       const attTags = uploadedImages.map((a) => (a.kind === "file" ? `[文件: ${a.name}]` : `[图片: ${a.name}]`)).join(" ");
       const optimisticText = text && attTags ? `${text}\n${attTags}` : (text || attTags);
-      return await submitPromptText(text, uploadedImages, previewUrls, optimisticText, { interrupt: wasStreaming, target });
+      const dispatchMode = wasStreaming ? resolveBusyDispatchMode() : "auto";
+      return await submitPromptText(text, uploadedImages, previewUrls, optimisticText, {
+        interrupt: false,
+        wasStreaming,
+        dispatchMode,
+        target,
+      });
     } catch (err) {
       const key = target.id || target.initialKey;
       const draft = state.drafts.get(key);
@@ -5942,6 +6214,11 @@
   });
 
   $("messages-wrap").addEventListener("click", async (e) => {
+    const jumpQuote = e.target.closest("[data-jump-msg-id]");
+    if (jumpQuote) {
+      jumpToMessageId(jumpQuote.dataset.jumpMsgId);
+      return;
+    }
     const moreBtn = e.target.closest("#load-more-history-btn");
     if (moreBtn) {
       await loadMoreHistory();
@@ -6216,6 +6493,59 @@
   });
   if ($("stop-btn")) {
     $("stop-btn").addEventListener("click", handleStop);
+    $("busy-mode-btn")?.addEventListener("click", () => {
+      const cur = resolveBusyDispatchMode();
+      state.busySendOverride = cur === "parallel" ? "queue" : "parallel";
+      updateSendButton();
+      showToast(
+        state.busySendOverride === "parallel"
+          ? "本轮忙时已切换为「⚡ 并行派发」（不等待、不打断）"
+          : "本轮忙时已切换为「📥 顺序排队」（当前完成后自动执行）",
+        "info",
+        2200
+      );
+    });
+    $("concurrent-task-bar")?.addEventListener("click", async (e) => {
+      const sid = state.currentSessionId;
+      if (!sid) return;
+      const jumpBtn = e.target.closest("[data-jump-msg-id]");
+      if (jumpBtn) {
+        jumpToMessageId(jumpBtn.dataset.jumpMsgId);
+        return;
+      }
+      const cancelTaskBtn = e.target.closest("[data-cancel-task]");
+      if (cancelTaskBtn) {
+        const taskId = cancelTaskBtn.dataset.cancelTask;
+        try {
+          await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
+          showToast(taskId === "main" ? "已请求中止主线任务" : "已请求中止该并行子任务", "info", 2000);
+        } catch (err) {
+          showToast(err.message || "中止任务失败", "error");
+        }
+        return;
+      }
+      const cancelQueueBtn = e.target.closest("[data-cancel-queue]");
+      if (cancelQueueBtn) {
+        const qid = cancelQueueBtn.dataset.cancelQueue;
+        try {
+          await api(`/hub/api/sessions/${encodeURIComponent(sid)}/queue/${encodeURIComponent(qid)}`, { method: "DELETE" });
+          showToast("已取消该排队指令", "info", 1800);
+        } catch (err) {
+          showToast(err.message || "取消排队失败", "error");
+        }
+        return;
+      }
+      const promoteBtn = e.target.closest("[data-promote-queue]");
+      if (promoteBtn) {
+        const qid = promoteBtn.dataset.promoteQueue;
+        try {
+          const res = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/queue/${encodeURIComponent(qid)}/parallel`, { method: "POST" });
+          showToast(res?.mode === "queued" ? "已达并发上限，仍保留在队列中" : "已立即以并行子任务启动", "success", 2200);
+        } catch (err) {
+          showToast(err.message || "启动并行任务失败", "error");
+        }
+      }
+    });
   }
   $("send-btn").addEventListener("click", handleSend);
 
@@ -6610,6 +6940,11 @@
       state.assistantPrimarySessionIds = next;
       if (changed) renderSessions();
     },
+    setAssistantPolicies: (policyMap) => {
+      state.assistantPolicyBySession = policyMap instanceof Map ? policyMap : new Map();
+      if (state.currentSessionId && state.streaming) updateSendButton();
+    },
+    jumpToMessageId: (msgId) => jumpToMessageId(msgId),
     focusComposer: () => { if (composer) composer.focus(); },
     closeMobileDrawer: () => closeMobileDrawer(),
     resyncChat: () => resyncOnResume(true),
