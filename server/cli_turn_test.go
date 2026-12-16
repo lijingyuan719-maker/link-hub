@@ -360,11 +360,11 @@ func TestInboxCoalescingSingleVoiceReply(t *testing.T) {
 	}
 	run1 := <-eng.started
 
-	// 2. 主线运行期间用户连发 3 句话，应全部合批进入收件箱，绝不盲目裂变重复分身
+	// 2. 主线运行期间显式 queue 模式连发 3 句话，应全部合批进入收件箱，绝不盲目裂变重复分身
 	for _, msg := range []string{"感觉按钮太多有点乱", "呈现方式也有点乱", "应该由你统一来调配"} {
-		r, err := hub.startTurn(ctx, sess.ID, turnRequest{text: msg, dispatchMode: "auto"})
+		r, err := hub.startTurn(ctx, sess.ID, turnRequest{text: msg, dispatchMode: "queue"})
 		if err != nil || r.mode != "coalesced" || r.userMessageID == "" {
-			t.Fatalf("忙时连发应进入合批收件箱: rec=%+v err=%v", r, err)
+			t.Fatalf("显式队列模式连发应进入合批收件箱: rec=%+v err=%v", r, err)
 		}
 	}
 	select {
@@ -506,12 +506,12 @@ func TestCoalescedMessagesStayAfterActiveTurn(t *testing.T) {
 	}
 	run1 := <-eng.started
 
-	// 2. 第一轮仍在执行时，用户连续发来两条排队消息
-	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第二条补充", dispatchMode: "auto"})
+	// 2. 第一轮仍在执行时，显式 queue 模式下发来两条消息验证顺序不乱
+	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第二条补充", dispatchMode: "queue"})
 	if err != nil || r2.mode != "coalesced" {
 		t.Fatalf("期望第二条进入排队合批: mode=%q err=%v", r2.mode, err)
 	}
-	r3, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第三条补充", dispatchMode: "auto"})
+	r3, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "第三条补充", dispatchMode: "queue"})
 	if err != nil || r3.mode != "coalesced" {
 		t.Fatalf("期望第三条进入排队合批: mode=%q err=%v", r3.mode, err)
 	}
@@ -575,20 +575,15 @@ func TestSteerQueuedInterruptsAndContinuesWithSupplement(t *testing.T) {
 	}
 	run1 := <-eng.started
 
-	// 2. 用户发一条紧急补充消息进入排队
-	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "先别动手机测试，只写代码", dispatchMode: "auto"})
-	if err != nil || r2.mode != "coalesced" {
-		t.Fatalf("期望进入排队合批: mode=%q err=%v", r2.mode, err)
-	}
-
-	// 3. 用户点击「立即插话」：优雅中止第一轮，且立刻带着补充消息续跑第二轮
+	// 2. 用户直接发一条补充消息（默认 dispatchMode=auto 即刻插话，无需再点第二次按钮）
 	_ = run1
-	if err := hub.SteerQueued(ctx, sess.ID); err != nil {
-		t.Fatalf("SteerQueued 失败: %v", err)
+	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "先别动手机测试，只写代码", dispatchMode: "auto"})
+	if err != nil || r2.mode != "steered" {
+		t.Fatalf("期望忙时默认立即插话: mode=%q err=%v", r2.mode, err)
 	}
 	_ = waitForTurn(t, r1)
 
-	// 4. 立刻自动触发续跑，且 prompt 包含插话衔接说明和用户补充内容
+	// 3. 无需任何额外操作，立刻自动触发续跑，且 prompt 包含插话衔接说明和用户补充内容
 	run2 := <-eng.started
 	if !strings.Contains(run2.turn.prompt, "中途插话补充") || !strings.Contains(run2.turn.prompt, "先别动手机测试") {
 		t.Fatalf("续跑 prompt 缺少立即插话上下文:\n%s", run2.turn.prompt)

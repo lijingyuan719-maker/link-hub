@@ -185,8 +185,11 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 				a.mu.Unlock()
 				return receipt, errors.New("该会话正在执行，未打断原任务")
 			}
-			// 单一前台主助理合批收件箱：用户忙时连续发送多句话不再机械裂变分身，而是立刻落入聊天流并合批交由同一个主助理统一处理
-			return a.coalescePromptLocked(rec, req)
+			// 仅当调用方显式指定 queue 时走纯排队；其余默认直接「立即插话」（优雅收束当前轮并立刻带着补充续跑）
+			if mode == "queue" {
+				return a.coalescePromptLocked(rec, req, false)
+			}
+			return a.coalescePromptLocked(rec, req, true)
 		}
 		if cancel := a.cancels[id]; cancel != nil {
 			cancel()
@@ -209,15 +212,16 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 	return a.startMainTurnLocked(rec, req, "", false)
 }
 
-// coalescePromptLocked 在主助理忙时接住用户连发消息：立刻写入会话消息流展示，并登记到合批收件箱，
-// 待主线本轮结束后把所有积压消息一次性合并交由同一个主助理统一理解与调度（彻底避免盲目分身重复回复）。
+// coalescePromptLocked 在主线忙时接住用户补充消息：
+// steerNow=true（默认）：立即触发优雅插话（收束当前轮次且不报红字错误，1 秒内带着补充要求无缝续跑）；
+// steerNow=false（仅显式 queue）：暂存合批队列等当前轮自然结束后处理。
 // 调用方必须已持有 a.mu，本方法内部负责解锁。
-func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest) (turnReceipt, error) {
+func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, steerNow bool) (turnReceipt, error) {
 	var receipt turnReceipt
 	id := rec.ID
 	if len(a.queuedTurns[id]) >= maxQueuedPromptsPerSession {
 		a.mu.Unlock()
-		return receipt, fmt.Errorf("当前待合批消息已达上限（%d 条），请稍候", maxQueuedPromptsPerSession)
+		return receipt, fmt.Errorf("当前待处理补充消息已达上限（%d 条），请稍候", maxQueuedPromptsPerSession)
 	}
 	ref := req.model
 	if ref == nil || ref.ID == "" {
@@ -258,12 +262,40 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest) (t
 		enqueuedAt:    now,
 	}
 	a.queuedTurns[id] = append(a.queuedTurns[id], qItem)
+	var cancelFn context.CancelFunc
+	if steerNow {
+		a.steering[id] = true
+		cancelFn = a.cancels[id]
+	}
 	msgCount := len(rec.Messages)
 	activeTasks := a.activeTasksLocked(id)
 	queuedItems := a.queuedItemsLocked(id)
 	a.mu.Unlock()
 
-	// 立刻广播用户气泡（不附带 assistantMessageID，前台不叠出重复思考气泡）
+	if steerNow {
+		a.publishSSE("session.user.message", map[string]any{
+			"sessionID":    id,
+			"message":      userMsg,
+			"steered":      true,
+			"messageCount": msgCount,
+			"activeTasks":  activeTasks,
+			"queuedItems":  []HubQueuedPrompt{},
+		})
+		if cancelFn != nil {
+			cancelFn()
+		}
+		doneCh := make(chan error, 1)
+		doneCh <- nil
+		close(doneCh)
+		return turnReceipt{
+			userMessageID: userMsg.ID,
+			mode:          "steered",
+			queueID:       qItem.id,
+			done:          doneCh,
+		}, nil
+	}
+
+	// 显式 queue 模式：立刻广播用户气泡与队列更新
 	a.publishSSE("session.user.message", map[string]any{
 		"sessionID":    id,
 		"message":      userMsg,
@@ -337,6 +369,10 @@ func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem, steer
 	a.mu.Lock()
 	rec, ok := a.sessions[id]
 	if !ok || rec.Archived || a.turnDone[id] != nil {
+		if ok && a.turnDone[id] == nil && rec.Busy {
+			rec.Busy = false
+			rec.BusyStartedAt = 0
+		}
 		a.mu.Unlock()
 		return
 	}
@@ -817,13 +853,17 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	delete(a.mainTurnMeta, id)
 	delete(a.cancels, id)
 	if rec != nil {
-		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
-			err = fmt.Errorf("本轮会话落盘失败: %w", saveErr)
-		}
-		// 若主线忙碌期间用户连续发来了多条补充/新话题，或点击了「立即插话」，一次性合批交给主助理统一处理
+		// 若主线忙碌期间收到默认插话或队列补充消息，提前取出并在落盘前保持 Busy=true，避免中间出现 1ms 的虚假空闲窗口
 		if !rec.Archived && (!errors.Is(err, context.Canceled) || wasSteered) && len(a.queuedTurns[id]) > 0 {
 			coalescedBatch = a.queuedTurns[id]
 			delete(a.queuedTurns, id)
+			rec.Busy = true
+			if rec.BusyStartedAt == 0 {
+				rec.BusyStartedAt = time.Now().UnixMilli()
+			}
+		}
+		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
+			err = fmt.Errorf("本轮会话落盘失败: %w", saveErr)
 		}
 	}
 	activeTasks := a.activeTasksLocked(id)
