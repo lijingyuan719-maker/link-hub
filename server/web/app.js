@@ -3027,7 +3027,7 @@
             : "";
           const isQueued = isUserMsgQueued(m, queuedUserIds);
           const queuedHintHtml = isQueued
-            ? `<div class="user-queued-hint"><span class="user-queued-dot"></span><span>排队中 · 等当前回复完成后自动处理</span></div>`
+            ? `<div class="user-queued-hint"><span class="user-queued-dot"></span><span>排队中 · 等当前回复完成后自动处理</span><button type="button" class="steer-now-btn" data-steer-session="1" title="优雅暂停当前轮次并立刻带着这条补充继续执行（已改文件不会丢）">立即插话</button></div>`
             : "";
           desiredRows.push({
             key: `u:${uid}`,
@@ -3194,7 +3194,7 @@
     }).join("");
 
     const coalesceNote = queue.length > 0
-      ? `<span class="ctb-coalesce-note">已收到 ${queue.length} 条补充消息，当前回复后自动合并处理</span>`
+      ? `<span class="ctb-coalesce-note">已收到 ${queue.length} 条补充消息，当前回复后自动处理 <button type="button" class="steer-now-btn" data-steer-session="1" title="优雅暂停当前轮次并立刻带着补充要求续跑">立即插话</button></span>`
       : "";
 
     const headTag = bgTasks.length > 0
@@ -6521,9 +6521,32 @@
       handleSend();
     }
   });
+  async function handleSteerCurrentSession(btn) {
+    const sid = state.currentSessionId;
+    if (!sid) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "插话中…";
+    }
+    try {
+      await api(`/hub/api/sessions/${encodeURIComponent(sid)}/steer`, { method: "POST" });
+      showToast("已采纳补充消息，正在无缝续跑", "success", 2200);
+    } catch (err) {
+      showToast(err.message || "立即插话失败", "error");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即插话";
+      }
+    }
+  }
   if ($("stop-btn")) {
     $("stop-btn").addEventListener("click", handleStop);
     $("concurrent-task-bar")?.addEventListener("click", async (e) => {
+      const steerBtn = e.target.closest("[data-steer-session]");
+      if (steerBtn) {
+        await handleSteerCurrentSession(steerBtn);
+        return;
+      }
       const sid = state.currentSessionId;
       if (!sid) return;
       const cancelTaskBtn = e.target.closest("[data-cancel-task]");
@@ -6538,6 +6561,13 @@
       }
     });
   }
+  $("messages-wrap")?.addEventListener("click", async (e) => {
+    const steerBtn = e.target.closest("[data-steer-session]");
+    if (steerBtn) {
+      e.stopPropagation();
+      await handleSteerCurrentSession(steerBtn);
+    }
+  });
   $("send-btn").addEventListener("click", handleSend);
 
   const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);

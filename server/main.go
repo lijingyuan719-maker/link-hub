@@ -1420,6 +1420,19 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/steer", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		hub, ok := brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持立即插话"})
+			return
+		}
+		if err := hub.SteerQueued(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
 	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		if err := brain.Interrupt(r.Context(), id); err != nil {

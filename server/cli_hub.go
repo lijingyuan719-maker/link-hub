@@ -33,6 +33,7 @@ type CLIHub struct {
 	activeTurns  map[string]*HubMessage
 	mainTurnMeta map[string]*HubActiveTask
 	turnDone     map[string]chan struct{}
+	steering     map[string]bool
 	subTurns     map[string]map[string]*activeSubTurn
 	queuedTurns  map[string][]*queuedPromptItem
 
@@ -98,6 +99,7 @@ func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, 
 		activeTurns:  make(map[string]*HubMessage),
 		mainTurnMeta: make(map[string]*HubActiveTask),
 		turnDone:     make(map[string]chan struct{}),
+		steering:     make(map[string]bool),
 		subTurns:     make(map[string]map[string]*activeSubTurn),
 		queuedTurns:  make(map[string][]*queuedPromptItem),
 		sseSubs:      make(map[chan []byte]struct{}),

@@ -290,7 +290,8 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest) (t
 }
 
 // startCoalescedBatch 将主线忙碌期间积压的多条用户消息合并为一个完整上下文轮次交由主助理统一处理。
-func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem) {
+// steered=true 表示用户点击「立即插话」主动打断了上一轮长任务，提示模型保留已落盘进展并立刻采纳补充意见。
+func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem, steered bool) {
 	if len(batch) == 0 {
 		return
 	}
@@ -313,11 +314,15 @@ func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem) {
 	}
 
 	var combinedText string
-	if len(batch) == 1 {
+	if len(batch) == 1 && !steered {
 		combinedText = batch[0].text
 	} else {
 		var sb strings.Builder
-		sb.WriteString(fmt.Sprintf("[用户在你上一轮回复期间连续发来了 %d 条消息（均已按顺序展示在对话里），请作为一个统一的主助理综合理解、一次性完整回应并自主安排执行，不要拆成重复回复]:\n", len(batch)))
+		if steered {
+			sb.WriteString("[用户在你刚才这一轮执行中途插话补充了以下要求（你刚才已经产生的上下文与磁盘修改均已保留，请立即采纳这些补充调整方向并接着完成，不要重复已完成的工作）]:\n")
+		} else {
+			sb.WriteString(fmt.Sprintf("[用户在你上一轮回复期间连续发来了 %d 条消息（均已按顺序展示在对话里），请作为一个统一的主助理综合理解、一次性完整回应并自主安排执行，不要拆成重复回复]:\n", len(batch)))
+		}
 		for i, it := range batch {
 			tStr := time.UnixMilli(it.enqueuedAt).Format("15:04:05")
 			line := strings.TrimSpace(it.text)
@@ -720,6 +725,10 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	a.mu.Lock()
 	rec := a.sessions[id]
 	err := result.err
+	wasSteered := a.steering[id]
+	if wasSteered {
+		delete(a.steering, id)
+	}
 	var worklogAssistantID, worklogAnswer string
 	var coalescedBatch []*queuedPromptItem
 	if rec == nil || a.activeTurns[id] == nil {
@@ -741,16 +750,19 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 			toInsert = append(toInsert, savedAssistant)
 		}
 		if err != nil {
-			note := err.Error()
-			if errors.Is(err, context.Canceled) {
-				note = "已中止生成"
+			// 若是用户主动点击「立即插话」触发的平滑切换，不向聊天流写入红字报错卡片
+			if !(wasSteered && errors.Is(err, context.Canceled)) {
+				note := err.Error()
+				if errors.Is(err, context.Canceled) {
+					note = "已中止生成"
+				}
+				toInsert = append(toInsert, HubMessage{
+					ID:        newSessionID(),
+					Role:      "error",
+					CreatedAt: now,
+					Text:      note,
+				})
 			}
-			toInsert = append(toInsert, HubMessage{
-				ID:        newSessionID(),
-				Role:      "error",
-				CreatedAt: now,
-				Text:      note,
-			})
 		} else {
 			rec.PendingForkContext = ""
 			if consumedDigests > 0 {
@@ -784,7 +796,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 			}
 			th := rec.Threads[t.model.ProviderID]
 			th.ID = result.threadID
-			if err == nil {
+			if err == nil || wasSteered {
 				if savedAssistant.ID != "" {
 					th.Through = savedAssistant.ID
 				} else if insIdx > 0 {
@@ -808,8 +820,8 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
 			err = fmt.Errorf("本轮会话落盘失败: %w", saveErr)
 		}
-		// 若主线忙碌期间用户连续发来了多条补充/新话题，一次性合批交给主助理统一处理
-		if !rec.Archived && !errors.Is(err, context.Canceled) && len(a.queuedTurns[id]) > 0 {
+		// 若主线忙碌期间用户连续发来了多条补充/新话题，或点击了「立即插话」，一次性合批交给主助理统一处理
+		if !rec.Archived && (!errors.Is(err, context.Canceled) || wasSteered) && len(a.queuedTurns[id]) > 0 {
 			coalescedBatch = a.queuedTurns[id]
 			delete(a.queuedTurns, id)
 		}
@@ -827,9 +839,9 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		"activeTasks":        activeTasks,
 		"queuedItems":        queuedItems,
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) && !wasSteered {
 		event = "session.execution.interrupted"
-	} else if err != nil {
+	} else if err != nil && !wasSteered {
 		event = "session.execution.failed"
 		data["error"] = err.Error()
 	}
@@ -851,7 +863,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		go a.assistants.AppendWorklog(worklogAssistantID, id, t.userText, worklogAnswer, false)
 	}
 	if len(coalescedBatch) > 0 {
-		go a.startCoalescedBatch(id, coalescedBatch)
+		go a.startCoalescedBatch(id, coalescedBatch, wasSteered)
 	}
 	return err
 }
@@ -1024,6 +1036,52 @@ func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 }
 
 // Interrupt 仅中止当前前台主线回复并清空待合批缓冲，不影响已委派到后台独立运行的子任务。
+// SteerQueued 立即插话：优雅结束当前主线轮次（保留已落盘进展与上下文），并把排队中的补充消息立刻合并喂给同一个会话续跑。
+func (a *CLIHub) SteerQueued(ctx context.Context, id string) error {
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok {
+		a.mu.Unlock()
+		return fmt.Errorf("会话不存在: %s", id)
+	}
+	queued := a.queuedTurns[id]
+	if len(queued) == 0 {
+		a.mu.Unlock()
+		return errors.New("当前没有等待处理的补充消息")
+	}
+	done := a.turnDone[id]
+	cancelFn := a.cancels[id]
+	if done == nil {
+		// 主线已空闲，直接立刻启动合并轮次
+		delete(a.queuedTurns, id)
+		activeTasks := a.activeTasksLocked(id)
+		a.mu.Unlock()
+		a.publishSSE("session.queue.changed", map[string]any{
+			"sessionID":   id,
+			"queuedItems": []HubQueuedPrompt{},
+			"activeTasks": activeTasks,
+		})
+		if !rec.Archived {
+			go a.startCoalescedBatch(id, queued, true)
+		}
+		return nil
+	}
+	a.steering[id] = true
+	a.mu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-time.After(5 * time.Second):
+		return errors.New("正在切换并采纳补充消息，请稍候")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (a *CLIHub) Interrupt(ctx context.Context, id string) error {
 	a.mu.Lock()
 	cancelFn := a.cancels[id]

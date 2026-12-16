@@ -558,3 +558,53 @@ func TestCoalescedMessagesStayAfterActiveTurn(t *testing.T) {
 	}
 	t.Fatal("等待合批回复完成超时")
 }
+
+func TestSteerQueuedInterruptsAndContinuesWithSupplement(t *testing.T) {
+	eng := newKeyedEngine()
+	hub := testHub(t, t.TempDir(), eng, eng)
+	ctx := context.Background()
+	sess, err := hub.CreateSession(ctx, "立即插话验证", "cloud", "/tmp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 第一轮长任务运行中
+	r1, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "长任务开发中", dispatchMode: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run1 := <-eng.started
+
+	// 2. 用户发一条紧急补充消息进入排队
+	r2, err := hub.startTurn(ctx, sess.ID, turnRequest{text: "先别动手机测试，只写代码", dispatchMode: "auto"})
+	if err != nil || r2.mode != "coalesced" {
+		t.Fatalf("期望进入排队合批: mode=%q err=%v", r2.mode, err)
+	}
+
+	// 3. 用户点击「立即插话」：优雅中止第一轮，且立刻带着补充消息续跑第二轮
+	_ = run1
+	if err := hub.SteerQueued(ctx, sess.ID); err != nil {
+		t.Fatalf("SteerQueued 失败: %v", err)
+	}
+	_ = waitForTurn(t, r1)
+
+	// 4. 立刻自动触发续跑，且 prompt 包含插话衔接说明和用户补充内容
+	run2 := <-eng.started
+	if !strings.Contains(run2.turn.prompt, "中途插话补充") || !strings.Contains(run2.turn.prompt, "先别动手机测试") {
+		t.Fatalf("续跑 prompt 缺少立即插话上下文:\n%s", run2.turn.prompt)
+	}
+	run2.result <- cliResult{threadID: "th-steer", parts: []HubPart{{Type: "text", Text: "收到，不碰手机，继续完成代码"}}}
+
+	for i := 0; i < 60; i++ {
+		msgs, _ := hub.GetMessages(ctx, sess.ID)
+		if len(msgs) == 3 && msgs[2].Role == "assistant" && extractMessagePlainText(msgs[2]) != "" {
+			// 验证没有红字 error 卡片，且顺序严格为 [u1, u2(补充), a2(续跑)]
+			if msgs[0].Role != "user" || msgs[1].ID != r2.userMessageID || msgs[2].Role != "assistant" {
+				t.Fatalf("立即插话后消息顺序异常: %+v", msgs)
+			}
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatal("等待立即插话续跑完成超时")
+}
