@@ -84,10 +84,8 @@
     const nodes = b?.getNodes?.() || [];
     const hit = nodes.find((n) => n.id === nodeId);
     if (hit && hit.name) return hit.name;
-    if (nodeId === "mac") return "Mac";
-    if (nodeId === "win") return "Windows";
     if (nodeId === "cloud") return "云端";
-    return nodeId || "默认节点";
+    return nodeId || "默认设备";
   }
 
   function shortDirName(dir) {

@@ -590,7 +590,15 @@ func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, p
 
 	nodeID := rec.NodeID
 	if strings.TrimSpace(overrideNode) != "" {
-		nodeID = normalizeAssistantNode(overrideNode)
+		if a.nodes != nil {
+			if cfg, ok := a.nodes.ResolveNode(overrideNode); ok {
+				nodeID = cfg.ID
+			} else {
+				nodeID = normalizeAssistantNode(overrideNode)
+			}
+		} else {
+			nodeID = normalizeAssistantNode(overrideNode)
+		}
 	}
 	projectDir := rec.ProjectDir
 	if strings.TrimSpace(overrideDir) != "" {

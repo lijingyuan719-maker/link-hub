@@ -2439,7 +2439,8 @@
     state.filesNodeId = nodeId;
     const nodes = getFileCapableNodes();
     filesNodeTabs.innerHTML = nodes.map((n) => {
-      const label = isLocalHostNode(n.id) ? `本地电脑 (${n.id === "mac" ? "Mac" : n.id === "win" ? "Win" : (n.name || n.id)})` : (n.name || n.id);
+      const display = n.name || n.id;
+      const label = isLocalHostNode(n.id) ? `${display} (本机)` : display;
       return `<button type="button" class="rdp-seg-btn ${n.id === nodeId ? "active" : ""}" data-fnode="${esc(n.id)}">${esc(label)}</button>`;
     }).join("");
     filesListEl.innerHTML = `<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">正在读取目录...</div>`;
@@ -2476,7 +2477,7 @@
           `;
         }
         const xferBtns = otherNodes.map((o) => {
-          const dstShort = isLocalHostNode(o.id) ? "本机" : (o.id === "mac" ? "Mac" : "Win");
+          const dstShort = isLocalHostNode(o.id) ? "本机" : shortNodeTitle(o.id);
           const dstTitle = isLocalHostNode(o.id) ? `本地电脑 (${o.name || o.id})` : (o.name || o.id);
           return `<button type="button" class="rdp-file-op xfer" data-xfer-path="${esc(it.path)}" data-xfer-to="${esc(o.id)}" title="直接流式传输到 ${esc(dstTitle)} 的 Downloads 文件夹">⇄ 传给${esc(dstShort)}</button>`;
         }).join("");
@@ -4233,24 +4234,29 @@
 
   // ==================== 桌面端浏览器式统一多标签栏（对话 + 远控显示器分页，一拉即出原生独立窗） ====================
   function shortNodeTitle(nodeId) {
-    const nodes = getRdpCapableNodes();
-    const found = nodes.find((n) => n.id === nodeId);
+    const all = bridge()?.getNodes?.() || [];
+    const found = all.find((n) => n.id === nodeId);
     const raw = (found && found.name) || state.nodeName || nodeId || "远控";
-    if (/mac/i.test(raw)) return "Mac";
-    if (/win/i.test(raw)) return "Win";
-    return raw.length > 10 ? raw.slice(0, 10) : raw;
+    return raw.length > 10 ? raw.slice(0, 9) + "…" : raw;
   }
 
   function makeRdpTabId(nodeId, display, multiView) {
     return multiView ? `rdp:${nodeId}:all` : `rdp:${nodeId}:${display}`;
   }
 
-  // 在远端拿到数字键之前处理工作区切换，同时释放已经发出的修饰键。
+  // 在远端拿到数字键之前处理工作区切换（Ctrl+Alt+1 回对话，Ctrl+Alt+2..9 按已接入设备顺序切远控），同时释放已经发出的修饰键。
   window.addEventListener("keydown", e => {
     if (!state.desktopTabsReady || e.defaultPrevented || e.isComposing || e.repeat || !e.ctrlKey || !e.altKey ||
-        e.shiftKey || e.metaKey || !/^Digit[123]$/.test(e.code) || LinkFocus.blocked() ||
+        e.shiftKey || e.metaKey || !/^Digit[1-9]$/.test(e.code) || LinkFocus.blocked() ||
         e.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
-    const node = {Digit2:"mac",Digit3:"win"}[e.code];
+    const digit = Number(e.code.slice(5));
+    let node = "";
+    if (digit >= 2) {
+      const rdpNodes = getRdpCapableNodes();
+      const target = rdpNodes[digit - 2];
+      if (!target) return;
+      node = target.id;
+    }
     const tab = state.desktopTabs.find(t => node ? t.nodeId === node : t.kind === "chat");
     if (!node && !tab) return;
     e.preventDefault();

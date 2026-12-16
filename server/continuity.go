@@ -117,7 +117,7 @@ func (s *workStore) register(mux *http.ServeMux, auth *AuthManager, nodes *NodeM
 			writeJSON(w, 400, map[string]string{"error": "无法读取节点签名"})
 			return
 		}
-		id, err := identifyClient(nodes.nodes, in.Nonce, in.Proof)
+		id, err := identifyClient(nodes.ListNodes(), in.Nonce, in.Proof)
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return

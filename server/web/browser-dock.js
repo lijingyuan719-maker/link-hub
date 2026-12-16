@@ -8,18 +8,25 @@
   function bridge() { return window.MeshPilotBridge || null; }
   function toast(msg, type = "info") { bridge()?.showToast?.(msg, type); }
 
-  function pickDefaultNode() {
-    const active = bridge()?.getActiveNodeId?.() || "";
-    if (active === "mac" || active === "win") return active;
+  function getBrowserCapableNodes() {
     const nodes = bridge()?.getNodes?.() || [];
-    const hit = nodes.find((n) => (n.id === "mac" || n.id === "win") && n.online);
-    return hit ? hit.id : "mac";
+    const list = nodes.filter((n) => n.hasLocalMcp);
+    return list.length ? list : [{ id: "mac", name: "Mac" }];
+  }
+
+  function pickDefaultNode() {
+    const nodes = getBrowserCapableNodes();
+    const active = bridge()?.getActiveNodeId?.() || "";
+    if (active && nodes.some((n) => n.id === active)) return active;
+    const hit = nodes.find((n) => n.online);
+    return hit ? hit.id : nodes[0].id;
   }
 
   function nodeShortLabel(nodeId) {
-    if (nodeId === "win") return "Win";
-    if (nodeId === "mac") return "Mac";
-    return nodeId || "Mac";
+    const nodes = bridge()?.getNodes?.() || [];
+    const hit = nodes.find((n) => n.id === nodeId);
+    const raw = (hit && hit.name) || nodeId || "设备";
+    return raw.length > 10 ? raw.slice(0, 9) + "…" : raw;
   }
 
   function shortHost(u) {
@@ -225,7 +232,8 @@
   }
 
   function openWindow(nodeId, opts = {}) {
-    const targetNode = (nodeId === "mac" || nodeId === "win") ? nodeId : pickDefaultNode();
+    const nodes = getBrowserCapableNodes();
+    const targetNode = (nodeId && nodes.some((n) => n.id === nodeId)) ? nodeId : pickDefaultNode();
     if (dock.windows.length >= 6) {
       toast("最多同时打开 6 个悬浮调试窗", "info");
       return;
@@ -317,7 +325,7 @@
       <div class="bdock-card ${w.expanded ? "expanded" : ""} ${isFront ? "front" : ""}" data-wid="${w.id}">
         <div class="bdock-head" data-bd-drag="1">
           <div class="bdock-head-left">
-            <span class="bdock-node-pill ${w.nodeId}" data-bd-act="switch-node" title="点击切换 Mac / Win Chrome">${esc(nodeShortLabel(w.nodeId))}</span>
+            <span class="bdock-node-pill ${esc(w.nodeId)}" data-bd-act="switch-node" title="点击切换到下一台已接入 Chrome 的设备">${esc(nodeShortLabel(w.nodeId))}</span>
             <select class="bdock-tab-select" data-bd-tab="1" title="切换该电脑 Chrome 已打开的标签页（共享真实登录态）">${tabOpts}</select>
           </div>
           <div class="bdock-head-ops">
@@ -464,11 +472,18 @@
         return;
       }
       if (act === "switch-node") {
-        w.nodeId = w.nodeId === "mac" ? "win" : "mac";
+        const list = getBrowserCapableNodes();
+        if (list.length < 2) {
+          toast("当前仅接入 1 台支持 Chrome 调试的设备", "info");
+          return;
+        }
+        const idx = list.findIndex((n) => n.id === w.nodeId);
+        const next = list[(idx + 1) % list.length];
+        w.nodeId = next.id;
         w.pageId = 0;
         w.pages = [];
         w.url = "";
-        w.title = "正在连接 Chrome…";
+        w.title = `正在连接 ${next.name || next.id} Chrome…`;
         revokeBlob(w);
         refreshPages(w, false);
         return;

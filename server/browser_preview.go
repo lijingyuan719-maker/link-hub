@@ -49,9 +49,15 @@ func NewBrowserPreviewProxy(nodes *NodeManager) *BrowserPreviewProxy {
 func (b *BrowserPreviewProxy) resolveNode(nodeID string) (NodeConfig, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
-		nodeID = "mac"
+		// 默认优先选择第一个接入了本地 MCP 的远端设备
+		for _, n := range b.nodes.ListNodes() {
+			if n.HasLocalMCP && strings.TrimSpace(n.BaseURL) != "" {
+				return n, nil
+			}
+		}
+		nodeID = b.nodes.DefaultNodeID()
 	}
-	cfg, ok := b.nodes.FindNode(nodeID)
+	cfg, ok := b.nodes.ResolveNode(nodeID)
 	if !ok {
 		return NodeConfig{}, fmt.Errorf("未找到目标设备: %s", nodeID)
 	}

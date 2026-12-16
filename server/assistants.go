@@ -164,6 +164,7 @@ type AssistantManager struct {
 	host          assistantSessionHost
 	searcher      assistantHistorySearcher
 	pub           EventPublisher
+	nodes         *NodeManager
 	todos         *TodoManager
 	automations   *AutomationManager
 
@@ -223,6 +224,29 @@ func (m *AssistantManager) SetWorkspaceDeps(todos *TodoManager, automations *Aut
 	m.mu.Unlock()
 }
 
+// SetNodes 挂载动态设备管理器，支持创建/编辑助理时按设备名、别称或 ID 解析目标设备。
+func (m *AssistantManager) SetNodes(nodes *NodeManager) {
+	m.mu.Lock()
+	m.nodes = nodes
+	m.mu.Unlock()
+}
+
+func (m *AssistantManager) resolveNodeLocked(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if m.nodes != nil {
+			return m.nodes.DefaultNodeID()
+		}
+		return "mac"
+	}
+	if m.nodes != nil {
+		if cfg, ok := m.nodes.ResolveNode(trimmed); ok {
+			return cfg.ID
+		}
+	}
+	return normalizeAssistantNode(trimmed)
+}
+
 func defaultConcurrencyMode(id, slug string) string {
 	lowID := strings.ToLower(strings.TrimSpace(id))
 	lowSlug := strings.ToLower(strings.TrimSpace(slug))
@@ -270,12 +294,11 @@ func newAssistantID() string {
 }
 
 func normalizeAssistantNode(nodeID string) string {
-	switch strings.ToLower(strings.TrimSpace(nodeID)) {
-	case "mac", "win", "cloud":
-		return strings.ToLower(strings.TrimSpace(nodeID))
-	default:
-		return "mac"
+	cleaned := sanitizeNodeID(nodeID)
+	if cleaned != "" {
+		return cleaned
 	}
+	return "mac"
 }
 
 func normalizeAssistantColor(color string) string {
@@ -866,9 +889,9 @@ func (m *AssistantManager) Create(in AssistantInput) (*AssistantDetail, error) {
 	if in.Role != nil {
 		role = strings.TrimSpace(*in.Role)
 	}
-	nodeID := "mac"
+	nodeID := m.resolveNodeLocked("")
 	if in.NodeID != nil {
-		nodeID = normalizeAssistantNode(*in.NodeID)
+		nodeID = m.resolveNodeLocked(*in.NodeID)
 	}
 	projectDir := ""
 	if in.ProjectDir != nil {
@@ -987,7 +1010,7 @@ func (m *AssistantManager) Update(ctx context.Context, id string, in AssistantIn
 		item.Role = strings.TrimSpace(*in.Role)
 	}
 	if in.NodeID != nil {
-		item.NodeID = normalizeAssistantNode(*in.NodeID)
+		item.NodeID = m.resolveNodeLocked(*in.NodeID)
 	}
 	if in.ProjectDir != nil {
 		item.ProjectDir = strings.TrimSpace(*in.ProjectDir)

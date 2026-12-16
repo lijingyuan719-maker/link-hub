@@ -1646,12 +1646,10 @@
   }
 
   function compactNodeLabel(node) {
-    if (!node) return "Mac";
+    if (!node) return "设备";
     if (isLocalClientNode(node.id)) return "本地电脑";
-    if (node.id === "mac") return "Mac";
-    if (node.id === "win") return "Win";
-    if (node.id === "cloud") return "云端";
-    return node.name || node.id;
+    const raw = (node.name && String(node.name).trim()) || (node.id === "cloud" ? "云端" : node.id);
+    return raw.length > 10 ? raw.slice(0, 9) + "…" : raw;
   }
 
   function renderTopContext() {
@@ -1662,7 +1660,7 @@
     const rdpOpenBtn = $("rdp-open-btn");
     const rdpSelectBtn = $("rdp-target-select");
     if (rdpTarget) {
-      $("rdp-target-label").textContent = "远控 " + (rdpTarget.id === "mac" ? "Mac" : rdpTarget.id === "win" ? "Win" : (rdpTarget.name || rdpTarget.id));
+      $("rdp-target-label").textContent = "远控 " + compactNodeLabel(rdpTarget);
       const targetHint = "远控 " + (rdpTarget.name || rdpTarget.id);
       rdpOpenBtn.title = targetHint;
       rdpOpenBtn.setAttribute("aria-label", targetHint);
@@ -1765,12 +1763,14 @@
 
   function renderNodeStatusBar() {
     const bar = $("node-status-bar");
-    bar.innerHTML = state.nodes
-      .filter((n) => n.hasLocalMcp)
+    const remoteNodes = state.nodes.filter((n) => n.hasLocalMcp || n.supportsRdp);
+    bar.innerHTML = remoteNodes
       .map((n) => {
         const isSelf = isLocalClientNode(n.id);
-        const label = isSelf ? "本机" : (n.id === "mac" ? "Mac" : "Win");
-        const tip = isSelf ? `本地电脑 (${n.name || n.id}) · ${n.statusText}` : `${n.name || n.id} · ${n.statusText}`;
+        const label = isSelf ? "本机" : compactNodeLabel(n);
+        const tip = isSelf
+          ? `本地电脑 (${n.name || n.id}) · ${n.statusText}（点击管理设备或改名）`
+          : `${n.name || n.id} · ${n.statusText}（点击管理设备或改名）`;
         return `<span class="node-mini" title="${esc(tip)}"><span class="dot ${n.online ? "online" : "offline"}"></span>${esc(label)}</span>`;
       })
       .join("");
@@ -1779,10 +1779,8 @@
   function rawNodeName(nodeId) {
     const n = findNode(nodeId);
     if (n && n.name && n.name !== nodeId) return n.name;
-    if (nodeId === "win") return "Windows (Li)";
     if (nodeId === "cloud") return "腾讯云";
-    if (nodeId === "mac") return "MacBook Air";
-    return nodeId;
+    return nodeId || "设备";
   }
 
   function nodeDisplayName(nodeId) {
@@ -1972,18 +1970,22 @@
     const treeSessions = activeSessions.filter((s) => !state.assistantPrimarySessionIds.has(s.id));
     const archivedSessions = state.sessions.filter((s) => Boolean(s.archived));
 
-    const baseOrder = ["mac", "win", "cloud"];
-    const nodeSet = new Set(baseOrder);
+    const configuredOrder = state.nodes.length
+      ? state.nodes.map((n) => n.id)
+      : ["mac", "win", "cloud"];
+    const nodeSet = new Set(configuredOrder);
     treeSessions.forEach((s) => nodeSet.add(sessionHomeNode(s)));
     state.favorites.forEach((f) => nodeSet.add(f.nodeId || "mac"));
-    const nodeIds = [...baseOrder, ...[...nodeSet].filter((id) => !baseOrder.includes(id))];
+    const nodeIds = [...configuredOrder, ...[...nodeSet].filter((id) => !configuredOrder.includes(id))];
 
     const sections = [];
     let autoExpandedAny = false;
     for (const nodeId of nodeIds) {
       const nodeSessions = treeSessions.filter((s) => sessionHomeNode(s) === nodeId);
       const nodeFavs = state.favorites.filter((f) => (f.nodeId || "mac") === nodeId);
-      if (nodeId !== "mac" && nodeId !== "win" && nodeSessions.length === 0 && nodeFavs.length === 0) {
+      const cfgNode = state.nodes.find((n) => n.id === nodeId);
+      const isRemoteDevice = Boolean(cfgNode && (cfgNode.hasLocalMcp || cfgNode.supportsRdp));
+      if (!isRemoteDevice && nodeSessions.length === 0 && nodeFavs.length === 0) {
         continue;
       }
 
@@ -2196,34 +2198,47 @@
     const box = $("welcome-favorites");
     if (!state.favorites.length) {
       box.innerHTML = state.nodes
-        .filter((n) => n.hasLocalMcp)
+        .filter((n) => n.hasLocalMcp || n.supportsRdp)
         .map((n) => `
           <div class="fav-card" data-quick-node="${esc(n.id)}" data-quick-dir="${esc(n.defaultDir)}">
-            <div class="fav-card-title">${esc(n.name)}（${n.online ? "在线" : "离线"}）</div>
-            <div class="fav-card-path">${esc(n.defaultDir)}</div>
+            <div class="fav-card-title">${esc(n.name || n.id)}（${n.online ? "在线" : "离线"}）</div>
+            <div class="fav-card-path">${esc(n.defaultDir || n.id)}</div>
           </div>
         `).join("");
       return;
     }
     box.innerHTML = state.favorites.map((f) => {
-      const node = findNode(f.nodeId);
       return `
         <div class="fav-card" data-quick-node="${esc(f.nodeId)}" data-quick-dir="${esc(f.projectDir)}">
-          <div class="fav-card-title">${esc(node.id === "win" ? "Windows" : node.id === "cloud" ? "云端" : "Mac")} · ${esc(f.label)}</div>
+          <div class="fav-card-title">${esc(nodeDisplayName(f.nodeId))} · ${esc(f.label)}</div>
           <div class="fav-card-path">${esc(f.projectDir)}</div>
         </div>
       `;
     }).join("");
   }
 
-  const MCP_SERVER_LABELS = {
-    mac_desktop: "Mac 文件",
-    mac_peekaboo: "Mac 桌面",
-    mac_chrome: "Mac Chrome",
-    win_desktop: "Win 文件",
-    win_gui: "Win 桌面",
-    win_chrome: "Win Chrome",
+  const MCP_KIND_LABELS = {
+    desktop: "文件",
+    peekaboo: "桌面",
+    gui: "桌面",
+    chrome: "Chrome",
   };
+
+  function resolveMcpServerLabel(serverName) {
+    const raw = String(serverName || "").trim();
+    if (!raw) return "远程工具";
+    const m = raw.match(/^([a-z0-9_]+)_(desktop|peekaboo|gui|chrome)$/i);
+    if (m) {
+      const prefix = m[1].toLowerCase();
+      const kind = MCP_KIND_LABELS[m[2].toLowerCase()] || m[2];
+      const hit = state.nodes.find((n) => {
+        const np = (n.mcpPrefix || n.id || "").toLowerCase().replace(/-/g, "_");
+        return np === prefix;
+      });
+      if (hit && hit.name) return `${hit.name} ${kind}`;
+    }
+    return raw;
+  }
 
   function shortPathName(p) {
     if (!p) return "";
@@ -2465,7 +2480,7 @@
       return { verb: "🤖 管理子智能体", target: String(inp.Action || ""), dim: true, subagent: true };
     }
     if (rawName === "call_mcp_tool" && inp && typeof inp === "object") {
-      const srv = MCP_SERVER_LABELS[inp.ServerName] || inp.ServerName || "远程工具";
+      const srv = resolveMcpServerLabel(inp.ServerName);
       const tn = inp.ToolName || "调用";
       const args = (inp.Arguments && typeof inp.Arguments === "object") ? inp.Arguments : {};
       const argVal = args.path || args.Path || args.CommandLine || args.command || args.url || args.app || args.window_id || args.query || "";
@@ -3357,12 +3372,18 @@
     $("quota-modal").classList.add("hidden");
   }
 
+  function applyNodesList(nextNodes) {
+    state.nodes = Array.isArray(nextNodes) ? nextNodes : [];
+    renderNodeStatusBar();
+    renderTopContext();
+    renderSessions();
+    renderWelcomeFavorites();
+    window.dispatchEvent(new CustomEvent("meshpilot:nodes-updated", { detail: { nodes: state.nodes } }));
+  }
+
   function loadNodes() {
     return api("/hub/api/nodes").then((r) => {
-      state.nodes = r.nodes || [];
-      renderNodeStatusBar();
-      renderTopContext();
-      renderSessions();
+      applyNodesList(r.nodes || []);
     }).catch(() => {});
   }
 
@@ -4908,7 +4929,11 @@
           <span class="menu-item-sub">${esc(n.online ? "在线" : "离线")}</span>
         </span>
       </div>`;
-    }).join("");
+    }).join("") + `
+      <div class="node-menu-divider"></div>
+      <div class="menu-item node-menu-manage" data-open-devices="1">
+        <span>＋ 管理设备 / 命名与接入…</span>
+      </div>`;
     $("pill-node").classList.add("menu-open");
     menu.classList.remove("hidden");
     positionMenu($("pill-node"), menu);
@@ -5138,7 +5163,7 @@
     if (sec) sec.classList.remove("hidden");
     box.innerHTML = otherFavs.map((f) => `
       <span class="fav-chip" data-fav-node="${esc(f.nodeId)}" data-fav-dir="${esc(f.projectDir)}">
-        <span>${esc(f.nodeId === "win" ? "Win" : f.nodeId === "cloud" ? "云端" : "Mac")} · ${esc(f.label)}</span>
+        <span>${esc(compactNodeLabel(findNode(f.nodeId)))} · ${esc(f.label)}</span>
         <span data-del-fav="${esc(f.id)}" style="color:var(--text-light);padding:0 2px;">✕</span>
       </span>
     `).join("");
@@ -6091,6 +6116,13 @@
   $("pill-dir").addEventListener("click", openDirModal);
 
   $("node-menu").addEventListener("click", async (e) => {
+    const devBtn = e.target.closest("[data-open-devices]");
+    if (devBtn) {
+      e.stopPropagation();
+      closeMenus();
+      window.MeshPilotDevices?.open?.();
+      return;
+    }
     const rdpBtn = e.target.closest("[data-open-rdp]");
     if (rdpBtn) {
       e.stopPropagation();
@@ -6107,6 +6139,12 @@
     const defDir = findNode(nodeId).defaultDir || "";
     await updateContextBinding({ nodeId, projectDir: defDir });
   });
+
+  if ($("node-status-bar")) {
+    $("node-status-bar").addEventListener("click", () => {
+      window.MeshPilotDevices?.open?.();
+    });
+  }
 
   $("model-search").addEventListener("input", (e) => renderModelList(e.target.value));
   $("model-menu").addEventListener("click", async (e) => {
@@ -6808,6 +6846,8 @@
   // 向独立模块（如远程桌面 rdp.js、悬浮浏览器、自动化管理）暴露安全桥接接口
   window.MeshPilotBridge = {
     getNodes: () => state.nodes,
+    setNodes: (list) => applyNodesList(list),
+    refreshNodes: () => loadNodes(),
     getLocalClientNodeId: () => LOCAL_CLIENT_NODE_ID,
     isLocalClientNode: (nodeId) => isLocalClientNode(nodeId),
     getNodeDisplayName: (nodeId) => nodeDisplayName(nodeId),

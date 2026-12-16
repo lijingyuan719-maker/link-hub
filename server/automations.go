@@ -496,7 +496,15 @@ func (m *AutomationManager) validateAndNormalize(t *AutomationTask, now time.Tim
 	}
 	t.NodeID = strings.TrimSpace(t.NodeID)
 	if t.NodeID == "" {
-		t.NodeID = "mac"
+		if m.nodes != nil {
+			t.NodeID = m.nodes.DefaultNodeID()
+		} else {
+			t.NodeID = "mac"
+		}
+	} else if m.nodes != nil {
+		if cfg, ok := m.nodes.ResolveNode(t.NodeID); ok {
+			t.NodeID = cfg.ID
+		}
 	}
 	t.ProjectDir = strings.TrimSpace(t.ProjectDir)
 	if t.ProjectDir == "" && m.nodes != nil {

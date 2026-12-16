@@ -135,6 +135,7 @@
           </span>
         </div>
         <div class="sidebar-foot-right">
+          <button id="devices-manage-btn" class="logout-link" type="button" title="管理已接入设备、重命名或新增电脑">设备</button>
           <button id="client-update-btn" class="logout-link client-update-link" type="button" title="查看客户端版本与一键更新">客户端</button>
           <button id="logout-btn" class="logout-link" type="button" title="退出登录">退出</button>
         </div>
@@ -842,6 +843,36 @@
     </div>
   </div>
 
+  <!-- 动态设备管理与命名弹窗 -->
+  <div id="devices-modal" class="modal-backdrop hidden">
+    <div class="modal-card devices-modal-card">
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <span id="devices-modal-title" class="modal-title">设备管理与命名</span>
+          <span id="devices-count-badge" class="modal-badge">0/0 在线</span>
+        </div>
+        <div class="todo-head-actions">
+          <button id="devices-new-btn" class="btn-primary auto-head-new-btn" type="button">＋ 接入新设备</button>
+          <button id="devices-close-btn" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="devices-error" class="task-error hidden" role="status"></div>
+      <div id="devices-body" class="devices-body"></div>
+      <div id="devices-foot" class="modal-foot hidden">
+        <div class="ast-foot-left">
+          <button id="devices-form-delete" class="btn-danger-ghost hidden" type="button">删除设备</button>
+          <span id="devices-foot-hint" class="auto-foot-hint"></span>
+        </div>
+        <div class="modal-foot-right">
+          <button id="devices-form-cancel" class="btn-ghost" type="button">返回</button>
+          <button id="devices-form-save" class="btn-primary" type="button">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 轻量 Toast 提示容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
@@ -856,6 +887,7 @@
   <script src="/automations.js"></script>
   <script src="/todos.js"></script>
   <script src="/assistants.js"></script>
+  <script src="/devices.js"></script>
   <script src="/client-update.js"></script>
 </body>
 </html>

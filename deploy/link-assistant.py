@@ -213,7 +213,7 @@ def main():
     p_disp.add_argument("assistant", help="助理 slug 或 ID")
     p_disp.add_argument("--title", required=True, help="简短任务名（展示给用户看，如：查飞书席位）")
     p_disp.add_argument("--prompt", required=True, help="清晰独立的任务描述与验收要求")
-    p_disp.add_argument("--node", default="", help="可选覆盖目标电脑（mac|win|cloud）")
+    p_disp.add_argument("--node", default="", help="可选覆盖目标设备（支持设备 ID、名称或别称）")
     p_disp.add_argument("--dir", default="", help="可选覆盖工作目录")
     p_disp.add_argument("--json", action="store_true")
 

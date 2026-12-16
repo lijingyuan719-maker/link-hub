@@ -120,17 +120,92 @@ func matchSkillsForPrompt(skills []ProjectSkillItem, userText string) []ProjectS
 	return out
 }
 
+func formatDeviceRosterPrompt(allNodes []NodeStatus) string {
+	if len(allNodes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[已接入设备名录（用户会直接叫设备名或别称而不只按系统称呼，请按名称精准匹配对应设备的工具与节点 ID）]:\n")
+	for _, st := range allNodes {
+		name := strings.TrimSpace(st.Name)
+		if name == "" {
+			name = st.ID
+		}
+		b.WriteString("- ")
+		b.WriteString(name)
+		b.WriteString(" (id=")
+		b.WriteString(st.ID)
+		if len(st.Aliases) > 0 {
+			b.WriteString(", 别称=")
+			b.WriteString(strings.Join(st.Aliases, "/"))
+		}
+		b.WriteString(", os=")
+		b.WriteString(st.OS)
+		if st.IsCloudHost() {
+			b.WriteString(", 在线) | 工具: 云端本机工具")
+		} else {
+			if st.Online {
+				b.WriteString(", 在线")
+			} else {
+				b.WriteString(", 离线")
+			}
+			b.WriteString(")")
+			if st.HasLocalMCP {
+				prefix := st.EffectiveMCPPrefix()
+				svcs := mcpServicesForOS(st.OS)
+				tools := make([]string, 0, len(svcs))
+				for _, s := range svcs {
+					tools = append(tools, prefix+"_"+s[0])
+				}
+				b.WriteString(" | MCP: ")
+				b.WriteString(strings.Join(tools, ", "))
+			}
+			if st.SupportsRDP {
+				b.WriteString(" | 抓屏/传文件: link-snap ")
+				b.WriteString(st.ID)
+				if !st.HasLocalMCP {
+					b.WriteString(" (仅远程桌面模式)")
+				}
+			}
+		}
+		if strings.TrimSpace(st.Notes) != "" {
+			b.WriteString(" | 备注: ")
+			b.WriteString(truncateRunes(strings.TrimSpace(st.Notes), 60))
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
+	allNodes := a.nodes.ProbeAll(ctx)
 	var nodeInfo NodeStatus
-	for _, st := range a.nodes.ProbeAll(ctx) {
-		if st.ID == nodeID {
+	foundNode := false
+	for _, st := range allNodes {
+		if strings.EqualFold(st.ID, nodeID) {
 			nodeInfo = st
+			foundNode = true
 			break
+		}
+	}
+	if !foundNode {
+		if cfg, ok := a.nodes.ResolveNode(nodeID); ok {
+			for _, st := range allNodes {
+				if st.ID == cfg.ID {
+					nodeInfo = st
+					nodeID = cfg.ID
+					foundNode = true
+					break
+				}
+			}
 		}
 	}
 	nodeDesc := nodeID
 	if nodeInfo.Name != "" {
-		nodeDesc = fmt.Sprintf("%s (%s)", nodeInfo.Name, nodeID)
+		nodeDesc = fmt.Sprintf("%s (id=%s, os=%s)", nodeInfo.Name, nodeID, nodeInfo.OS)
+		if len(nodeInfo.Aliases) > 0 {
+			nodeDesc += " · 别称: " + strings.Join(nodeInfo.Aliases, "/")
+		}
 	}
 	dirText := projectDir
 	if strings.TrimSpace(dirText) == "" {
@@ -139,6 +214,9 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, 
 
 	var b strings.Builder
 	b.WriteString("[个人助手]: 以用户的目标和明确约束为准，在已授权范围内自主选择 Skill、接口、浏览器或本机工具；简单任务直接做，复杂任务拆成可验证的步骤，根据实际结果推进。用回执或状态核验结果，不把尝试当作完成。只有缺少关键信息、需要本人验证或将超出授权范围时才请用户介入。\n")
+	if roster := formatDeviceRosterPrompt(allNodes); roster != "" {
+		b.WriteString(roster)
+	}
 	b.WriteString("[上下文目标电脑]: ")
 	b.WriteString(nodeDesc)
 	b.WriteString("\n[目标工作目录]: ")
@@ -148,26 +226,40 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, 
 		b.WriteString(strings.TrimSpace(sessionID))
 	}
 	b.WriteString("\n[设备状态]: ")
-	if nodeInfo.HasLocalMCP && !nodeInfo.Online {
-		b.WriteString("离线 (" + nodeInfo.StatusText + ")\n")
-		b.WriteString("[约束]: 目标电脑当前离线，禁止伪造或降级为其它机器执行该电脑的本地操作；如任务无需本地操作可直接纯文本回答，否则明确告知用户目标设备离线。\n")
-	} else if nodeInfo.HasLocalMCP {
-		b.WriteString("在线 (" + nodeInfo.StatusText + ")\n")
-		if nodeID == "mac" {
-			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 MacBook Air。操作 Mac 时使用目标机工具 mac_desktop、mac_peekaboo、mac_chrome 或已授权的 Link 远程桌面。已授权任务内的普通确认可在核对弹窗后直接代点并核验结果；需要本人认证或新增权限时不得视作已获同意。不要用云端本机文件或命令冒充 Mac；严禁扫描 ~/Library/CloudStorage、OneDrive 或 iCloud。\n")
-		} else if nodeID == "win" {
-			b.WriteString("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的 Windows。操作 Windows 文件/PowerShell/手机 ADB/桌面 GUI/Chrome 浏览器请使用已连接的 MCP 工具  win_desktop（文件与 PowerShell，含手机 C:\\remote-agent-hub\\bin\\adb.cmd）、win_gui（Windows 桌面 GUI agent-desktop）、win_chrome（Windows Chrome 浏览器），严禁调用云端本机 run_command/view_file/list_dir 冒充 Windows 本机。\n")
-		}
-	} else {
+	if nodeInfo.IsCloudHost() {
 		b.WriteString("云端服务器本机在线\n")
 		b.WriteString("[约束]: 维护腾讯云 Linux 本机时工作目录请使用 /opt/remote-agent-hub/workspace（如为迁移会话，执行命令前请显式使用腾讯云真实路径或 cd /opt/remote-agent-hub/workspace）。\n")
+	} else if !nodeInfo.Online {
+		b.WriteString("离线 (" + nodeInfo.StatusText + ")\n")
+		b.WriteString("[约束]: 目标电脑「" + nodeInfo.Name + "」当前离线，禁止伪造或降级为其它机器执行该电脑的本地操作；如任务无需本地操作可直接纯文本回答，否则明确告知用户该设备离线。\n")
+	} else if !nodeInfo.HasLocalMCP && nodeInfo.SupportsRDP {
+		b.WriteString("在线 (" + nodeInfo.StatusText + ")\n")
+		b.WriteString(fmt.Sprintf("[约束]: 当前对话运行在腾讯云 Linux 上，目标电脑「%s」(id=%s, os=%s) 为仅远程桌面/文件模式（未挂载本地 MCP）。可通过 link-snap %s 查看屏幕或 link-media put --node %s 获取文件；严禁调用云端本机命令冒充目标设备。\n", nodeInfo.Name, nodeInfo.ID, nodeInfo.OS, nodeInfo.ID, nodeInfo.ID))
+	} else {
+		b.WriteString("在线 (" + nodeInfo.StatusText + ")\n")
+		prefix := nodeInfo.EffectiveMCPPrefix()
+		switch nodeInfo.OS {
+		case "macos":
+			b.WriteString(fmt.Sprintf("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的「%s」(id=%s, macOS)。操作该设备请使用目标机工具 %s_desktop、%s_peekaboo、%s_chrome 或已授权的 Link 远程桌面（link-snap %s）。已授权任务内的普通确认可在核对弹窗后直接代点并核验结果；需要本人认证或新增权限时不得视作已获同意。不要用云端本机文件或命令冒充目标 Mac；严禁扫描 ~/Library/CloudStorage、OneDrive 或 iCloud。\n",
+				nodeInfo.Name, nodeInfo.ID, prefix, prefix, prefix, nodeInfo.ID))
+		case "windows":
+			adbHint := ""
+			if nodeInfo.ID == "win" {
+				adbHint = "，含手机 C:\\remote-agent-hub\\bin\\adb.cmd"
+			}
+			b.WriteString(fmt.Sprintf("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的「%s」(id=%s, Windows)。操作该设备文件/PowerShell/桌面 GUI/Chrome 浏览器请使用已连接的 MCP 工具 %s_desktop（文件与 PowerShell%s）、%s_gui（Windows 桌面 GUI agent-desktop）、%s_chrome（Windows Chrome 浏览器）以及 link-snap %s，严禁调用云端本机 run_command/view_file/list_dir 冒充目标 Windows 本机。\n",
+				nodeInfo.Name, nodeInfo.ID, prefix, adbHint, prefix, prefix, nodeInfo.ID))
+		default:
+			b.WriteString(fmt.Sprintf("[约束]: 当前对话运行在腾讯云 Linux 上，但目标电脑是用户的「%s」(id=%s, %s)。操作该设备请使用已连接的 MCP 工具 %s_desktop、%s_chrome（以及 link-snap %s），严禁调用云端本机工具冒充目标设备。\n",
+				nodeInfo.Name, nodeInfo.ID, nodeInfo.OS, prefix, prefix, nodeInfo.ID))
+		}
 	}
 
 	// 并行探测目标工作目录的 AGENTS.md/Agent.md 与可用 Skill 渐进式索引
 	next := prev
-	sameAsHubRoot := !nodeInfo.HasLocalMCP && strings.TrimSpace(projectDir) != "" &&
+	sameAsHubRoot := nodeInfo.IsCloudHost() && strings.TrimSpace(projectDir) != "" &&
 		filepath.Clean(projectDir) == filepath.Clean(a.workspaceDir)
-	nodeReachable := !nodeInfo.HasLocalMCP || nodeInfo.Online
+	nodeReachable := nodeInfo.IsCloudHost() || nodeInfo.Online
 
 	var rule ProjectAgentRule
 	var skillIdx ProjectSkillIndex
@@ -213,10 +305,10 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, 
 	if nodeReachable {
 		if len(skillIdx.Skills) > 0 {
 			toolHint := "本机工具"
-			if nodeID == "mac" {
-				toolHint = "mac_desktop"
-			} else if nodeID == "win" {
-				toolHint = "win_desktop"
+			if nodeInfo.HasLocalMCP {
+				toolHint = nodeInfo.EffectiveMCPPrefix() + "_desktop"
+			} else if !nodeInfo.IsCloudHost() {
+				toolHint = "目标设备工具"
 			}
 			curSkillsKey := fmt.Sprintf("%s|%s|%s", nodeID, strings.TrimSpace(projectDir), skillIdx.Hash)
 			if forceFullRefresh || curSkillsKey != prev.skillsKey || prev.skillsTurns >= 6 {

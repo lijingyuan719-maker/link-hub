@@ -166,7 +166,7 @@ def build_common_payload(args) -> dict:
 def add_common_create_args(p: argparse.ArgumentParser):
     p.add_argument("--name", required=True, help="任务名称（会直接展示在左侧 ⏰ 自动化列表）")
     p.add_argument("--prompt", required=True, help="到点自动发送给 Agent 的完整执行指令")
-    p.add_argument("--node", default="mac", help="目标节点 ID（mac / win / cloud），默认 mac")
+    p.add_argument("--node", default="mac", help="目标设备 ID、名称或别称（如 mac / win / 家里台式机 / cloud），默认 mac")
     p.add_argument("--dir", default="", help="目标工作目录（建议显式指定）")
     p.add_argument("--session", default="", help="绑定当前会话 ID（传入则自动启用 reuse_session 回到原对话继续）")
     p.add_argument("--origin-session", default="", help="记录派发该自动化的来源会话 ID（用于待办/通知一键回到派发上下文）")

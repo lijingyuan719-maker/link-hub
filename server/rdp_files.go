@@ -15,7 +15,7 @@ import (
 // HandleFilesList 代理列出目标电脑指定目录的文件与子目录
 func (p *RDPProxy) HandleFilesList(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持远程文件浏览"})
 		return
@@ -45,7 +45,7 @@ func (p *RDPProxy) HandleFilesList(w http.ResponseWriter, r *http.Request) {
 func (p *RDPProxy) HandleFilesDownload(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
 	filePath := strings.TrimSpace(r.URL.Query().Get("path"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持文件下载"})
 		return
@@ -87,7 +87,7 @@ func (p *RDPProxy) HandleFilesUpload(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持文件上传"})
 		return
@@ -127,8 +127,8 @@ func (p *RDPProxy) HandleFilesTransfer(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
 		return
 	}
-	srcCfg, ok1 := p.nodes.FindNode(strings.TrimSpace(reqBody.FromNode))
-	dstCfg, ok2 := p.nodes.FindNode(strings.TrimSpace(reqBody.ToNode))
+	srcCfg, ok1 := p.nodes.ResolveNode(strings.TrimSpace(reqBody.FromNode))
+	dstCfg, ok2 := p.nodes.ResolveNode(strings.TrimSpace(reqBody.ToNode))
 	if !ok1 || !ok2 || !srcCfg.SupportsRDP || !dstCfg.SupportsRDP || srcCfg.Token == "" || dstCfg.Token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "源或目标设备不支持跨机文件传输"})
 		return

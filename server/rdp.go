@@ -105,7 +105,7 @@ func (p *RDPProxy) fetchNodeInfo(ctx context.Context, cfg NodeConfig) (map[strin
 // HandleInfo 返回指定节点的显示器清单、编码能力与权限状态
 func (p *RDPProxy) HandleInfo(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持远程桌面"})
 		return
@@ -127,7 +127,7 @@ func (p *RDPProxy) HandleInfo(w http.ResponseWriter, r *http.Request) {
 // HandleClipboard 代理读取或写入目标电脑的系统剪贴板文本
 func (p *RDPProxy) HandleClipboard(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持远程桌面剪贴板"})
 		return
@@ -175,7 +175,7 @@ func (p *RDPProxy) HandleClipboard(w http.ResponseWriter, r *http.Request) {
 // HandleP2POffer 代理 WebRTC P2P SDP Offer 到目标电脑的打洞伴生进程，返回含 ICE 候选地址的 SDP Answer
 func (p *RDPProxy) HandleP2POffer(w http.ResponseWriter, r *http.Request) {
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "该设备暂不支持 P2P 信令"})
 		return
@@ -280,7 +280,7 @@ func (p *RDPProxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	nodeID := strings.TrimSpace(r.URL.Query().Get("node"))
-	cfg, ok := p.nodes.FindNode(nodeID)
+	cfg, ok := p.nodes.ResolveNode(nodeID)
 	if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" {
 		http.Error(w, "该设备暂不支持远程桌面", http.StatusBadRequest)
 		return

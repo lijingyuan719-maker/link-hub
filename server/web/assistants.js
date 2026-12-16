@@ -374,14 +374,17 @@
   function buildNodeOptions(selectedNode) {
     const rawNodes = bridge()?.getNodes?.() || [];
     const fallback = [
-      { id: "mac", name: "MacBook Air" },
+      { id: "mac", name: "Mac" },
       { id: "win", name: "Windows" },
-      { id: "cloud", name: "腾讯云主机" },
+      { id: "cloud", name: "云端主机" },
     ];
     const nodes = rawNodes.length ? rawNodes : fallback;
-    return nodes.map((n) => {
+    const hasSelected = nodes.some((n) => n.id === selectedNode);
+    const list = hasSelected || !selectedNode ? nodes : [...nodes, { id: selectedNode, name: selectedNode }];
+    return list.map((n) => {
       const sel = n.id === selectedNode ? " selected" : "";
-      return `<option value="${esc(n.id)}"${sel}>${esc(n.name || n.id)} (${esc(n.id)})</option>`;
+      const label = bridge()?.getNodeDisplayName?.(n.id) || n.name || n.id;
+      return `<option value="${esc(n.id)}"${sel}>${esc(label)} (${esc(n.id)})</option>`;
     }).join("");
   }
 

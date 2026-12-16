@@ -72,20 +72,18 @@ func (c *codexRuntime) command(title bool) *exec.Cmd {
 		env = append(env, "HTTPS_PROXY="+c.proxy, "HTTP_PROXY="+c.proxy, "NO_PROXY=127.0.0.1,localhost")
 	}
 	if !title {
-		for _, cfg := range c.nodes.nodes {
-			if !cfg.HasLocalMCP || cfg.Token == "" {
+		for _, cfg := range c.nodes.ListNodes() {
+			if !cfg.HasLocalMCP || cfg.Token == "" || cfg.BaseURL == "" {
 				continue
 			}
-			key := strings.ToUpper(cfg.ID) + "_MCP_TOKEN"
-			env = append(env, key+"="+cfg.Token)
-			services := [][2]string{{"desktop", "desktop-commander"}, {"chrome", "chrome-devtools"}}
-			if cfg.ID == "mac" {
-				services = append(services, [2]string{"peekaboo", "peekaboo"})
-			} else if cfg.ID == "win" {
-				services = append(services, [2]string{"gui", "agent-desktop"})
+			prefixName := cfg.EffectiveMCPPrefix()
+			if prefixName == "" {
+				continue
 			}
-			for _, svc := range services {
-				prefix := "mcp_servers." + cfg.ID + "_" + svc[0] + "."
+			key := strings.ToUpper(prefixName) + "_MCP_TOKEN"
+			env = append(env, key+"="+cfg.Token)
+			for _, svc := range mcpServicesForOS(cfg.OS) {
+				prefix := "mcp_servers." + prefixName + "_" + svc[0] + "."
 				url := strings.TrimRight(cfg.BaseURL, "/") + "/" + svc[1] + "/mcp"
 				args = append(args, "-c", prefix+"url="+strconv.Quote(url), "-c", prefix+"bearer_token_env_var="+strconv.Quote(key))
 			}

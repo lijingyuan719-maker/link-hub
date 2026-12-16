@@ -327,7 +327,17 @@ func main() {
 	}
 
 	auth := NewAuthManager(opencodePass)
+	nodesPath := envOr("AGENTHUB_NODES_PATH", filepath.Join(filepath.Dir(favPath), "hub-nodes.json"))
+	agyMCPPath := strings.TrimSpace(os.Getenv("AGY_MCP_CONFIG_PATH"))
+	if agyMCPPath == "" && adapterName == "agy" {
+		if _, err := os.Stat("/root/.gemini/config/mcp_config.json"); err == nil {
+			agyMCPPath = "/root/.gemini/config/mcp_config.json"
+		}
+	}
 	nodes := NewNodeManager(macToken, winToken, favPath)
+	if err := nodes.ConfigurePersistence(nodesPath, agyMCPPath); err != nil {
+		log.Printf("初始化设备配置存储失败（回退默认配置）: %v", err)
+	}
 	rdp := NewRDPProxy(nodes)
 	browserPreview := NewBrowserPreviewProxy(nodes)
 	uploads := NewTempUploadStore("/tmp/agenthub-uploads")
@@ -394,6 +404,7 @@ func main() {
 		log.Fatalf("初始化专属 AI 助理管理器失败: %v", err)
 	}
 	assistants.SetWorkspaceDeps(todos, automations)
+	assistants.SetNodes(nodes)
 	if hub, ok := brain.(*CLIHub); ok {
 		hub.SetAssistants(assistants)
 	}
@@ -523,9 +534,72 @@ func main() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	// 终端节点探测与目录浏览
+	// 终端节点探测、动态设备管理与目录浏览
 	mux.HandleFunc("GET /hub/api/nodes", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes.ProbeAll(r.Context())})
+	}))
+	mux.HandleFunc("POST /hub/api/nodes", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var req NodeCreateInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		cfg, setup, err := nodes.CreateNode(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"node":  cfg,
+			"setup": setup,
+			"nodes": nodes.ProbeAll(r.Context()),
+		})
+	}))
+	mux.HandleFunc("PATCH /hub/api/nodes/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		var req NodeUpdateInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		cfg, setup, err := nodes.UpdateNode(nodeID, req)
+		if err != nil {
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "未找到设备") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"node":  cfg,
+			"setup": setup,
+			"nodes": nodes.ProbeAll(r.Context()),
+		})
+	}))
+	mux.HandleFunc("DELETE /hub/api/nodes/{id}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		if err := nodes.DeleteNode(nodeID); err != nil {
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "未找到设备") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"nodes": nodes.ProbeAll(r.Context()),
+		})
+	}))
+	mux.HandleFunc("GET /hub/api/nodes/{id}/setup", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		nodeID := r.PathValue("id")
+		setup, err := nodes.GetNodeSetup(nodeID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"setup": setup})
 	}))
 	mux.HandleFunc("POST /hub/api/nodes/{id}/recover", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		nodeID := r.PathValue("id")

@@ -468,8 +468,17 @@ func (a *CLIHub) GetSessionInfo(id string) (HubSession, int, bool) {
 }
 
 func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool, assistantID string) (*HubSession, error) {
+	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
-		nodeID = "mac"
+		if a.nodes != nil {
+			nodeID = a.nodes.DefaultNodeID()
+		} else {
+			nodeID = "mac"
+		}
+	} else if a.nodes != nil {
+		if cfg, ok := a.nodes.ResolveNode(nodeID); ok {
+			nodeID = cfg.ID
+		}
 	}
 	title = strings.TrimSpace(title)
 	if title == "" {

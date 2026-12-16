@@ -71,8 +71,42 @@ def check_not_cloud_placeholder(path: str) -> None:
             raise RuntimeError(f"安全规范禁止读取云盘按需占位目录文件: {path}")
 
 
-def extract_filename(path: str, node: str) -> str:
-    if node == "win" or ("\\" in path and "/" not in path):
+def resolve_node_meta(raw_node: str) -> tuple:
+    """支持按节点 ID、设备名或别称解析出真实 (node_id, os_type)。"""
+    q = (raw_node or "cloud").strip()
+    if not q or q.lower() == "cloud":
+        return "cloud", "linux"
+    nodes_path = (
+        os.environ.get("AGENTHUB_NODES_PATH", "").strip()
+        or load_env_value("AGENTHUB_NODES_PATH")
+        or "/opt/remote-agent-hub/hub-nodes.json"
+    )
+    if os.path.isfile(nodes_path):
+        try:
+            with open(nodes_path, "r", encoding="utf-8") as fh:
+                items = json.load(fh)
+            if isinstance(items, list):
+                low = q.lower()
+                for rec in items:
+                    if str(rec.get("id") or "").strip().lower() == low:
+                        return str(rec.get("id")).strip(), str(rec.get("os") or "").strip().lower()
+                for rec in items:
+                    if str(rec.get("name") or "").strip().lower() == low:
+                        return str(rec.get("id")).strip(), str(rec.get("os") or "").strip().lower()
+                    for alias in rec.get("aliases") or []:
+                        if str(alias).strip().lower() == low:
+                            return str(rec.get("id")).strip(), str(rec.get("os") or "").strip().lower()
+        except Exception:
+            pass
+    if q.lower() == "win":
+        return "win", "windows"
+    if q.lower() == "mac":
+        return "mac", "macos"
+    return q, ""
+
+
+def extract_filename(path: str, node_os: str) -> str:
+    if node_os == "windows" or ("\\" in path and "/" not in path):
         name = ntpath.basename(path)
     else:
         name = posixpath.basename(path.replace("\\", "/"))
@@ -236,9 +270,10 @@ def cmd_put(args, cli: HubMediaClient) -> int:
     src_path = args.path.strip()
     check_not_cloud_placeholder(src_path)
     max_bytes = resolve_max_bytes()
-    filename = (args.name or "").strip() or extract_filename(src_path, args.node)
+    node_id, node_os = resolve_node_meta(args.node)
+    filename = (args.name or "").strip() or extract_filename(src_path, node_os)
 
-    if args.node == "cloud":
+    if node_id == "cloud":
         if not os.path.isfile(src_path):
             raise RuntimeError(f"云端文件不存在: {src_path}")
         size = os.path.getsize(src_path)
@@ -249,7 +284,7 @@ def cmd_put(args, cli: HubMediaClient) -> int:
         with open(src_path, "rb") as fh:
             data = fh.read()
     else:
-        data = cli.fetch_remote_file(args.node, src_path, max_bytes)
+        data = cli.fetch_remote_file(node_id, src_path, max_bytes)
         if not data:
             raise RuntimeError(f"目标文件为空，无法发布: {src_path}")
 
@@ -308,9 +343,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Link Hub 临时图片/文件分享 CLI（带 TTL 与限速下载）")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_put = sub.add_parser("put", help="将云端/Mac/Windows 文件发布为临时分享对象并返回 Markdown")
+    p_put = sub.add_parser("put", help="将云端或任意已接入设备的文件发布为临时分享对象并返回 Markdown")
     p_put.add_argument("path", help="目标文件绝对路径")
-    p_put.add_argument("--node", choices=["cloud", "mac", "win"], default="cloud", help="文件所在节点（默认 cloud）")
+    p_put.add_argument("--node", default="cloud", help="文件所在设备 ID、名称或别称（默认 cloud）")
     p_put.add_argument("--ttl", default="24h", help="过期时间，如 30m / 6h / 24h / 7d（默认 24h）")
     p_put.add_argument("--name", default="", help="自定义展示文件名（默认取原文件名）")
     p_put.add_argument("--json", action="store_true", help="输出 JSON")

@@ -28,15 +28,36 @@ import (
 
 // NodeConfig 定义终端机器的连接配置
 type NodeConfig struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	OS          string `json:"os"`
-	DefaultDir  string `json:"defaultDir"`
-	BaseURL     string `json:"-"` // http://127.0.0.1:18101
-	RDPURL      string `json:"-"` // http://127.0.0.1:18201
-	Token       string `json:"-"`
-	HasLocalMCP bool   `json:"hasLocalMcp"`
-	SupportsRDP bool   `json:"supportsRdp"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Aliases     []string `json:"aliases,omitempty"`
+	OS          string   `json:"os"`
+	DefaultDir  string   `json:"defaultDir"`
+	BaseURL     string   `json:"-"` // http://127.0.0.1:18101
+	RDPURL      string   `json:"-"` // http://127.0.0.1:18201
+	Token       string   `json:"-"`
+	MCPPrefix   string   `json:"mcpPrefix,omitempty"`
+	MCPPort     int      `json:"mcpPort,omitempty"`
+	RDPPort     int      `json:"rdpPort,omitempty"`
+	HasLocalMCP bool     `json:"hasLocalMcp"`
+	SupportsRDP bool     `json:"supportsRdp"`
+	BuiltIn     bool     `json:"builtIn,omitempty"`
+	Notes       string   `json:"notes,omitempty"`
+}
+
+// IsCloudHost 判断该节点是否为当前运行的云端本机（无本地 MCP 隧道也无 RDP 远控隧道）
+func (c NodeConfig) IsCloudHost() bool {
+	return !c.HasLocalMCP && !c.SupportsRDP
+}
+
+// EffectiveMCPPrefix 返回该节点在 AI 引擎中注册的 MCP 工具前缀（例如 mac / win / win_home）
+func (c NodeConfig) EffectiveMCPPrefix() string {
+	raw := strings.TrimSpace(c.MCPPrefix)
+	if raw == "" {
+		raw = strings.TrimSpace(c.ID)
+	}
+	raw = strings.ToLower(strings.ReplaceAll(raw, "-", "_"))
+	return raw
 }
 
 // NodeStatus 表示终端机器实时探测状态
@@ -65,7 +86,10 @@ type FavoriteProject struct {
 
 // NodeManager 管理所有受控机器、目录浏览、项目规则/Skill 索引和常用项目收藏
 type NodeManager struct {
+	mu               sync.RWMutex
 	nodes            []NodeConfig
+	nodesPath        string
+	agyMCPConfigPath string
 	favPath          string
 	favMu            sync.Mutex
 	httpCli          *http.Client
@@ -96,6 +120,10 @@ func envDefault(key, def string) string {
 
 // NewNodeManager 初始化设备清单（支持通过环境变量覆盖节点名称、默认工作目录与隧道地址）
 func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
+	macURL := envDefault("MAC_NODE_URL", "http://127.0.0.1:18101")
+	macRDP := envDefault("MAC_RDP_URL", "http://127.0.0.1:18201")
+	winURL := envDefault("WIN_NODE_URL", "http://127.0.0.1:18102")
+	winRDP := envDefault("WIN_RDP_URL", "http://127.0.0.1:18202")
 	return &NodeManager{
 		nodes: []NodeConfig{
 			{
@@ -103,22 +131,30 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				Name:        envDefault("MAC_NODE_NAME", "Mac Node"),
 				OS:          "macos",
 				DefaultDir:  envDefault("MAC_NODE_DIR", "/workspace/mac"),
-				BaseURL:     envDefault("MAC_NODE_URL", "http://127.0.0.1:18101"),
-				RDPURL:      envDefault("MAC_RDP_URL", "http://127.0.0.1:18201"),
+				BaseURL:     macURL,
+				RDPURL:      macRDP,
 				Token:       macToken,
+				MCPPrefix:   "mac",
+				MCPPort:     loopbackPortFromURL(macURL),
+				RDPPort:     loopbackPortFromURL(macRDP),
 				HasLocalMCP: true,
 				SupportsRDP: true,
+				BuiltIn:     true,
 			},
 			{
 				ID:          "win",
 				Name:        envDefault("WIN_NODE_NAME", "Windows Node"),
 				OS:          "windows",
 				DefaultDir:  envDefault("WIN_NODE_DIR", "C:\\workspace"),
-				BaseURL:     envDefault("WIN_NODE_URL", "http://127.0.0.1:18102"),
-				RDPURL:      envDefault("WIN_RDP_URL", "http://127.0.0.1:18202"),
+				BaseURL:     winURL,
+				RDPURL:      winRDP,
 				Token:       winToken,
+				MCPPrefix:   "win",
+				MCPPort:     loopbackPortFromURL(winURL),
+				RDPPort:     loopbackPortFromURL(winRDP),
 				HasLocalMCP: true,
 				SupportsRDP: true,
+				BuiltIn:     true,
 			},
 			{
 				ID:          "cloud",
@@ -127,6 +163,7 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				DefaultDir:  envDefault("CLOUD_NODE_DIR", "/opt/meshpilot/workspace"),
 				HasLocalMCP: false,
 				SupportsRDP: false,
+				BuiltIn:     true,
 			},
 		},
 		favPath:          favPath,
@@ -273,19 +310,97 @@ func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool
 	return allKilled
 }
 
-// FindNode 按 ID 查找节点配置
+// ListNodes 线程安全返回所有已配置设备快照
+func (m *NodeManager) ListNodes() []NodeConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]NodeConfig, len(m.nodes))
+	for i, n := range m.nodes {
+		cp := n
+		if len(n.Aliases) > 0 {
+			cp.Aliases = append([]string(nil), n.Aliases...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// FindNode 按 ID 查找节点配置（忽略大小写）
 func (m *NodeManager) FindNode(id string) (NodeConfig, bool) {
+	key := strings.ToLower(strings.TrimSpace(id))
+	if key == "" {
+		return NodeConfig{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	for _, n := range m.nodes {
-		if n.ID == id {
-			return n, true
+		if strings.ToLower(n.ID) == key {
+			cp := n
+			if len(n.Aliases) > 0 {
+				cp.Aliases = append([]string(nil), n.Aliases...)
+			}
+			return cp, true
 		}
 	}
 	return NodeConfig{}, false
 }
 
+// ResolveNode 按 ID、设备名称或别称精确查找设备（支持“叫名儿”直接定位）
+func (m *NodeManager) ResolveNode(query string) (NodeConfig, bool) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return NodeConfig{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, n := range m.nodes {
+		if strings.ToLower(n.ID) == q {
+			cp := n
+			if len(n.Aliases) > 0 {
+				cp.Aliases = append([]string(nil), n.Aliases...)
+			}
+			return cp, true
+		}
+	}
+	for _, n := range m.nodes {
+		if strings.ToLower(strings.TrimSpace(n.Name)) == q {
+			cp := n
+			if len(n.Aliases) > 0 {
+				cp.Aliases = append([]string(nil), n.Aliases...)
+			}
+			return cp, true
+		}
+		for _, a := range n.Aliases {
+			if strings.ToLower(strings.TrimSpace(a)) == q {
+				cp := n
+				if len(n.Aliases) > 0 {
+					cp.Aliases = append([]string(nil), n.Aliases...)
+				}
+				return cp, true
+			}
+		}
+	}
+	return NodeConfig{}, false
+}
+
+// DefaultNodeID 返回默认首选设备 ID（优先第一个非云端设备，否则回退 cloud）
+func (m *NodeManager) DefaultNodeID() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, n := range m.nodes {
+		if !n.IsCloudHost() {
+			return n.ID
+		}
+	}
+	if len(m.nodes) > 0 {
+		return m.nodes[0].ID
+	}
+	return "cloud"
+}
+
 func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict bool) (NodeStatus, bool, bool) {
 	st := NodeStatus{NodeConfig: cfg}
-	if !cfg.HasLocalMCP {
+	if cfg.IsCloudHost() {
 		st.Online = true
 		st.StatusText = "云端主机在线"
 		return st, false, false
@@ -297,6 +412,7 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 	}
 
 	rdpTimedOut := false
+	rdpStart := time.Now()
 	// 同步探测远程桌面隧道健康状态（不影响主 MCP 状态判断）
 	if cfg.SupportsRDP && cfg.RDPURL != "" {
 		rdpCtx, rdpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -310,6 +426,40 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 			rdpTimedOut = true
 		}
 		rdpCancel()
+	}
+
+	// 仅远程桌面/文件模式（不挂载本地 MCP 工具）
+	if !cfg.HasLocalMCP {
+		st.Online = st.RDPOnline
+		if st.RDPOnline {
+			st.LatencyMs = time.Since(rdpStart).Milliseconds()
+			st.StatusText = "在线 · 仅远程桌面"
+		} else if rdpTimedOut {
+			st.StatusText = "离线（远程桌面隧道无响应）"
+		} else {
+			st.StatusText = "离线（远程桌面隧道未连接）"
+		}
+		if autoEvict {
+			evictRDP := false
+			m.staleMu.Lock()
+			if m.staleRDPTimeouts == nil {
+				m.staleRDPTimeouts = make(map[string]int)
+			}
+			if rdpTimedOut {
+				m.staleRDPTimeouts[cfg.ID]++
+				if m.staleRDPTimeouts[cfg.ID] >= 2 {
+					evictRDP = true
+					m.staleRDPTimeouts[cfg.ID] = 0
+				}
+			} else {
+				m.staleRDPTimeouts[cfg.ID] = 0
+			}
+			m.staleMu.Unlock()
+			if evictRDP {
+				go m.tryEvictStalePorts(cfg, false, true)
+			}
+		}
+		return st, false, rdpTimedOut
 	}
 
 	start := time.Now()
@@ -387,9 +537,10 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 
 // ProbeAll 并发探测各终端在线状态，不隐瞒故障；若检测到连续半开僵死隧道则自动释放旧端口
 func (m *NodeManager) ProbeAll(ctx context.Context) []NodeStatus {
-	res := make([]NodeStatus, len(m.nodes))
+	snapshot := m.ListNodes()
+	res := make([]NodeStatus, len(snapshot))
 	var wg sync.WaitGroup
-	for i, n := range m.nodes {
+	for i, n := range snapshot {
 		wg.Add(1)
 		go func(idx int, cfg NodeConfig) {
 			defer wg.Done()
@@ -462,7 +613,7 @@ func (m *NodeManager) ListDirs(ctx context.Context, nodeID, reqPath string) (str
 		return "", "", nil, errors.New("已禁止扫描 OneDrive / iCloud 云盘按需占位目录")
 	}
 
-	if !cfg.HasLocalMCP {
+	if cfg.IsCloudHost() {
 		// 仅列出腾讯云本地目录
 		entries, err := os.ReadDir(target)
 		if err != nil {
@@ -482,6 +633,62 @@ func (m *NodeManager) ListDirs(ctx context.Context, nodeID, reqPath string) (str
 	if cfg.Token == "" {
 		return "", "", nil, errors.New("目标设备未配置访问令牌")
 	}
+
+	// 纯远程桌面节点（不挂载本地 MCP）时，走 RDP 文件服务列出远端目录
+	if !cfg.HasLocalMCP && cfg.SupportsRDP && cfg.RDPURL != "" {
+		listURL := fmt.Sprintf("%s/rdp/files/list?path=%s", strings.TrimRight(cfg.RDPURL, "/"), url.QueryEscape(target))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
+		if err != nil {
+			return "", "", nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		resp, err := m.httpCli.Do(req)
+		if err != nil {
+			return "", "", nil, err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode != http.StatusOK {
+			return "", "", nil, fmt.Errorf("远端目录读取失败 HTTP %d", resp.StatusCode)
+		}
+		var payload struct {
+			Path    string `json:"path"`
+			Parent  string `json:"parent"`
+			Entries []struct {
+				Name  string `json:"name"`
+				Path  string `json:"path"`
+				IsDir bool   `json:"isDir"`
+			} `json:"entries"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return "", "", nil, err
+		}
+		curPath := strings.TrimSpace(payload.Path)
+		if curPath == "" {
+			curPath = target
+		}
+		var dirs []DirEntry
+		for _, e := range payload.Entries {
+			if !e.IsDir || e.Name == "" || strings.HasPrefix(e.Name, ".") {
+				continue
+			}
+			full := e.Path
+			if full == "" {
+				full = joinRemotePath(cfg.OS, curPath, e.Name)
+			}
+			if isBlockedCloudPath(full) {
+				continue
+			}
+			dirs = append(dirs, DirEntry{Name: e.Name, Path: full})
+		}
+		sort.Slice(dirs, func(i, j int) bool { return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name) })
+		parent := payload.Parent
+		if parent == "" {
+			parent = parentRemotePath(cfg.OS, curPath)
+		}
+		return curPath, parent, dirs, nil
+	}
+
 	rawText, err := m.callDesktopCommanderListDir(ctx, cfg, target)
 	if err != nil {
 		return "", "", nil, err
@@ -638,7 +845,7 @@ func (m *NodeManager) ReadProjectAgentMD(ctx context.Context, nodeID, projectDir
 	}
 
 	// 1. 腾讯云本机目录直接读盘
-	if !cfg.HasLocalMCP {
+	if cfg.IsCloudHost() {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			base.Error = err.Error()
@@ -688,7 +895,7 @@ func (m *NodeManager) ReadProjectAgentMD(ctx context.Context, nodeID, projectDir
 	}
 
 	// 3. RDP 离线或未部署时，走 desktop-commander MCP 兜底读取
-	if cfg.BaseURL != "" {
+	if cfg.HasLocalMCP && cfg.BaseURL != "" {
 		return m.readAgentMDViaMCP(ctx, cfg, dir)
 	}
 	return base
@@ -933,7 +1140,7 @@ func parseSkillFrontmatter(raw, fallbackName string) (string, string) {
 }
 
 func deriveNodeHomeDir(cfg NodeConfig, projectDir string) string {
-	if !cfg.HasLocalMCP {
+	if cfg.IsCloudHost() {
 		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
 			return h
 		}
@@ -1047,7 +1254,7 @@ func (m *NodeManager) listSkillSubdirsRemote(ctx context.Context, cfg NodeConfig
 		}
 	}
 
-	if cfg.BaseURL == "" {
+	if !cfg.HasLocalMCP || cfg.BaseURL == "" {
 		return nil, ""
 	}
 	mcpCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
@@ -1102,7 +1309,7 @@ func (m *NodeManager) readSkillHeadRemote(ctx context.Context, cfg NodeConfig, s
 		}
 	}
 
-	if cfg.BaseURL == "" {
+	if !cfg.HasLocalMCP || cfg.BaseURL == "" {
 		return "", "", false
 	}
 	mcpCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
@@ -1176,7 +1383,7 @@ func (m *NodeManager) ReadProjectSkills(ctx context.Context, nodeID, projectDir 
 	}
 
 	// 1. 腾讯云本机直接读盘
-	if !cfg.HasLocalMCP {
+	if cfg.IsCloudHost() {
 		seen := make(map[string]struct{})
 		var items []ProjectSkillItem
 		for _, root := range roots {
