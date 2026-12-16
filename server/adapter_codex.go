@@ -140,7 +140,7 @@ type codexStream struct {
 }
 
 func (s *codexStream) publish(event string, fields map[string]any) {
-	if s.turn.hub == nil {
+	if s.turn.hub == nil || s.turn.silentStream {
 		return
 	}
 	fields["sessionID"] = s.turn.sessionID

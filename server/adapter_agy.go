@@ -434,6 +434,13 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	}
 	syncActive()
 
+	pubSSE := func(evType string, data map[string]any) {
+		if t.silentStream {
+			return
+		}
+		t.hub.publishSSE(evType, data)
+	}
+
 	appendReasoning := func(delta string) {
 		if delta == "" {
 			return
@@ -443,14 +450,14 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 			parts = append(parts, HubPart{Type: "reasoning", Text: delta})
 			activeReasoningIdx = len(parts) - 1
 			activeTextIdx = -1
-			t.hub.publishSSE("session.reasoning.started", map[string]any{
+			pubSSE("session.reasoning.started", map[string]any{
 				"sessionID":          sessionID,
 				"assistantMessageID": assistantMsgID,
 			})
 		} else {
 			parts[activeReasoningIdx].Text += delta
 		}
-		t.hub.publishSSE("session.reasoning.delta", map[string]any{
+		pubSSE("session.reasoning.delta", map[string]any{
 			"sessionID":          sessionID,
 			"assistantMessageID": assistantMsgID,
 			"delta":              delta,
@@ -467,14 +474,14 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 			parts = append(parts, HubPart{Type: "text", Text: delta})
 			activeTextIdx = len(parts) - 1
 			activeReasoningIdx = -1
-			t.hub.publishSSE("session.text.started", map[string]any{
+			pubSSE("session.text.started", map[string]any{
 				"sessionID":          sessionID,
 				"assistantMessageID": assistantMsgID,
 			})
 		} else {
 			parts[activeTextIdx].Text += delta
 		}
-		t.hub.publishSSE("session.text.delta", map[string]any{
+		pubSSE("session.text.delta", map[string]any{
 			"sessionID":          sessionID,
 			"assistantMessageID": assistantMsgID,
 			"delta":              delta,
@@ -569,13 +576,13 @@ readLoop:
 						idx = len(parts) - 1
 						toolIdxByStep[stepIndex] = idx
 
-						t.hub.publishSSE("session.tool.called", map[string]any{
+						pubSSE("session.tool.called", map[string]any{
 							"sessionID":          sessionID,
 							"assistantMessageID": assistantMsgID,
 							"id":                 toolID,
 							"input":              tp.Input,
 						})
-						t.hub.publishSSE("session.tool.progress", map[string]any{
+						pubSSE("session.tool.progress", map[string]any{
 							"sessionID":          sessionID,
 							"assistantMessageID": assistantMsgID,
 							"id":                 toolID,
@@ -586,7 +593,7 @@ readLoop:
 					} else if toolInfo != nil && toolInfo["parameters"] != nil {
 						parts[idx].Input = toolInfo["parameters"]
 						// 工具参数可能晚于首次 step_update 才完整到达，实时补推给前端确保步骤节点卡与参数摘要即时刷新
-						t.hub.publishSSE("session.tool.called", map[string]any{
+						pubSSE("session.tool.called", map[string]any{
 							"sessionID":          sessionID,
 							"assistantMessageID": assistantMsgID,
 							"id":                 toolID,
@@ -612,7 +619,7 @@ readLoop:
 						if isFailed {
 							parts[idx].Status = "error"
 							parts[idx].Output = output
-							t.hub.publishSSE("session.tool.error", map[string]any{
+							pubSSE("session.tool.error", map[string]any{
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
@@ -622,7 +629,7 @@ readLoop:
 						} else {
 							parts[idx].Status = "completed"
 							parts[idx].Output = output
-							t.hub.publishSSE("session.tool.success", map[string]any{
+							pubSSE("session.tool.success", map[string]any{
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
@@ -657,7 +664,7 @@ readLoop:
 		if parts[i].Type == "tool" && parts[i].Status == "running" {
 			if turnFailed {
 				parts[i].Status = "error"
-				t.hub.publishSSE("session.tool.error", map[string]any{
+				pubSSE("session.tool.error", map[string]any{
 					"sessionID":          sessionID,
 					"assistantMessageID": assistantMsgID,
 					"id":                 parts[i].ToolID,
@@ -665,7 +672,7 @@ readLoop:
 				})
 			} else {
 				parts[i].Status = "completed"
-				t.hub.publishSSE("session.tool.success", map[string]any{
+				pubSSE("session.tool.success", map[string]any{
 					"sessionID":          sessionID,
 					"assistantMessageID": assistantMsgID,
 					"id":                 parts[i].ToolID,
@@ -678,7 +685,7 @@ readLoop:
 	}
 
 	if activeTextIdx >= 0 && activeTextIdx < len(parts) && parts[activeTextIdx].Type == "text" && parts[activeTextIdx].Text != "" {
-		t.hub.publishSSE("session.text.ended", map[string]any{
+		pubSSE("session.text.ended", map[string]any{
 			"sessionID":          sessionID,
 			"assistantMessageID": assistantMsgID,
 			"text":               parts[activeTextIdx].Text,

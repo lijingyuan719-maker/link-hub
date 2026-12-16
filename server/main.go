@@ -1314,6 +1314,24 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc("GET /hub/api/sessions/{id}/tasks/{taskId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		hub, ok := brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持后台任务查看"})
+			return
+		}
+		meta, msg, found := hub.GetActiveTaskSnapshot(id, taskID)
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "该后台任务已结束或不存在"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"task":    meta,
+			"message": msg,
+		})
+	}))
 	mux.HandleFunc("DELETE /hub/api/sessions/{id}/queue/{queueId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		queueID := r.PathValue("queueId")
@@ -1327,27 +1345,6 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	}))
-	mux.HandleFunc("POST /hub/api/sessions/{id}/queue/{queueId}/parallel", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		queueID := r.PathValue("queueId")
-		hub, ok := brain.(*CLIHub)
-		if !ok {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持并发派发"})
-			return
-		}
-		receipt, err := hub.PromoteQueuedToParallel(r.Context(), id, queueID)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":            true,
-			"mode":          receipt.mode,
-			"taskId":        receipt.taskID,
-			"queueId":       receipt.queueID,
-			"userMessageId": receipt.userMessageID,
-		})
 	}))
 	mux.HandleFunc("POST /hub/api/sessions/{id}/interrupt", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

@@ -8017,6 +8017,92 @@ body.diagram-modal-open { overflow: hidden; }
 }
 .ast-search-src.worklog { background: rgba(16, 185, 129, 0.14); color: #059669; }
 .ast-search-src.session { background: rgba(139, 92, 246, 0.14); color: #7c3aed; }
+.ast-banner-btn.subtle {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-sub);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ast-banner-btn.subtle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+.ast-btn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  display: inline-block;
+}
+.ast-more-wrap {
+  position: relative;
+}
+.ast-more-trigger {
+  padding: 0 8px;
+  font-size: 15px;
+  letter-spacing: 1px;
+}
+.ast-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 144px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ast-more-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ast-more-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+.ast-more-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ctb-coalesce-note {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.bg-deliverable-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #10b981 12%, transparent);
+  color: #059669;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.bg-deliv-dot {
+  font-weight: 700;
+}
+
 .ast-search-snippet {
   font-size: 12px;
   line-height: 1.5;

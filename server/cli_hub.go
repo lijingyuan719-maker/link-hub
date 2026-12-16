@@ -48,11 +48,12 @@ type activeSubTurn struct {
 }
 
 type queuedPromptItem struct {
-	id         string
-	text       string
-	images     []PromptImage
-	model      *ModelRef
-	enqueuedAt int64
+	id            string
+	userMessageID string
+	text          string
+	images        []PromptImage
+	model         *ModelRef
+	enqueuedAt    int64
 }
 
 type cliEngine interface {
@@ -287,23 +288,41 @@ func (a *CLIHub) publishSSE(evType string, data map[string]any) {
 	}
 }
 
+func latestToolHintFromParts(parts []HubPart) string {
+	for i := len(parts) - 1; i >= 0; i-- {
+		if parts[i].Type == "tool" && parts[i].Status == "running" && parts[i].ToolName != "" {
+			return parts[i].ToolName
+		}
+	}
+	return ""
+}
+
 func (a *CLIHub) activeTasksLocked(id string) []HubActiveTask {
 	out := make([]HubActiveTask, 0, 1+len(a.subTurns[id]))
 	if meta := a.mainTurnMeta[id]; meta != nil {
-		out = append(out, *meta)
+		cp := *meta
+		if live := a.activeTurns[id]; live != nil {
+			cp.CurrentStep = latestToolHintFromParts(live.Parts)
+		}
+		out = append(out, cp)
 	} else if live := a.activeTurns[id]; live != nil {
 		out = append(out, HubActiveTask{
 			TaskID:             "main",
 			AssistantMessageID: live.ID,
 			ReplyToID:          live.ReplyToID,
 			Label:              live.TaskLabel,
+			CurrentStep:        latestToolHintFromParts(live.Parts),
 			StartedAt:          live.CreatedAt,
 			Parallel:           false,
 		})
 	}
 	for _, st := range a.subTurns[id] {
 		if st != nil {
-			out = append(out, st.meta)
+			cp := st.meta
+			if st.msg != nil {
+				cp.CurrentStep = latestToolHintFromParts(st.msg.Parts)
+			}
+			out = append(out, cp)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -385,17 +404,20 @@ func (a *CLIHub) sessionSummaryLocked(rec *cliSessionRecord) HubSession {
 	hs := sessionSummary(rec)
 	activeTasks := a.activeTasksLocked(rec.ID)
 	queued := a.queuedItemsLocked(rec.ID)
+	hasMain := a.turnDone[rec.ID] != nil || a.activeTurns[rec.ID] != nil
 	if len(activeTasks) > 0 {
 		hs.ActiveTasks = activeTasks
+	} else {
+		hs.ActiveTasks = nil
+	}
+	if hasMain {
 		hs.Busy = true
 		hs.Outcome = ""
 		hs.ResultID = ""
 		hs.ResultAt = 0
-		if earliest := a.earliestBusyStartedLocked(rec.ID); earliest > 0 {
-			hs.BusyStartedAt = earliest
+		if meta := a.mainTurnMeta[rec.ID]; meta != nil && meta.StartedAt > 0 {
+			hs.BusyStartedAt = meta.StartedAt
 		}
-	} else {
-		hs.ActiveTasks = nil
 	}
 	if len(queued) > 0 {
 		hs.QueuedCount = len(queued)
@@ -668,27 +690,70 @@ func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, erro
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
 	}
-	var liveList []*HubMessage
-	if live, ok := a.activeTurns[id]; ok && live != nil {
-		liveList = append(liveList, live)
-	}
-	for _, st := range a.subTurns[id] {
-		if st != nil && st.msg != nil {
-			liveList = append(liveList, st.msg)
-		}
-	}
-	sort.Slice(liveList, func(i, j int) bool {
-		if liveList[i].CreatedAt != liveList[j].CreatedAt {
-			return liveList[i].CreatedAt < liveList[j].CreatedAt
-		}
-		return liveList[i].ID < liveList[j].ID
-	})
-	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+len(liveList))
+	out := make([]HubMessage, len(rec.Messages), len(rec.Messages)+1)
 	copy(out, rec.Messages)
-	for _, live := range liveList {
+	// 仅在前台聊天流中呈现主线正在生成的回复；后台派发的子任务静默运行，完成后再整卡交付，避免多流互顶刷屏
+	if live, ok := a.activeTurns[id]; ok && live != nil {
 		out = append(out, cloneHubMessage(live))
 	}
 	return out, nil
+}
+
+// ActiveBackgroundWorkersPrompt 返回当前会话正在后台静默执行的派发子任务列表，供主助理实时感知与调度。
+func (a *CLIHub) ActiveBackgroundWorkersPrompt(sessionID string) string {
+	a.mu.Lock()
+	subs := a.subTurns[sessionID]
+	if len(subs) == 0 {
+		a.mu.Unlock()
+		return ""
+	}
+	tasks := make([]HubActiveTask, 0, len(subs))
+	for _, st := range subs {
+		if st == nil {
+			continue
+		}
+		cp := st.meta
+		if st.msg != nil {
+			cp.CurrentStep = latestToolHintFromParts(st.msg.Parts)
+		}
+		tasks = append(tasks, cp)
+	}
+	a.mu.Unlock()
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].StartedAt < tasks[j].StartedAt })
+	var b strings.Builder
+	b.WriteString("\n<ACTIVE_BACKGROUND_WORKERS note=\"以下由你派发的后台子任务正在并行运行；用户若追问进度可直接汇报，若要求取消可调用 link-assistant cancel\">\n")
+	now := time.Now().UnixMilli()
+	for _, t := range tasks {
+		sec := (now - t.StartedAt) / 1000
+		if sec < 0 {
+			sec = 0
+		}
+		step := ""
+		if t.CurrentStep != "" {
+			step = "，当前步骤: " + t.CurrentStep
+		}
+		b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 已运行 %ds%s\n", t.TaskID, t.Label, sec, step))
+	}
+	b.WriteString("</ACTIVE_BACKGROUND_WORKERS>\n")
+	return b.String()
+}
+
+// GetActiveTaskSnapshot 返回指定后台子任务的实时进度消息快照（供用户点击后台状态条查看进展）。
+func (a *CLIHub) GetActiveTaskSnapshot(sessionID, taskID string) (*HubActiveTask, *HubMessage, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if subs := a.subTurns[sessionID]; subs != nil {
+		if st := subs[taskID]; st != nil {
+			meta := st.meta
+			if st.msg != nil {
+				meta.CurrentStep = latestToolHintFromParts(st.msg.Parts)
+				cp := cloneHubMessage(st.msg)
+				return &meta, &cp, true
+			}
+			return &meta, nil, true
+		}
+	}
+	return nil, nil, false
 }
 
 func extractMessagePlainText(m HubMessage) string {

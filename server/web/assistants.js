@@ -157,22 +157,20 @@
     const rows = ui.items.map((a) => {
       const liveSess = a.sessionId ? sMap.get(a.sessionId) : null;
       const isBusy = liveSess ? Boolean(liveSess.busy) : Boolean(a.busy);
-      const activeTasksCnt = liveSess && Array.isArray(liveSess.activeTasks)
-        ? liveSess.activeTasks.length
-        : (a.activeTaskCount || (isBusy ? 1 : 0));
-      const queuedCnt = liveSess ? (liveSess.queuedCount || 0) : (a.queuedCount || 0);
+      const bgCnt = liveSess && Array.isArray(liveSess.activeTasks)
+        ? liveSess.activeTasks.filter((t) => t && t.parallel).length
+        : Math.max(0, (a.activeTaskCount || 0) - (isBusy ? 1 : 0));
       const affairCnt = (a.openTodoCount || 0) + (a.unreadNoticeCount || 0);
-      if (isBusy) busyTotal++;
+      if (isBusy || bgCnt > 0) busyTotal++;
       const hasUnread = Boolean(a.sessionId && unreadSet.has(a.sessionId) && (!curSess || curSess.id !== a.sessionId));
       const isActive = Boolean(activeAst && activeAst.id === a.id);
       const lastAt = liveSess?.updatedAt || a.lastActiveAt || 0;
       const statusParts = [];
       if (isBusy) {
-        statusParts.push(`<span class="ast-status-busy">${activeTasksCnt >= 2 ? `⚡${activeTasksCnt}` : "运行中"}</span>`);
-      }
-      if (queuedCnt > 0) {
-        statusParts.push(`<span class="ast-status-queue" title="${queuedCnt} 条指令排队中">📥${queuedCnt}</span>`);
-      } else if (!isBusy && affairCnt > 0) {
+        statusParts.push(`<span class="ast-status-busy">回复中</span>`);
+      } else if (bgCnt > 0) {
+        statusParts.push(`<span class="ast-status-busy">后台 ${bgCnt}</span>`);
+      } else if (affairCnt > 0) {
         statusParts.push(`<span class="ast-status-affair" title="${affairCnt} 项关联待办/未读通知">${affairCnt}</span>`);
       }
       const statusText = statusParts.join("");
@@ -234,33 +232,34 @@
 
     const isHistory = Boolean(ast.sessionId && curSess.id !== ast.sessionId);
     const isBusy = Boolean(curSess.busy);
-    const concMode = ast.concurrencyMode || "parallel";
-    const affairCnt = (ast.openTodoCount || 0) + (ast.unreadNoticeCount || 0) + (ast.activeAutoCount || 0);
+    const affairCnt = (ast.openTodoCount || 0) + (ast.unreadNoticeCount || 0);
     const color = ast.color || "#3b82f6";
     const key = [
       ast.id, ast.name, ast.avatar, ast.role, color, curSess.id,
-      isHistory ? "1" : "0", isBusy ? "1" : "0", concMode, affairCnt,
+      isHistory ? "1" : "0", isBusy ? "1" : "0", affairCnt,
     ].join("|");
     if (bannerEl._lastKey === key && !bannerEl.classList.contains("hidden")) return;
     bannerEl._lastKey = key;
 
     const avatarStyle = `background:${hexToSoftBg(color, 0.16)};border-color:${hexToSoftBg(color, 0.36)};`;
-    const historyBadge = isHistory
-      ? `<span class="ast-banner-hist-tag">历史窗口</span>`
-      : `<button type="button" class="ast-banner-mode-pill ${concMode === "parallel" ? "is-parallel" : "is-queue"}" data-banner-act="toggle-mode" data-ast-id="${esc(ast.id)}" title="${concMode === "parallel" ? "当前：忙时默认并行派发子任务（点击切换为顺序排队）" : "当前：忙时默认顺序排队不打断（点击切换为并行派发）"}">${concMode === "parallel" ? "⚡ 并行" : "📥 排队"}</button>`;
-    const wsBadge = affairCnt > 0 ? ` (${affairCnt})` : "";
+    const historyBadge = isHistory ? `<span class="ast-banner-hist-tag">历史窗口</span>` : "";
+    const dotHtml = affairCnt > 0 ? `<span class="ast-btn-dot" title="${affairCnt} 项待办/未读通知"></span>` : "";
     const actionsHtml = isHistory
       ? `
         <button type="button" class="ast-banner-btn primary" data-banner-act="return-main" data-ast-id="${esc(ast.id)}">回到当前窗口</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="search" data-ast-id="${esc(ast.id)}">搜档案</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="config" data-ast-id="${esc(ast.id)}">记忆与设定</button>
+        <button type="button" class="ast-banner-btn subtle" data-banner-act="config" data-ast-id="${esc(ast.id)}">记忆与档案</button>
       `
       : `
-        <button type="button" class="ast-banner-btn" data-banner-act="workspace" data-ast-id="${esc(ast.id)}" title="查看本助理关联的待办、定时巡检与自动工作日志">事务${wsBadge}</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="search" data-ast-id="${esc(ast.id)}" title="跨历次窗口、长期记忆与工作日志一键检索">搜档案</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="config" data-ast-id="${esc(ast.id)}" title="查看和编辑人设、长期记忆与并发设置">设定</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="memorize" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""} title="让助理把本轮重要结论与配置提炼并写入长期记忆">沉淀记忆</button>
-        <button type="button" class="ast-banner-btn" data-banner-act="new-window" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""} title="旧窗口归档保留，开启干净新窗口并自动继承长期记忆与近期工作日志">换新窗口</button>
+        <button type="button" class="ast-banner-btn subtle" data-banner-act="config" data-ast-id="${esc(ast.id)}" title="查看记忆、待办、巡检、跨窗档案与设定">记忆与档案${dotHtml}</button>
+        <div class="ast-more-wrap">
+          <button type="button" class="ast-banner-btn subtle ast-more-trigger" data-banner-act="toggle-menu" aria-haspopup="menu" aria-expanded="false" title="更多操作">⋯</button>
+          <div class="ast-more-menu hidden" role="menu">
+            <button type="button" class="ast-more-item" role="menuitem" data-banner-act="workspace" data-ast-id="${esc(ast.id)}">事务与日志${affairCnt > 0 ? ` (${affairCnt})` : ""}</button>
+            <button type="button" class="ast-more-item" role="menuitem" data-banner-act="search" data-ast-id="${esc(ast.id)}">跨窗搜档案</button>
+            <button type="button" class="ast-more-item" role="menuitem" data-banner-act="memorize" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""}>沉淀记忆</button>
+            <button type="button" class="ast-more-item" role="menuitem" data-banner-act="new-window" data-ast-id="${esc(ast.id)}" ${isBusy ? "disabled" : ""}>换新窗口</button>
+          </div>
+        </div>
       `;
 
     bannerEl.innerHTML = `
@@ -273,28 +272,6 @@
       <div class="ast-banner-actions">${actionsHtml}</div>
     `;
     bannerEl.classList.remove("hidden");
-  }
-
-  async function toggleAssistantConcurrency(id) {
-    const ast = ui.items.find((x) => x.id === id);
-    if (!ast) return;
-    const nextMode = (ast.concurrencyMode || "parallel") === "parallel" ? "queue" : "parallel";
-    try {
-      await apiJson(`/hub/api/assistants/${encodeURIComponent(id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ concurrencyMode: nextMode }),
-      });
-      await refreshAssistants(true);
-      toast(
-        nextMode === "parallel"
-          ? `「${ast.name}」已切换为 ⚡ 并行派发（想到啥直接发，不等待不打断）`
-          : `「${ast.name}」已切换为 📥 顺序排队（适合代码开发，避免冲突）`,
-        "success",
-        2600
-      );
-    } catch (err) {
-      toast(`切换并发模式失败: ${err.message}`, "error");
-    }
   }
 
   async function refreshAssistants(silent = true) {
@@ -517,25 +494,9 @@
         <select id="ast-f-model" class="ast-input">${buildModelOptions(d.model)}</select>
       </label>
 
-      <div class="ast-form-grid">
-        <label class="ast-field">
-          <span class="ast-label">忙时并发策略 <span class="ast-sub-hint">任务执行中再发消息时的行为</span></span>
-          <select id="ast-f-concurrency" class="ast-input">
-            <option value="parallel"${(d.concurrencyMode || "parallel") === "parallel" ? " selected" : ""}>⚡ 并行派发（同时起子任务，适合办公/运维）</option>
-            <option value="queue"${d.concurrencyMode === "queue" ? " selected" : ""}>📥 顺序排队（不打断，适合同一代码库开发）</option>
-          </select>
-        </label>
-        <label class="ast-field">
-          <span class="ast-label">单助理并发上限 <span class="ast-sub-hint">含主线，超出自动转排队</span></span>
-          <select id="ast-f-max-conc" class="ast-input">
-            ${[1, 2, 3, 4, 5].map((n) => `<option value="${n}"${(d.maxConcurrency || 3) === n ? " selected" : ""}>最多 ${n} 个任务并行</option>`).join("")}
-          </select>
-        </label>
-      </div>
-
       <label class="ast-check-field">
         <input id="ast-f-autoworklog" type="checkbox"${d.autoWorklog !== false ? " checked" : ""} />
-        <span>每轮完成后自动记录结构化工作日志（<code>worklog.md</code>），换新窗口或跨天追问时自动继承并可检索</span>
+        <span>每轮完成后自动记录精炼工作日志（<code>worklog.md</code>），换新窗口或跨天追问时自动继承并可自检索</span>
       </label>
     `;
   }
@@ -1028,14 +989,29 @@
     }
   });
 
+  function closeBannerMenu() {
+    const menu = bannerEl?.querySelector(".ast-more-menu");
+    const trig = bannerEl?.querySelector(".ast-more-trigger");
+    if (menu) menu.classList.add("hidden");
+    if (trig) trig.setAttribute("aria-expanded", "false");
+  }
+
   bannerEl?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-banner-act]");
     if (!btn) return;
     const act = btn.dataset.bannerAct;
     const id = btn.dataset.astId;
-    if (act === "toggle-mode") {
-      toggleAssistantConcurrency(id);
-    } else if (act === "workspace") {
+    if (act === "toggle-menu") {
+      e.stopPropagation();
+      const menu = bannerEl.querySelector(".ast-more-menu");
+      if (!menu) return;
+      const willOpen = menu.classList.contains("hidden");
+      menu.classList.toggle("hidden", !willOpen);
+      btn.setAttribute("aria-expanded", String(willOpen));
+      return;
+    }
+    closeBannerMenu();
+    if (act === "workspace") {
       openEditModal(id, "workspace");
     } else if (act === "search") {
       openEditModal(id, "history");
@@ -1047,6 +1023,12 @@
       triggerNewWindow(id);
     } else if (act === "return-main") {
       openAssistantChat(id);
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (bannerEl && !bannerEl.contains(e.target)) {
+      closeBannerMenu();
     }
   });
 

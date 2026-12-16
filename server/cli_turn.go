@@ -13,8 +13,9 @@ import (
 
 const (
 	maxGlobalParallelSubTurns  = 5
+	maxSessionBackgroundTasks  = 3
 	maxPendingParallelDigests  = 8
-	maxQueuedPromptsPerSession = 12
+	maxQueuedPromptsPerSession = 16
 )
 
 type turnRequest struct {
@@ -23,12 +24,12 @@ type turnRequest struct {
 	model        *ModelRef
 	interrupt    bool
 	background   bool
-	dispatchMode string // "" | auto | parallel | queue | interrupt
+	dispatchMode string // "" | auto | coalesce | queue | interrupt
 }
 
 type turnReceipt struct {
 	userMessageID string
-	mode          string // main | parallel | queued
+	mode          string // main | coalesced | background
 	taskID        string
 	queueID       string
 	done          <-chan error
@@ -44,6 +45,7 @@ type cliTurn struct {
 	sessionID, assistantID string
 	workerKey              string
 	ephemeral              bool
+	silentStream           bool // 后台派发子任务静默运行，不在主聊天流刷字，完成后整卡交付
 	taskID                 string
 	taskLabel              string
 	replyToID              string
@@ -183,19 +185,8 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 				a.mu.Unlock()
 				return receipt, errors.New("该会话正在执行，未打断原任务")
 			}
-			// 忙时非打断分发：根据助理并发策略与显式模式决定「立即并行子任务」或「进入顺序队列」
-			policyMode := "queue"
-			maxConc := 3
-			if rec.AssistantID != "" && a.assistants != nil {
-				policyMode, maxConc = a.assistants.DispatchPolicy(rec.AssistantID)
-			}
-			wantParallel := mode == "parallel" || (mode == "auto" && policyMode == "parallel")
-			activeCount := len(a.activeTasksLocked(id))
-			globalSub := a.totalActiveParallelLocked()
-			if wantParallel && activeCount < maxConc && globalSub < maxGlobalParallelSubTurns {
-				return a.startParallelSubTurnLocked(rec, req)
-			}
-			return a.enqueuePromptLocked(rec, req)
+			// 单一前台主助理合批收件箱：用户忙时连续发送多句话不再机械裂变分身，而是立刻落入聊天流并合批交由同一个主助理统一处理
+			return a.coalescePromptLocked(rec, req)
 		}
 		if cancel := a.cancels[id]; cancel != nil {
 			cancel()
@@ -215,10 +206,143 @@ func (a *CLIHub) startTurn(ctx context.Context, id string, req turnRequest) (tur
 			return receipt, errors.New("原会话已删除或有新任务，请刷新后重试")
 		}
 	}
-	return a.startMainTurnLocked(rec, req)
+	return a.startMainTurnLocked(rec, req, "", false)
 }
 
-func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (turnReceipt, error) {
+// coalescePromptLocked 在主助理忙时接住用户连发消息：立刻写入会话消息流展示，并登记到合批收件箱，
+// 待主线本轮结束后把所有积压消息一次性合并交由同一个主助理统一理解与调度（彻底避免盲目分身重复回复）。
+// 调用方必须已持有 a.mu，本方法内部负责解锁。
+func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest) (turnReceipt, error) {
+	var receipt turnReceipt
+	id := rec.ID
+	if len(a.queuedTurns[id]) >= maxQueuedPromptsPerSession {
+		a.mu.Unlock()
+		return receipt, fmt.Errorf("当前待合批消息已达上限（%d 条），请稍候", maxQueuedPromptsPerSession)
+	}
+	ref := req.model
+	if ref == nil || ref.ID == "" {
+		ref = rec.Model
+	}
+	useModel, _, err := a.resolveModel(ref)
+	if err != nil {
+		a.mu.Unlock()
+		return receipt, err
+	}
+
+	now := time.Now().UnixMilli()
+	displayText := formatDisplayText(req.text, req.images)
+	userMsg := HubMessage{
+		ID:        newSessionID(),
+		Role:      "user",
+		CreatedAt: now,
+		Model:     useModel,
+		Text:      displayText,
+	}
+	oldMsgs := rec.Messages
+	oldUpdated := rec.UpdatedAt
+	rec.Messages = append(rec.Messages, userMsg)
+	rec.UpdatedAt = now
+	if err := a.saveLocked(rec); err != nil {
+		rec.Messages = oldMsgs
+		rec.UpdatedAt = oldUpdated
+		a.mu.Unlock()
+		return receipt, err
+	}
+
+	qItem := &queuedPromptItem{
+		id:            newShortTaskID("q"),
+		userMessageID: userMsg.ID,
+		text:          req.text,
+		images:        append([]PromptImage(nil), req.images...),
+		model:         useModel,
+		enqueuedAt:    now,
+	}
+	a.queuedTurns[id] = append(a.queuedTurns[id], qItem)
+	msgCount := len(rec.Messages)
+	activeTasks := a.activeTasksLocked(id)
+	queuedItems := a.queuedItemsLocked(id)
+	a.mu.Unlock()
+
+	// 立刻广播用户气泡（不附带 assistantMessageID，前台不叠出重复思考气泡）
+	a.publishSSE("session.user.message", map[string]any{
+		"sessionID":    id,
+		"message":      userMsg,
+		"coalesced":    true,
+		"messageCount": msgCount,
+		"activeTasks":  activeTasks,
+		"queuedItems":  queuedItems,
+	})
+	a.publishSSE("session.queue.changed", map[string]any{
+		"sessionID":   id,
+		"queuedItems": queuedItems,
+		"activeTasks": activeTasks,
+	})
+
+	doneCh := make(chan error, 1)
+	doneCh <- nil
+	close(doneCh)
+	return turnReceipt{
+		userMessageID: userMsg.ID,
+		mode:          "coalesced",
+		queueID:       qItem.id,
+		done:          doneCh,
+	}, nil
+}
+
+// startCoalescedBatch 将主线忙碌期间积压的多条用户消息合并为一个完整上下文轮次交由主助理统一处理。
+func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem) {
+	if len(batch) == 0 {
+		return
+	}
+	var lastModel *ModelRef
+	var allImages []PromptImage
+	var lastUserMsgID string
+	for _, it := range batch {
+		if it == nil {
+			continue
+		}
+		if it.model != nil && it.model.ID != "" {
+			lastModel = it.model
+		}
+		if len(it.images) > 0 {
+			allImages = append(allImages, it.images...)
+		}
+		if it.userMessageID != "" {
+			lastUserMsgID = it.userMessageID
+		}
+	}
+
+	var combinedText string
+	if len(batch) == 1 {
+		combinedText = batch[0].text
+	} else {
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("[用户在你上一轮回复期间连续发来了 %d 条消息（均已按顺序展示在对话里），请作为一个统一的主助理综合理解、一次性完整回应并自主安排执行，不要拆成重复回复]:\n", len(batch)))
+		for i, it := range batch {
+			tStr := time.UnixMilli(it.enqueuedAt).Format("15:04:05")
+			line := strings.TrimSpace(it.text)
+			if line == "" && len(it.images) > 0 {
+				line = fmt.Sprintf("[附带 %d 个附件]", len(it.images))
+			}
+			sb.WriteString(fmt.Sprintf("%d. (%s) %s\n", i+1, tStr, line))
+		}
+		combinedText = sb.String()
+	}
+
+	a.mu.Lock()
+	rec, ok := a.sessions[id]
+	if !ok || rec.Archived || a.turnDone[id] != nil {
+		a.mu.Unlock()
+		return
+	}
+	_, _ = a.startMainTurnLocked(rec, turnRequest{
+		text:   combinedText,
+		images: allImages,
+		model:  lastModel,
+	}, lastUserMsgID, true)
+}
+
+func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, existingUserMsgID string, skipAppendUserMsg bool) (turnReceipt, error) {
 	var receipt turnReceipt
 	id := rec.ID
 	text, images := req.text, req.images
@@ -249,16 +373,21 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 	taskLabel := buildPromptPreview(text, images, 20)
 
 	now := time.Now().UnixMilli()
-	userMsg := HubMessage{
-		ID:        newSessionID(),
-		Role:      "user",
-		CreatedAt: now,
-		Model:     useModel,
-		Text:      displayText,
+	var userMsg HubMessage
+	userMsgID := existingUserMsgID
+	if !skipAppendUserMsg {
+		userMsg = HubMessage{
+			ID:        newSessionID(),
+			Role:      "user",
+			CreatedAt: now,
+			Model:     useModel,
+			Text:      displayText,
+		}
+		userMsgID = userMsg.ID
+		rec.Messages = append(rec.Messages, userMsg)
 	}
 	assistantMsgID := newSessionID()
 	doneCh := make(chan struct{})
-	rec.Messages = append(rec.Messages, userMsg)
 	rec.UpdatedAt = now
 	if rec.Archived {
 		rec.Archived = false
@@ -271,9 +400,7 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 		unhid = true
 	}
 	rec.Busy = true
-	if rec.BusyStartedAt == 0 {
-		rec.BusyStartedAt = now
-	}
+	rec.BusyStartedAt = now
 	nodeID := rec.NodeID
 	projectDir := rec.ProjectDir
 	boundAssistantID := rec.AssistantID
@@ -314,7 +441,7 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 	a.mainTurnMeta[id] = &HubActiveTask{
 		TaskID:             "main",
 		AssistantMessageID: assistantMsgID,
-		ReplyToID:          userMsg.ID,
+		ReplyToID:          userMsgID,
 		Label:              taskLabel,
 		StartedAt:          now,
 		Parallel:           false,
@@ -325,9 +452,8 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 		CreatedAt:    now,
 		Model:        useModel,
 		Parts:        []HubPart{},
-		ReplyToID:    userMsg.ID,
+		ReplyToID:    userMsgID,
 		ReplyPreview: preview,
-		TaskLabel:    taskLabel,
 	}
 	msgCount := len(rec.Messages)
 	activeTasks := a.activeTasksLocked(id)
@@ -338,28 +464,28 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "unhidden"})
 	}
 
-	// 立刻向所有已连接设备广播本条用户消息，保证跨端 0ms 同步呈现
-	a.publishSSE("session.user.message", map[string]any{
-		"sessionID":          id,
-		"message":            userMsg,
-		"assistantMessageID": assistantMsgID,
-		"taskID":             "main",
-		"taskLabel":          taskLabel,
-		"replyToID":          userMsg.ID,
-		"replyPreview":       preview,
-		"parallel":           false,
-		"busyStartedAt":      now,
-		"messageCount":       msgCount,
-		"activeTasks":        activeTasks,
-		"queuedItems":        queuedItems,
-	})
+	if !skipAppendUserMsg {
+		// 立刻向所有已连接设备广播本条用户消息，保证跨端 0ms 同步呈现
+		a.publishSSE("session.user.message", map[string]any{
+			"sessionID":          id,
+			"message":            userMsg,
+			"assistantMessageID": assistantMsgID,
+			"taskID":             "main",
+			"replyToID":          userMsgID,
+			"replyPreview":       preview,
+			"busyStartedAt":      now,
+			"messageCount":       msgCount,
+			"activeTasks":        activeTasks,
+			"queuedItems":        queuedItems,
+		})
+	}
 
 	resultCh := make(chan error, 1)
 	t := &cliTurn{
 		hub:          a,
 		sessionID:    id,
 		assistantID:  assistantMsgID,
-		replyToID:    userMsg.ID,
+		replyToID:    userMsgID,
 		replyPreview: preview,
 		taskLabel:    taskLabel,
 		userText:     displayText,
@@ -375,6 +501,7 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 			"assistantMessageID": assistantMsgID,
 			"taskID":             "main",
 			"activeTasks":        activeTasks,
+			"queuedItems":        queuedItems,
 		})
 		prefix, nextInject := a.buildPromptPrefix(turnCtx, id, boundAssistantID, nodeID, projectDir, text, prevInject, forceFullRefresh)
 		var promptBody strings.Builder
@@ -382,8 +509,12 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 			promptBody.WriteString(pendingFork)
 			promptBody.WriteString("\n\n")
 		}
+		if activeWorkersBlock := a.ActiveBackgroundWorkersPrompt(id); activeWorkersBlock != "" {
+			promptBody.WriteString(activeWorkersBlock)
+			promptBody.WriteByte('\n')
+		}
 		if len(pendingDigests) > 0 && bridge == "" {
-			promptBody.WriteString("[期间并行子任务已完成汇总（你在执行上一轮时，同一窗口里并行派发的子任务已经先完成并交付给了用户，以下是要点，供后续追问衔接，不要重复执行）]:\n")
+			promptBody.WriteString("[期间你派发的后台子任务已完成交付（结论已呈现在对话里，供你知悉并承接用户后续追问，切勿重复执行）]:\n")
 			for _, d := range pendingDigests {
 				promptBody.WriteString("- ")
 				promptBody.WriteString(d)
@@ -413,37 +544,61 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest) (tu
 		close(resultCh)
 	}()
 	return turnReceipt{
-		userMessageID: userMsg.ID,
+		userMessageID: userMsgID,
 		mode:          "main",
 		taskID:        "main",
 		done:          resultCh,
 	}, nil
 }
 
-// startParallelSubTurnLocked 在主会话正在执行时，拉起同一窗口下的并发子任务（独立临时 worker，不打断主线，完成后带引用回流同一时间线）。
-// 调用方必须已持有 a.mu，本方法内部负责解锁。
-func (a *CLIHub) startParallelSubTurnLocked(rec *cliSessionRecord, req turnRequest) (turnReceipt, error) {
-	var receipt turnReceipt
-	id := rec.ID
-	text, images := req.text, req.images
+// DispatchBackgroundTask 由主助理自主调用，派发一个独立后台子任务静默执行（不阻塞前台主助理继续和用户对话），
+// 完成后将精炼交付卡片写入主对话并把摘要回灌主助理上下文。
+func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, prompt, overrideNode, overrideDir string, model *ModelRef) (HubActiveTask, <-chan error, error) {
+	title = strings.TrimSpace(title)
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return HubActiveTask{}, nil, errors.New("后台任务内容不能为空")
+	}
+	if title == "" {
+		title = buildPromptPreview(prompt, nil, 18)
+	}
 
-	ref := req.model
+	a.mu.Lock()
+	rec, ok := a.sessions[sessionID]
+	if !ok {
+		a.mu.Unlock()
+		return HubActiveTask{}, nil, fmt.Errorf("会话不存在: %s", sessionID)
+	}
+	if len(a.subTurns[sessionID]) >= maxSessionBackgroundTasks {
+		a.mu.Unlock()
+		return HubActiveTask{}, nil, fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", maxSessionBackgroundTasks)
+	}
+	if a.totalActiveParallelLocked() >= maxGlobalParallelSubTurns {
+		a.mu.Unlock()
+		return HubActiveTask{}, nil, fmt.Errorf("云端全局后台任务已达上限（%d 个），请稍后再派发", maxGlobalParallelSubTurns)
+	}
+
+	ref := model
 	if ref == nil || ref.ID == "" {
 		ref = rec.Model
 	}
 	useModel, engine, err := a.resolveModel(ref)
 	if err != nil {
 		a.mu.Unlock()
-		return receipt, err
+		return HubActiveTask{}, nil, err
 	}
-	provider := useModel.ProviderID
-	displayText := formatDisplayText(text, images)
-	preview := buildPromptPreview(text, images, 48)
-	taskLabel := buildPromptPreview(text, images, 20)
-	taskID := newShortTaskID("sub")
 
-	// 截取近期对话背景（最近 8 条已落盘消息）供并行子任务理解近期语境，避免与主线大日志互相污染
-	recentStart := len(rec.Messages) - 8
+	nodeID := rec.NodeID
+	if strings.TrimSpace(overrideNode) != "" {
+		nodeID = normalizeAssistantNode(overrideNode)
+	}
+	projectDir := rec.ProjectDir
+	if strings.TrimSpace(overrideDir) != "" {
+		projectDir = strings.TrimSpace(overrideDir)
+	}
+	boundAssistantID := rec.AssistantID
+
+	recentStart := len(rec.Messages) - 6
 	if recentStart < 0 {
 		recentStart = 0
 	}
@@ -451,86 +606,41 @@ func (a *CLIHub) startParallelSubTurnLocked(rec *cliSessionRecord, req turnReque
 	copy(recentCopy, rec.Messages[recentStart:])
 
 	now := time.Now().UnixMilli()
-	userMsg := HubMessage{
-		ID:        newSessionID(),
-		Role:      "user",
-		CreatedAt: now,
-		Model:     useModel,
-		Text:      displayText,
-		TaskID:    taskID,
-		TaskLabel: taskLabel,
-	}
+	taskID := newShortTaskID("bg")
 	assistantMsgID := newSessionID()
-	oldMsgs := rec.Messages
-	oldUpdated := rec.UpdatedAt
-	rec.Messages = append(rec.Messages, userMsg)
-	rec.UpdatedAt = now
-	rec.Busy = true
-	if rec.BusyStartedAt == 0 {
-		rec.BusyStartedAt = now
-	}
-	nodeID := rec.NodeID
-	projectDir := rec.ProjectDir
-	boundAssistantID := rec.AssistantID
-
-	if err := a.saveLocked(rec); err != nil {
-		rec.Messages = oldMsgs
-		rec.UpdatedAt = oldUpdated
-		a.mu.Unlock()
-		return receipt, err
-	}
-
 	subCtx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan struct{})
 	meta := HubActiveTask{
 		TaskID:             taskID,
 		AssistantMessageID: assistantMsgID,
-		ReplyToID:          userMsg.ID,
-		Label:              taskLabel,
+		Label:              truncateRunes(title, 24),
 		StartedAt:          now,
 		Parallel:           true,
 	}
 	liveMsg := &HubMessage{
-		ID:           assistantMsgID,
-		Role:         "assistant",
-		CreatedAt:    now,
-		Model:        useModel,
-		Parts:        []HubPart{},
-		ReplyToID:    userMsg.ID,
-		ReplyPreview: preview,
-		TaskID:       taskID,
-		TaskLabel:    taskLabel,
+		ID:        assistantMsgID,
+		Role:      "assistant",
+		CreatedAt: now,
+		Model:     useModel,
+		Parts:     []HubPart{},
+		TaskID:    taskID,
+		TaskLabel: meta.Label,
 	}
-	if a.subTurns[id] == nil {
-		a.subTurns[id] = make(map[string]*activeSubTurn)
+	if a.subTurns[sessionID] == nil {
+		a.subTurns[sessionID] = make(map[string]*activeSubTurn)
 	}
-	a.subTurns[id][taskID] = &activeSubTurn{
+	a.subTurns[sessionID][taskID] = &activeSubTurn{
 		meta:   meta,
 		msg:    liveMsg,
 		cancel: cancel,
 		done:   doneCh,
 	}
-	msgCount := len(rec.Messages)
-	activeTasks := a.activeTasksLocked(id)
-	queuedItems := a.queuedItemsLocked(id)
+	activeTasks := a.activeTasksLocked(sessionID)
+	queuedItems := a.queuedItemsLocked(sessionID)
 	a.mu.Unlock()
 
-	a.publishSSE("session.user.message", map[string]any{
-		"sessionID":          id,
-		"message":            userMsg,
-		"assistantMessageID": assistantMsgID,
-		"taskID":             taskID,
-		"taskLabel":          taskLabel,
-		"replyToID":          userMsg.ID,
-		"replyPreview":       preview,
-		"parallel":           true,
-		"busyStartedAt":      now,
-		"messageCount":       msgCount,
-		"activeTasks":        activeTasks,
-		"queuedItems":        queuedItems,
-	})
 	a.publishSSE("session.task.started", map[string]any{
-		"sessionID":   id,
+		"sessionID":   sessionID,
 		"task":        meta,
 		"activeTasks": activeTasks,
 		"queuedItems": queuedItems,
@@ -539,27 +649,24 @@ func (a *CLIHub) startParallelSubTurnLocked(rec *cliSessionRecord, req turnReque
 	resultCh := make(chan error, 1)
 	t := &cliTurn{
 		hub:          a,
-		sessionID:    id,
+		sessionID:    sessionID,
 		assistantID:  assistantMsgID,
-		workerKey:    id + "#" + taskID,
+		workerKey:    sessionID + "#" + taskID,
 		ephemeral:    true,
+		silentStream: true,
 		taskID:       taskID,
-		taskLabel:    taskLabel,
-		replyToID:    userMsg.ID,
-		replyPreview: preview,
-		userText:     displayText,
+		taskLabel:    meta.Label,
+		userText:     title + "：" + prompt,
 		model:        useModel,
-		images:       images,
 	}
 	go func() {
 		defer cancel()
-		prefix, _ := a.buildPromptPrefix(subCtx, id, boundAssistantID, nodeID, projectDir, text, promptInjectState{}, true)
+		prefix, _ := a.buildPromptPrefix(subCtx, sessionID, boundAssistantID, nodeID, projectDir, prompt, promptInjectState{}, true)
 		var promptBody strings.Builder
 		if recentBridge := handoff(recentCopy, ""); recentBridge != "" {
 			promptBody.WriteString(recentBridge)
 		}
-		promptBody.WriteString("[并行子任务说明]: 你的主助理当前正在处理另一条并发任务，你是主助理立即派出的独立并行子代理，专注解决下面这一条用户请求即可。完成后直接给出清晰精炼的结论；如涉及浏览器操作请优先新开标签页（new_page）避免抢占他人页面，尽量不修改无关文件。\n\n")
-		promptBody.WriteString(buildAttachmentPromptSection(text, images, provider))
+		promptBody.WriteString(fmt.Sprintf("[后台委派任务：%s]\n你是主助理派出的后台执行专员，请独立完成下面这项任务，完成后直接输出精炼、结构化、可直接向用户交付的结论（先给结论和关键数据/结果，避免冗长过程流水账；如涉及浏览器操作请用 new_page 避免抢占当前标签页，严禁自行再次调用 link-assistant dispatch 套娃派发）。\n\n%s", meta.Label, prompt))
 
 		t.prompt = prefix + promptBody.String()
 		var result cliResult
@@ -570,67 +677,10 @@ func (a *CLIHub) startParallelSubTurnLocked(rec *cliSessionRecord, req turnReque
 			result.err = context.Canceled
 		}
 		err := a.finishSubTurn(t, result)
-		if err == nil && a.uploads != nil {
-			var paths []string
-			for _, img := range images {
-				paths = append(paths, img.Path)
-			}
-			a.uploads.DeletePaths(paths)
-		}
 		resultCh <- err
 		close(resultCh)
 	}()
-	return turnReceipt{
-		userMessageID: userMsg.ID,
-		mode:          "parallel",
-		taskID:        taskID,
-		done:          resultCh,
-	}, nil
-}
-
-// enqueuePromptLocked 将忙时收到的消息加入会话 FIFO 队列，待主线结束后自动顺序派发。
-// 调用方必须已持有 a.mu，本方法内部负责解锁。
-func (a *CLIHub) enqueuePromptLocked(rec *cliSessionRecord, req turnRequest) (turnReceipt, error) {
-	var receipt turnReceipt
-	id := rec.ID
-	if len(a.queuedTurns[id]) >= maxQueuedPromptsPerSession {
-		a.mu.Unlock()
-		return receipt, fmt.Errorf("当前排队消息已达上限（%d 条），请稍候或取消部分排队项", maxQueuedPromptsPerSession)
-	}
-	ref := req.model
-	if ref == nil || ref.ID == "" {
-		ref = rec.Model
-	}
-	useModel, _, err := a.resolveModel(ref)
-	if err != nil {
-		a.mu.Unlock()
-		return receipt, err
-	}
-	qItem := &queuedPromptItem{
-		id:         newShortTaskID("q"),
-		text:       req.text,
-		images:     append([]PromptImage(nil), req.images...),
-		model:      useModel,
-		enqueuedAt: time.Now().UnixMilli(),
-	}
-	a.queuedTurns[id] = append(a.queuedTurns[id], qItem)
-	queuedItems := a.queuedItemsLocked(id)
-	activeTasks := a.activeTasksLocked(id)
-	a.mu.Unlock()
-
-	a.publishSSE("session.queue.changed", map[string]any{
-		"sessionID":   id,
-		"queuedItems": queuedItems,
-		"activeTasks": activeTasks,
-	})
-	doneCh := make(chan error, 1)
-	doneCh <- nil
-	close(doneCh)
-	return turnReceipt{
-		mode:    "queued",
-		queueID: qItem.id,
-		done:    doneCh,
-	}, nil
+	return meta, resultCh, nil
 }
 
 func (a *CLIHub) setActiveTurn(sessionID string, msg *HubMessage) {
@@ -663,7 +713,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	rec := a.sessions[id]
 	err := result.err
 	var worklogAssistantID, worklogAnswer string
-	var nextQueued *queuedPromptItem
+	var coalescedBatch []*queuedPromptItem
 	if rec == nil || a.activeTurns[id] == nil {
 		err = context.Canceled
 	} else {
@@ -678,7 +728,6 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 				Parts:        result.parts,
 				ReplyToID:    t.replyToID,
 				ReplyPreview: t.replyPreview,
-				TaskLabel:    t.taskLabel,
 			}
 			rec.Messages = append(rec.Messages, savedAssistant)
 		}
@@ -688,12 +737,10 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 				note = "已中止生成"
 			}
 			rec.Messages = append(rec.Messages, HubMessage{
-				ID:           newSessionID(),
-				Role:         "error",
-				CreatedAt:    now,
-				Text:         note,
-				ReplyToID:    t.replyToID,
-				ReplyPreview: t.replyPreview,
+				ID:        newSessionID(),
+				Role:      "error",
+				CreatedAt: now,
+				Text:      note,
 			})
 		} else {
 			rec.PendingForkContext = ""
@@ -727,28 +774,25 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 				rec.AGYConversationID = th.ID
 			}
 		}
+		rec.Busy = false
+		rec.BusyStartedAt = 0
 		rec.UpdatedAt = now
 	}
 
 	delete(a.activeTurns, id)
 	delete(a.mainTurnMeta, id)
 	delete(a.cancels, id)
-	remainingActive := a.activeTasksLocked(id)
 	if rec != nil {
-		rec.Busy = len(remainingActive) > 0
-		rec.BusyStartedAt = a.earliestBusyStartedLocked(id)
 		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
 			err = fmt.Errorf("本轮会话落盘失败: %w", saveErr)
 		}
-		// 若队列有待发消息且当前未归档，则弹出下一条准备自动接续
-		if !rec.Archived && len(a.queuedTurns[id]) > 0 {
-			nextQueued = a.queuedTurns[id][0]
-			a.queuedTurns[id] = a.queuedTurns[id][1:]
-			if len(a.queuedTurns[id]) == 0 {
-				delete(a.queuedTurns, id)
-			}
+		// 若主线忙碌期间用户连续发来了多条补充/新话题，一次性合批交给主助理统一处理
+		if !rec.Archived && !errors.Is(err, context.Canceled) && len(a.queuedTurns[id]) > 0 {
+			coalescedBatch = a.queuedTurns[id]
+			delete(a.queuedTurns, id)
 		}
 	}
+	activeTasks := a.activeTasksLocked(id)
 	queuedItems := a.queuedItemsLocked(id)
 
 	event := "session.execution.succeeded"
@@ -757,8 +801,8 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		"assistantMessageID": t.assistantID,
 		"taskID":             "main",
 		"parallel":           false,
-		"remainingActive":    len(remainingActive),
-		"activeTasks":        remainingActive,
+		"hasCoalescedNext":   len(coalescedBatch) > 0,
+		"activeTasks":        activeTasks,
 		"queuedItems":        queuedItems,
 	}
 	if errors.Is(err, context.Canceled) {
@@ -768,11 +812,11 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		data["error"] = err.Error()
 	}
 	a.publishSSE(event, data)
-	if nextQueued != nil {
+	if len(coalescedBatch) > 0 {
 		a.publishSSE("session.queue.changed", map[string]any{
 			"sessionID":   id,
 			"queuedItems": queuedItems,
-			"activeTasks": remainingActive,
+			"activeTasks": activeTasks,
 		})
 	}
 	if done := a.turnDone[id]; done != nil {
@@ -784,15 +828,8 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	if worklogAssistantID != "" && a.assistants != nil && strings.TrimSpace(worklogAnswer) != "" {
 		go a.assistants.AppendWorklog(worklogAssistantID, id, t.userText, worklogAnswer, false)
 	}
-	if nextQueued != nil {
-		go func(q *queuedPromptItem) {
-			_, _ = a.startTurn(context.Background(), id, turnRequest{
-				text:         q.text,
-				images:       q.images,
-				model:        q.model,
-				dispatchMode: "auto",
-			})
-		}(nextQueued)
+	if len(coalescedBatch) > 0 {
+		go a.startCoalescedBatch(id, coalescedBatch)
 	}
 	return err
 }
@@ -812,46 +849,48 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	}
 	err := result.err
 	var worklogAssistantID, worklogAnswer string
+	var deliveredMsg *HubMessage
 	if rec == nil || st == nil {
 		err = context.Canceled
 	} else {
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
-		if len(result.parts) > 0 {
+		if len(result.parts) > 0 && !errors.Is(err, context.Canceled) {
 			savedAssistant = HubMessage{
-				ID:           t.assistantID,
-				Role:         "assistant",
-				CreatedAt:    now,
-				Model:        t.model,
-				Parts:        result.parts,
-				ReplyToID:    t.replyToID,
-				ReplyPreview: t.replyPreview,
-				TaskID:       taskID,
-				TaskLabel:    t.taskLabel,
+				ID:        t.assistantID,
+				Role:      "assistant",
+				CreatedAt: now,
+				Model:     t.model,
+				Parts:     result.parts,
+				TaskID:    taskID,
+				TaskLabel: t.taskLabel,
 			}
 			rec.Messages = append(rec.Messages, savedAssistant)
+			cp := cloneHubMessage(&savedAssistant)
+			deliveredMsg = &cp
 		}
 		if err != nil {
-			note := err.Error()
+			note := fmt.Sprintf("后台任务「%s」执行失败：%s", t.taskLabel, err.Error())
 			if errors.Is(err, context.Canceled) {
-				note = "已中止该并行子任务"
+				note = fmt.Sprintf("已取消后台任务「%s」", t.taskLabel)
 			}
-			rec.Messages = append(rec.Messages, HubMessage{
-				ID:           newSessionID(),
-				Role:         "error",
-				CreatedAt:    now,
-				Text:         note,
-				ReplyToID:    t.replyToID,
-				ReplyPreview: t.replyPreview,
-				TaskID:       taskID,
-				TaskLabel:    t.taskLabel,
-			})
+			errMsg := HubMessage{
+				ID:        newSessionID(),
+				Role:      "error",
+				CreatedAt: now,
+				Text:      note,
+				TaskID:    taskID,
+				TaskLabel: t.taskLabel,
+			}
+			rec.Messages = append(rec.Messages, errMsg)
+			cp := errMsg
+			deliveredMsg = &cp
 		} else {
 			ansText := extractMessagePlainText(savedAssistant)
 			if ansText != "" {
-				digest := fmt.Sprintf("(%s) 问「%s」→ 结论：%s",
+				digest := fmt.Sprintf("(%s) 后台任务「%s」已完成 → 结论：%s",
 					time.Now().Format("15:04"),
-					truncateRunes(strings.Join(strings.Fields(t.userText), " "), 80),
+					t.taskLabel,
 					truncateRunes(strings.Join(strings.Fields(ansText), " "), 360),
 				)
 				rec.PendingParallelDigest = append(rec.PendingParallelDigest, digest)
@@ -865,49 +904,31 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 			}
 		}
 		rec.UpdatedAt = now
-	}
-
-	remainingActive := a.activeTasksLocked(id)
-	queuedItems := a.queuedItemsLocked(id)
-	if rec != nil {
-		rec.Busy = len(remainingActive) > 0
-		rec.BusyStartedAt = a.earliestBusyStartedLocked(id)
 		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
-			err = fmt.Errorf("并行子任务落盘失败: %w", saveErr)
+			err = fmt.Errorf("后台任务落盘失败: %w", saveErr)
 		}
 	}
 
-	event := "session.execution.succeeded"
+	activeTasks := a.activeTasksLocked(id)
+	queuedItems := a.queuedItemsLocked(id)
 	status := "succeeded"
-	data := map[string]any{
-		"sessionID":          id,
-		"assistantMessageID": t.assistantID,
-		"taskID":             taskID,
-		"taskLabel":          t.taskLabel,
-		"replyToID":          t.replyToID,
-		"replyPreview":       t.replyPreview,
-		"parallel":           true,
-		"remainingActive":    len(remainingActive),
-		"activeTasks":        remainingActive,
-		"queuedItems":        queuedItems,
-	}
 	if errors.Is(err, context.Canceled) {
-		event = "session.execution.interrupted"
 		status = "interrupted"
 	} else if err != nil {
-		event = "session.execution.failed"
 		status = "failed"
-		data["error"] = err.Error()
 	}
-	a.publishSSE(event, data)
-	a.publishSSE("session.task.finished", map[string]any{
-		"sessionID":       id,
-		"taskID":          taskID,
-		"status":          status,
-		"remainingActive": len(remainingActive),
-		"activeTasks":     remainingActive,
-		"queuedItems":     queuedItems,
-	})
+	payload := map[string]any{
+		"sessionID":   id,
+		"taskID":      taskID,
+		"taskLabel":   t.taskLabel,
+		"status":      status,
+		"activeTasks": activeTasks,
+		"queuedItems": queuedItems,
+	}
+	if deliveredMsg != nil {
+		payload["message"] = deliveredMsg
+	}
+	a.publishSSE("session.task.finished", payload)
 	if st != nil && st.done != nil {
 		close(st.done)
 	}
@@ -919,7 +940,7 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	return err
 }
 
-// CancelTask 中止指定会话中的单条运行任务（taskID="main" 中止主线，其他值仅中止对应的并行子任务，互不影响）。
+// CancelTask 中止指定会话中的单条任务（taskID="main" 中止主线，其他值仅中止对应的后台派发任务，互不影响）。
 func (a *CLIHub) CancelTask(ctx context.Context, id, taskID string) error {
 	taskID = strings.TrimSpace(taskID)
 	a.mu.Lock()
@@ -938,7 +959,7 @@ func (a *CLIHub) CancelTask(ctx context.Context, id, taskID string) error {
 	return nil
 }
 
-// CancelQueuedPrompt 取消排队中的某条待发指令。
+// CancelQueuedPrompt 取消待合批收件箱中的某条指令。
 func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 	queueID = strings.TrimSpace(queueID)
 	a.mu.Lock()
@@ -952,7 +973,7 @@ func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 	}
 	if idx < 0 {
 		a.mu.Unlock()
-		return fmt.Errorf("未找到排队项: %s", queueID)
+		return fmt.Errorf("未找到待处理项: %s", queueID)
 	}
 	removed := q[idx]
 	nextQ := append(q[:idx], q[idx+1:]...)
@@ -980,65 +1001,18 @@ func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 	return nil
 }
 
-// PromoteQueuedToParallel 将某条排队消息立即提权为并行子任务执行（若主线刚好空闲则直接走主线）。
-func (a *CLIHub) PromoteQueuedToParallel(ctx context.Context, id, queueID string) (turnReceipt, error) {
-	queueID = strings.TrimSpace(queueID)
-	a.mu.Lock()
-	q := a.queuedTurns[id]
-	idx := -1
-	for i, item := range q {
-		if item != nil && item.id == queueID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		a.mu.Unlock()
-		return turnReceipt{}, fmt.Errorf("未找到排队项: %s", queueID)
-	}
-	picked := q[idx]
-	nextQ := append(q[:idx], q[idx+1:]...)
-	if len(nextQ) == 0 {
-		delete(a.queuedTurns, id)
-	} else {
-		a.queuedTurns[id] = nextQ
-	}
-	queuedItems := a.queuedItemsLocked(id)
-	activeTasks := a.activeTasksLocked(id)
-	a.mu.Unlock()
-
-	a.publishSSE("session.queue.changed", map[string]any{
-		"sessionID":   id,
-		"queuedItems": queuedItems,
-		"activeTasks": activeTasks,
-	})
-	return a.startTurn(ctx, id, turnRequest{
-		text:         picked.text,
-		images:       picked.images,
-		model:        picked.model,
-		dispatchMode: "parallel",
-	})
-}
-
+// Interrupt 仅中止当前前台主线回复并清空待合批缓冲，不影响已委派到后台独立运行的子任务。
 func (a *CLIHub) Interrupt(ctx context.Context, id string) error {
 	a.mu.Lock()
-	var cancelFns []context.CancelFunc
-	if cancel := a.cancels[id]; cancel != nil {
-		cancelFns = append(cancelFns, cancel)
-	}
-	for _, st := range a.subTurns[id] {
-		if st != nil && st.cancel != nil {
-			cancelFns = append(cancelFns, st.cancel)
-		}
-	}
+	cancelFn := a.cancels[id]
 	hadQueue := len(a.queuedTurns[id]) > 0
 	if hadQueue {
 		delete(a.queuedTurns, id)
 	}
 	activeTasks := a.activeTasksLocked(id)
 	a.mu.Unlock()
-	for _, fn := range cancelFns {
-		fn()
+	if cancelFn != nil {
+		cancelFn()
 	}
 	if hadQueue {
 		a.publishSSE("session.queue.changed", map[string]any{

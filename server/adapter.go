@@ -36,12 +36,13 @@ type HubSession struct {
 	Metadata        map[string]any    `json:"metadata,omitempty"`
 }
 
-// HubActiveTask 表示会话中当前正在运行的主线任务或并行子任务
+// HubActiveTask 表示会话中当前正在运行的主线任务或后台派发子任务
 type HubActiveTask struct {
 	TaskID             string `json:"taskId"`
 	AssistantMessageID string `json:"assistantMessageId"`
 	ReplyToID          string `json:"replyToId,omitempty"`
 	Label              string `json:"label,omitempty"`
+	CurrentStep        string `json:"currentStep,omitempty"`
 	StartedAt          int64  `json:"startedAt"`
 	Parallel           bool   `json:"parallel,omitempty"`
 }

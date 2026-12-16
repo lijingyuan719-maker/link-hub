@@ -154,11 +154,48 @@ def cmd_workspace(args, cli: HubClient):
         print("\n".join(lines))
 
 
+def cmd_dispatch(args, cli: HubClient):
+    slug = urllib.parse.quote(args.assistant)
+    payload = {"title": args.title, "prompt": args.prompt}
+    if args.node:
+        payload["nodeId"] = args.node
+    if args.dir:
+        payload["projectDir"] = args.dir
+    data = cli._req("POST", f"/hub/api/assistants/{slug}/dispatch", payload)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    t = data.get("task") or {}
+    print(f"已派发后台任务: taskId={t.get('taskId', '')} | 标题={t.get('label', args.title)} | 完成后会自动汇报到主对话。")
+
+
+def cmd_tasks(args, cli: HubClient):
+    slug = urllib.parse.quote(args.assistant)
+    data = cli._req("GET", f"/hub/api/assistants/{slug}/tasks")
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    tasks = data.get("tasks") or []
+    if not tasks:
+        print("当前没有正在运行的后台任务。")
+        return
+    for t in tasks:
+        step = f" · 当前步骤: {t.get('currentStep')}" if t.get("currentStep") else ""
+        print(f"- {t.get('taskId')} | {t.get('label')} (始于 {fmt_ts(t.get('startedAt') or 0)}{step})")
+
+
+def cmd_cancel(args, cli: HubClient):
+    slug = urllib.parse.quote(args.assistant)
+    tid = urllib.parse.quote(args.task_id)
+    cli._req("POST", f"/hub/api/assistants/{slug}/tasks/{tid}/cancel", {})
+    print(f"已请求取消后台任务: {args.task_id}")
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="link-assistant", description="Link 专属助理档案自检索工具")
+    parser = argparse.ArgumentParser(prog="link-assistant", description="Link 专属助理后台派单与档案自检索工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_list = sub.add_parser("list", help="列出所有专属助理及并发/事务状态")
+    p_list = sub.add_parser("list", help="列出所有专属助理及状态")
     p_list.add_argument("--json", action="store_true")
 
     p_search = sub.add_parser("search", help="跨长期记忆、工作日志与历次窗口检索历史记录")
@@ -172,6 +209,22 @@ def main():
     p_ws.add_argument("--lines", type=int, default=15)
     p_ws.add_argument("--json", action="store_true")
 
+    p_disp = sub.add_parser("dispatch", help="由主助理派发一个独立后台子任务静默执行，完成后自动汇报")
+    p_disp.add_argument("assistant", help="助理 slug 或 ID")
+    p_disp.add_argument("--title", required=True, help="简短任务名（展示给用户看，如：查飞书席位）")
+    p_disp.add_argument("--prompt", required=True, help="清晰独立的任务描述与验收要求")
+    p_disp.add_argument("--node", default="", help="可选覆盖目标电脑（mac|win|cloud）")
+    p_disp.add_argument("--dir", default="", help="可选覆盖工作目录")
+    p_disp.add_argument("--json", action="store_true")
+
+    p_tasks = sub.add_parser("tasks", help="查看该助理正在运行的后台任务列表")
+    p_tasks.add_argument("assistant", help="助理 slug 或 ID")
+    p_tasks.add_argument("--json", action="store_true")
+
+    p_cancel = sub.add_parser("cancel", help="取消指定后台任务")
+    p_cancel.add_argument("assistant", help="助理 slug 或 ID")
+    p_cancel.add_argument("task_id", help="后台任务 taskId")
+
     args = parser.parse_args()
     try:
         cli = build_client()
@@ -181,6 +234,12 @@ def main():
             cmd_search(args, cli)
         elif args.cmd == "workspace":
             cmd_workspace(args, cli)
+        elif args.cmd == "dispatch":
+            cmd_dispatch(args, cli)
+        elif args.cmd == "tasks":
+            cmd_tasks(args, cli)
+        elif args.cmd == "cancel":
+            cmd_cancel(args, cli)
     except Exception as exc:
         print(f"错误: {exc}", file=sys.stderr)
         sys.exit(1)

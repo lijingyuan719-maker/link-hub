@@ -1485,13 +1485,18 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 	if worklogBrief != "" {
 		b.WriteString(fmt.Sprintf("<ASSISTANT_RECENT_WORKLOG path=%q>\n%s\n</ASSISTANT_RECENT_WORKLOG>\n", wPath, worklogBrief))
 	}
-	b.WriteString(fmt.Sprintf("[助理协作与记忆铁律]:\n"+
-		"1. 主动并行拆解（多调子智能体）：当单条请求包含 ≥2 个独立子目标，或需要跨多文件/多服务器/多平台并行核验时，优先并行调用多个 `invoke_subagent` 同时推进再汇总结论（注意：代码仓库类修改不对同一文件并发写入；浏览器操作优先用 `new_page` 避开抢占当前标签页）。\n"+
-		"2. 主动自查历史档案（绝不推给用户去翻旧窗口）：用户问起“上次/之前做过的某件事、命令、参数、审批或结论”而当前上下文没有时，先在云端执行 `link-assistant search %s \"<关键词>\"` 或直接读取 `%s` 检索历次窗口与工作日志，找到后再直给结论。\n"+
-		"3. 长期记忆与事务闭环：上述专属助理记忆文件位于腾讯云服务器本地路径 %s（请直接使用云端本机文件工具 read_file/edit_file/write_file 读写，不要去 Mac/Win 节点找）；产出值得长期保留的新基线/决策时主动更新进去。跨天事项用 `link-todo` 记账，超 5 分钟长任务用 `link-auto` 挂后台巡检。\n",
-		slug, wPath, mPath))
+	b.WriteString(fmt.Sprintf("[助理调度与记忆铁律]:\n"+
+		"1. 你是唯一的前台主助理，由你来统筹和调配，绝不把并发/排队管理甩给用户。用户可能想到什么发什么，或把一条意思分成好几句连发——合并理解后一次性清晰回复。\n"+
+		"2. 轻重分层调度：\n"+
+		"   - 简单问答、小步核对或 20 秒内可直接完成的任务：直接处理并给出结论。\n"+
+		"   - 单条请求内含多个独立查询/调研：优先并行调用 `invoke_subagent` 加速汇总。\n"+
+		"   - 多事项并发或耗时较重的独立任务（如跨机巡检、多步网页/飞书/邮件核对、批量测试）：优先通过云端命令 `link-assistant dispatch %s --title \"<简短任务名>\" --prompt \"<清晰独立的执行目标与验收口径>\"` 派发给后台静默执行，并立刻给用户一句简短确认，保持前台随时空闲能接下一句话（同一代码仓库写文件避免并发改同一文件；超 5 分钟长任务用 `link-auto`）。\n"+
+		"   - 用户追问后台进度或要求取消某任务时，结合 `<ACTIVE_BACKGROUND_WORKERS>` 直接回应或执行 `link-assistant cancel %s <taskId>`。\n"+
+		"3. 主动自查历史档案（绝不推给用户翻旧窗口）：问起以前做过的事/命令/参数/结论而当前上下文没有时，先在云端执行 `link-assistant search %s \"<关键词>\"` 或读取 `%s` 自查，找到后直给结论。\n"+
+		"4. 长期记忆与事务闭环：上述专属助理记忆文件位于腾讯云服务器本地路径 %s（请直接使用云端本机文件工具 read_file/edit_file/write_file 读写，不要去 Mac/Win 节点找）；产出值得长期保留的新基线/决策时主动更新进去。跨天事项用 `link-todo` 记账。\n",
+		slug, slug, slug, wPath, mPath))
 
-	brief := fmt.Sprintf("[专属助理身份]: 继续以「%s」身份与上文人设/记忆作答（复杂多线调研优先并行调 `invoke_subagent`；需回查旧事用 `link-assistant search %s \"关键词\"`；重要新结论直接更新腾讯云 `%s`）。\n", name, slug, mPath)
+	brief := fmt.Sprintf("[专属助理身份]: 继续以「%s」身份统筹前台（轻事直办、重事/多事可 `link-assistant dispatch %s` 静默派后台保持前台响应；回查旧事用 `link-assistant search %s \"关键词\"`；重要新结论直接更新腾讯云 `%s`）。\n", name, slug, slug, mPath)
 
 	return AssistantPromptContext{
 		ID:            id,
@@ -1651,6 +1656,111 @@ func (m *AssistantManager) RegisterRoutes(mux *http.ServeMux, auth *AuthManager,
 		writeJSON(w, http.StatusOK, map[string]any{
 			"workspace": ws,
 		})
+	}))
+
+	mux.HandleFunc("POST /hub/api/assistants/{id}/dispatch", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		idOrSlug := r.PathValue("id")
+		var req struct {
+			Title      string    `json:"title"`
+			Prompt     string    `json:"prompt"`
+			NodeID     string    `json:"nodeId"`
+			ProjectDir string    `json:"projectDir"`
+			Model      *ModelRef `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		hub, ok := m.brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持后台派发"})
+			return
+		}
+		m.mu.RLock()
+		item, found := m.findByIDOrSlugLocked(idOrSlug)
+		var astID string
+		if found {
+			astID = item.ID
+		}
+		m.mu.RUnlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("未找到专属助理: %s", idOrSlug)})
+			return
+		}
+		sess, _, err := m.OpenSession(r.Context(), astID)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		meta, _, err := hub.DispatchBackgroundTask(r.Context(), sess.ID, req.Title, req.Prompt, req.NodeID, req.ProjectDir, req.Model)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"sessionId": sess.ID,
+			"task":      meta,
+		})
+	}))
+
+	mux.HandleFunc("GET /hub/api/assistants/{id}/tasks", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		idOrSlug := r.PathValue("id")
+		m.mu.RLock()
+		item, found := m.findByIDOrSlugLocked(idOrSlug)
+		var sid string
+		if found {
+			sid = item.SessionID
+		}
+		m.mu.RUnlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("未找到专属助理: %s", idOrSlug)})
+			return
+		}
+		tasks := make([]HubActiveTask, 0)
+		if sid != "" && m.host != nil {
+			if hs, _, ok := m.host.GetSessionInfo(sid); ok {
+				for _, t := range hs.ActiveTasks {
+					if t.Parallel {
+						tasks = append(tasks, t)
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sessionId": sid,
+			"tasks":     tasks,
+		})
+	}))
+
+	mux.HandleFunc("POST /hub/api/assistants/{id}/tasks/{taskId}/cancel", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		idOrSlug := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		hub, ok := m.brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持任务取消"})
+			return
+		}
+		m.mu.RLock()
+		item, found := m.findByIDOrSlugLocked(idOrSlug)
+		var sid string
+		if found {
+			sid = item.SessionID
+		}
+		m.mu.RUnlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("未找到专属助理: %s", idOrSlug)})
+			return
+		}
+		if sid == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "该助理尚未开启会话"})
+			return
+		}
+		if err := hub.CancelTask(r.Context(), sid, taskID); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	}))
 
 	mux.HandleFunc("POST /hub/api/assistants/{id}/open", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
