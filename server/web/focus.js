@@ -2,7 +2,7 @@
 window.LinkFocus = (() => {
   const byId = (id) => document.getElementById(id);
   const layers = [
-    ...document.querySelectorAll(".modal-backdrop, #img-lightbox, #table-lightbox, #chat-index"),
+    ...document.querySelectorAll(".modal-backdrop, #img-lightbox, #table-lightbox, #doc-lightbox, #chat-index"),
   ];
   const visible = (el) =>
     el.id === "chat-index" ? el.open : !el.classList.contains("hidden");
@@ -87,6 +87,7 @@ window.LinkFocus = (() => {
     "organize-modal": "organize-close-btn",
     "img-lightbox": "lightbox-close",
     "table-lightbox": "table-lb-close",
+    "doc-lightbox": "doc-lb-close",
     "dialog-modal": "dialog-cancel-btn",
     "client-update-modal": "client-update-close-btn",
     "continue-modal": "continue-close",

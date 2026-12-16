@@ -143,6 +143,50 @@ func isInlineSafeImageMime(m string) bool {
 	}
 }
 
+// resolveMediaContentType 为文本/Markdown/JSON 等类型显式补齐 charset=utf-8，避免浏览器或桌面端 WebView 中文乱码
+func resolveMediaContentType(mimeType, ext string) string {
+	extLower := strings.ToLower(strings.TrimSpace(ext))
+	raw := strings.TrimSpace(mimeType)
+	base := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
+	hasCharset := strings.Contains(strings.ToLower(raw), "charset=")
+
+	switch extLower {
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".txt", ".log", ".ini", ".conf", ".env", ".sh", ".bash", ".zsh", ".py", ".go", ".rs", ".java", ".c", ".cc", ".cpp", ".h", ".hpp", ".sql", ".toml":
+		return "text/plain; charset=utf-8"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".csv":
+		return "text/csv; charset=utf-8"
+	case ".yaml", ".yml":
+		return "text/yaml; charset=utf-8"
+	case ".xml":
+		return "application/xml; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js", ".mjs", ".cjs":
+		return "application/javascript; charset=utf-8"
+	case ".ts", ".tsx":
+		return "text/plain; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml; charset=utf-8"
+	}
+
+	if base == "" {
+		return "application/octet-stream"
+	}
+	if !hasCharset && (strings.HasPrefix(base, "text/") || base == "application/json" || base == "application/xml" || base == "application/javascript") {
+		return base + "; charset=utf-8"
+	}
+	if hasCharset {
+		return raw
+	}
+	return base
+}
+
 func (s *MediaStore) dataPath(id, ext string) string {
 	return filepath.Join(s.dir, id+ext)
 }
@@ -202,6 +246,7 @@ func (s *MediaStore) Save(name, mimeType string, data []byte, ttl time.Duration)
 		if detected == "" {
 			detected = "application/octet-stream"
 		}
+		detected = resolveMediaContentType(detected, ext)
 	}
 
 	cleanName := strings.TrimSpace(filepath.Base(name))

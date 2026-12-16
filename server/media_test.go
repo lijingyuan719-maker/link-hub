@@ -79,3 +79,34 @@ func TestMediaStore_SaveExpireQuotaAndRateLimit(t *testing.T) {
 		t.Fatalf("限速未生效，耗时过短: %v", elapsed)
 	}
 }
+
+func TestResolveMediaContentType_UTF8TextTypes(t *testing.T) {
+	store := NewMediaStore(t.TempDir(), 2*1024*1024, 3*1024*1024, 256*1024)
+	mdData := []byte("# 天工部署手册\n\n中文内容测试\n")
+	mdItem, err := store.Save("部署手册.md", "", mdData, time.Hour)
+	if err != nil {
+		t.Fatalf("保存 md 失败: %v", err)
+	}
+	if mdItem.MimeType != "text/markdown; charset=utf-8" {
+		t.Fatalf("md MIME 类型未包含 UTF-8: got=%q", mdItem.MimeType)
+	}
+
+	// 验证历史已落盘的无 charset 旧元数据也能在响应时自动补齐 UTF-8
+	cases := []struct {
+		mime string
+		ext  string
+		want string
+	}{
+		{"text/markdown", ".md", "text/markdown; charset=utf-8"},
+		{"text/plain", ".txt", "text/plain; charset=utf-8"},
+		{"application/json", ".json", "application/json; charset=utf-8"},
+		{"text/csv", ".csv", "text/csv; charset=utf-8"},
+		{"image/png", ".png", "image/png"},
+		{"application/octet-stream", ".docx", "application/octet-stream"},
+	}
+	for _, tc := range cases {
+		if got := resolveMediaContentType(tc.mime, tc.ext); got != tc.want {
+			t.Errorf("resolveMediaContentType(%q, %q) = %q, want %q", tc.mime, tc.ext, got, tc.want)
+		}
+	}
+}

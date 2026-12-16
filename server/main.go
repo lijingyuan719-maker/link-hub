@@ -871,8 +871,9 @@ func main() {
 		defer f.Close()
 
 		forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		wantPreview := r.URL.Query().Get("preview") == "1" || strings.EqualFold(r.URL.Query().Get("preview"), "true")
 		disposition := "attachment"
-		if it.IsImage && !forceDownload {
+		if (it.IsImage || wantPreview) && !forceDownload {
 			disposition = "inline"
 		}
 		safeASCII := strings.Map(func(r rune) rune {
@@ -885,7 +886,7 @@ func main() {
 			safeASCII = it.ID + it.Ext
 		}
 
-		w.Header().Set("Content-Type", it.MimeType)
+		w.Header().Set("Content-Type", resolveMediaContentType(it.MimeType, it.Ext))
 		w.Header().Set("Content-Length", strconv.FormatInt(it.Size, 10))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
@@ -896,6 +897,71 @@ func main() {
 	})
 	mux.HandleFunc("GET /hub/api/media/{id}", serveMediaItem)
 	mux.HandleFunc("GET /hub/api/media/{id}/{filename}", serveMediaItem)
+	// 将云端临时对象直接保存到指定在线设备的下载目录（供桌面端 WKWebView 等无法触发原生下载栏的环境一键落盘）
+	mux.HandleFunc("POST /hub/api/media/{id}/save", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var reqBody struct {
+			NodeID string `json:"nodeId"`
+			Dir    string `json:"dir"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&reqBody)
+		}
+		targetNode := strings.TrimSpace(reqBody.NodeID)
+		if targetNode == "" {
+			targetNode = "mac"
+		}
+		cfg, ok := nodes.ResolveNode(targetNode)
+		if !ok || !cfg.SupportsRDP || cfg.RDPURL == "" || cfg.Token == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "目标设备未接入远程文件通道，无法直接保存到本机"})
+			return
+		}
+		it, f, expired, err := mediaStore.GetOpen(id)
+		if err != nil {
+			if expired {
+				writeJSON(w, http.StatusGone, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "临时文件不存在或已清理"})
+			return
+		}
+		defer f.Close()
+
+		u := fmt.Sprintf("%s/rdp/files/upload?dir=%s&name=%s", cfg.RDPURL, url.QueryEscape(strings.TrimSpace(reqBody.Dir)), url.QueryEscape(it.Name))
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, f)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "构造上传请求失败: " + err.Error()})
+			return
+		}
+		upReq.Header.Set("Authorization", "Bearer "+cfg.Token)
+		upReq.Header.Set("Content-Type", "application/octet-stream")
+		upReq.ContentLength = it.Size
+
+		upResp, err := rdp.client.Do(upReq)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": fmt.Sprintf("连接 %s 文件服务失败（请确认该设备在线）", cfg.Name)})
+			return
+		}
+		defer upResp.Body.Close()
+		respBytes, _ := io.ReadAll(io.LimitReader(upResp.Body, 65536))
+		if upResp.StatusCode != http.StatusOK {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(upResp.StatusCode)
+			_, _ = w.Write(respBytes)
+			return
+		}
+		var out map[string]any
+		if json.Unmarshal(respBytes, &out) != nil {
+			out = map[string]any{"ok": true}
+		}
+		out["ok"] = true
+		out["nodeId"] = cfg.ID
+		out["nodeName"] = cfg.Name
+		out["name"] = it.Name
+		writeJSON(w, http.StatusOK, out)
+	}))
 	mux.HandleFunc("GET /hub/api/media", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		items, total := mediaStore.List()
 		writeJSON(w, http.StatusOK, map[string]any{

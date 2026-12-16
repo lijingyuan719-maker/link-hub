@@ -6689,9 +6689,86 @@ body.diagram-modal-open { overflow: hidden; }
   gap: 10px;
   margin-top: 10px;
 }
+
+/* 内嵌文档预览灯箱（替代桌面端直接跳转裸文档，防乱码与防困死在无返回页） */
+.doc-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 10010;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-soft);
+  color: var(--text);
+  animation: modalFadeIn 0.16s ease;
+}
+[data-theme="dark"] .doc-lightbox {
+  background: #0c1018;
+}
+.doc-lb-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: max(10px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 10px max(14px, env(safe-area-inset-left));
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  z-index: 2;
+}
+.doc-lb-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+.doc-lb-stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 20px max(16px, env(safe-area-inset-right)) 40px max(16px, env(safe-area-inset-left));
+}
+.doc-lb-paper {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 26px 30px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  word-break: break-word;
+}
+.doc-lb-raw {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text);
+}
+.doc-lb-loading,
+.doc-lb-error {
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+.doc-lb-error {
+  color: var(--danger, #e5484d);
+}
 @media (max-width: 768px) {
   .md-img-el { max-height: 320px; }
   .md-file-dl-card { width: 100%; justify-content: space-between; }
+  .doc-lb-title { text-align: left; font-size: 13px; }
+  .doc-lb-stage { padding: 10px 8px 28px; }
+  .doc-lb-paper { padding: 16px 14px; border-radius: 10px; }
 }
 
 /* ===================== 待办与通知顶部实时弹窗提示横幅 ===================== */

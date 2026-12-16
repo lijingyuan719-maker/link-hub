@@ -428,6 +428,172 @@
     if (hint) hint.classList.add("hidden");
   }
 
+  const docLightboxState = {
+    mediaId: "",
+    previewUrl: "",
+    dlUrl: "",
+    fileName: "",
+    rawText: "",
+    isMarkdown: false,
+    rawMode: false,
+    reqSeq: 0,
+  };
+
+  function isMacDesktopShell() {
+    return Boolean(window.webkit?.messageHandlers?.agentHubTheme);
+  }
+
+  function extractMediaInfo(rawHref, fallbackName = "") {
+    const raw = String(rawHref || "").trim();
+    const m = raw.match(/^(\/hub\/api\/media\/(med_[0-9]+_[0-9a-f]{12})(?:\/([^?#\s]+))?)/i);
+    if (!m) {
+      return { id: "", cleanUrl: raw, dlUrl: raw, previewUrl: raw, fileName: fallbackName || "file" };
+    }
+    const cleanUrl = m[1];
+    const id = m[2];
+    let fileName = fallbackName || "";
+    if (m[3]) {
+      try { fileName = decodeURIComponent(m[3]); } catch { fileName = m[3]; }
+    }
+    if (!fileName) fileName = id;
+    return {
+      id,
+      cleanUrl,
+      dlUrl: `${cleanUrl}?download=1`,
+      previewUrl: `${cleanUrl}?preview=1`,
+      fileName,
+    };
+  }
+
+  function isMarkdownFileName(nameOrHref) {
+    const clean = String(nameOrHref || "").split("?")[0].toLowerCase();
+    return /\.(md|markdown|mdx)$/.test(clean);
+  }
+
+  function isPreviewableTextMedia(nameOrHref) {
+    const clean = String(nameOrHref || "").split("?")[0].toLowerCase();
+    return /\.(md|markdown|mdx|txt|log|json|csv|tsv|ya?ml|xml|toml|ini|conf|env|sh|bash|zsh|py|go|rs|java|c|cc|cpp|h|hpp|sql|css|js|mjs|cjs|ts|tsx|jsx|html?)$/.test(clean);
+  }
+
+  async function downloadMediaFile(rawHref, fallbackName = "") {
+    const info = extractMediaInfo(rawHref, fallbackName);
+    if (isMacDesktopShell() && info.id) {
+      showToast(`正在保存到本机下载目录：${info.fileName}…`, "info");
+      try {
+        const res = await api(`/hub/api/media/${encodeURIComponent(info.id)}/save`, {
+          method: "POST",
+          body: JSON.stringify({ nodeId: "mac" }),
+          timeoutMs: 60000,
+        });
+        const savedPath = res?.path || info.fileName;
+        showToast(`已保存到本机：${savedPath}`, "success");
+      } catch (err) {
+        showToast(`保存到本机失败：${err.message}`, "error");
+      }
+      return;
+    }
+    // 浏览器、Windows WebView2 与移动端：通过隐藏 iframe 触发附件下载，彻底杜绝顶层页面跳走
+    const frame = document.createElement("iframe");
+    frame.style.display = "none";
+    frame.setAttribute("aria-hidden", "true");
+    frame.src = info.dlUrl;
+    document.body.appendChild(frame);
+    setTimeout(() => {
+      try { frame.remove(); } catch {}
+    }, 60000);
+  }
+
+  function renderDocLightboxBody() {
+    const body = $("doc-lb-body");
+    const modeBtn = $("doc-lb-mode");
+    if (!body) return;
+    if (docLightboxState.isMarkdown && !docLightboxState.rawMode) {
+      body.className = "doc-lb-paper md-body";
+      body.innerHTML = renderMarkdown(docLightboxState.rawText);
+      if (modeBtn) {
+        modeBtn.classList.remove("hidden");
+        modeBtn.textContent = "源码";
+        modeBtn.classList.remove("active");
+      }
+    } else {
+      body.className = "doc-lb-paper";
+      body.innerHTML = `<pre class="doc-lb-raw"><code>${esc(docLightboxState.rawText)}</code></pre>`;
+      if (modeBtn) {
+        if (docLightboxState.isMarkdown) {
+          modeBtn.classList.remove("hidden");
+          modeBtn.textContent = "排版";
+          modeBtn.classList.add("active");
+        } else {
+          modeBtn.classList.add("hidden");
+        }
+      }
+    }
+  }
+
+  async function openDocLightbox(rawHref, dlHref = "", fallbackName = "") {
+    const lb = $("doc-lightbox");
+    const body = $("doc-lb-body");
+    const titleEl = $("doc-lb-title");
+    const dlBtn = $("doc-lb-download");
+    const modeBtn = $("doc-lb-mode");
+    if (!lb || !body) return;
+
+    const info = extractMediaInfo(rawHref || dlHref, fallbackName);
+    const seq = ++docLightboxState.reqSeq;
+    docLightboxState.mediaId = info.id;
+    docLightboxState.previewUrl = info.previewUrl;
+    docLightboxState.dlUrl = dlHref || info.dlUrl;
+    docLightboxState.fileName = info.fileName;
+    docLightboxState.rawText = "";
+    docLightboxState.isMarkdown = isMarkdownFileName(info.fileName);
+    docLightboxState.rawMode = false;
+
+    if (titleEl) {
+      titleEl.textContent = info.fileName;
+      titleEl.title = info.fileName;
+    }
+    if (dlBtn) {
+      dlBtn.textContent = isMacDesktopShell() ? "保存到电脑" : "下载文件";
+    }
+    if (modeBtn) modeBtn.classList.add("hidden");
+    body.className = "doc-lb-paper";
+    body.innerHTML = `<div class="doc-lb-loading">正在加载文档内容…</div>`;
+    lb.classList.remove("hidden");
+    const stage = $("doc-lb-stage");
+    if (stage) stage.scrollTop = 0;
+
+    try {
+      const resp = await fetch(info.previewUrl, { credentials: "same-origin" });
+      if (seq !== docLightboxState.reqSeq) return;
+      if (!resp.ok) {
+        let errText = `文档加载失败 (HTTP ${resp.status})`;
+        try {
+          const j = await resp.json();
+          if (j?.error) errText = j.error;
+        } catch {}
+        body.innerHTML = `<div class="doc-lb-error">${esc(errText)}</div>`;
+        return;
+      }
+      const buf = await resp.arrayBuffer();
+      if (seq !== docLightboxState.reqSeq) return;
+      docLightboxState.rawText = new TextDecoder("utf-8").decode(buf);
+      renderDocLightboxBody();
+    } catch (err) {
+      if (seq !== docLightboxState.reqSeq) return;
+      body.innerHTML = `<div class="doc-lb-error">加载文档失败：${esc(err?.message || "网络异常")}</div>`;
+    }
+  }
+
+  function closeDocLightbox() {
+    const lb = $("doc-lightbox");
+    if (!lb || lb.classList.contains("hidden")) return;
+    docLightboxState.reqSeq += 1;
+    docLightboxState.rawText = "";
+    lb.classList.add("hidden");
+    const body = $("doc-lb-body");
+    if (body) body.innerHTML = "";
+  }
+
   async function api(url, opts = {}) {
     const timeoutMs = opts.timeoutMs || 12000;
     const ctrl = new AbortController();
@@ -986,18 +1152,25 @@
       if (!safeLocalMedia && !safeHttps) {
         return alt || "";
       }
-      const dlHref = safeLocalMedia ? (href.includes("?") ? `${href}&download=1` : `${href}?download=1`) : href;
+      const info = safeLocalMedia ? extractMediaInfo(href, alt) : null;
+      const dlHref = safeLocalMedia ? info.dlUrl : href;
       const capText = alt || "内嵌图片";
-      return `<figure class="md-img-card"><img src="${esc(href)}" alt="${capText}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(href)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${capText}</span><a class="md-img-dl" href="${esc(dlHref)}" download title="保存原图">下载原图</a></figcaption><div class="md-img-broken-tip">临时图片已过期或无法加载</div></figure>`;
+      const dlAttrs = safeLocalMedia
+        ? ` data-media-dl="${esc(dlHref)}" data-media-name="${esc(info.fileName)}"`
+        : "";
+      return `<figure class="md-img-card"><img src="${esc(href)}" alt="${capText}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(href)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${capText}</span><a class="md-img-dl" href="${esc(dlHref)}" download${dlAttrs} title="保存原图">下载原图</a></figcaption><div class="md-img-broken-tip">临时图片已过期或无法加载</div></figure>`;
     });
 
-    // 2. 普通链接与 /hub/api/media/ 临时文件下载卡片
+    // 2. 普通链接与 /hub/api/media/ 临时文件预览/下载卡片
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_, label, rawHref) => {
       const href = decodeEscapedAttr(rawHref).trim();
       if (/^\/hub\/api\/media\/med_[0-9]+_[0-9a-f]{12}(?:\/[^?\s#]*)?(?:\?[^#\s]*)?$/i.test(href)) {
-        const dlHref = href.includes("download=") ? href : (href.includes("?") ? `${href}&download=1` : `${href}?download=1`);
+        const info = extractMediaInfo(href, label);
         const icon = fileBadgeIconByHref(href);
-        return `<a class="md-file-dl-card" href="${esc(dlHref)}" download><span class="md-file-dl-icon">${icon}</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${label}</span><span class="md-file-dl-sub">点击下载 · 限速保护 · 过期自动清理</span></span><span class="md-file-dl-arrow">↓</span></a>`;
+        const previewable = isPreviewableTextMedia(info.fileName || href);
+        const subText = previewable ? "点击内嵌预览 / 保存 · 过期自动清理" : "点击下载 · 限速保护 · 过期自动清理";
+        const arrow = previewable ? "↗" : "↓";
+        return `<a class="md-file-dl-card" href="${esc(info.dlUrl)}" download data-media-card="1" data-media-href="${esc(info.cleanUrl)}" data-media-dl="${esc(info.dlUrl)}" data-media-name="${esc(info.fileName)}"><span class="md-file-dl-icon">${icon}</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${label}</span><span class="md-file-dl-sub">${subText}</span></span><span class="md-file-dl-arrow">${arrow}</span></a>`;
       }
       if (/^(https?:\/\/|mailto:)/i.test(href)) {
         return `<a class="md-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
@@ -2800,9 +2973,12 @@
         const itemsHtml = discovered.map((it) => {
           const dlUrl = `${it.url}?download=1`;
           if (it.isImg) {
-            return `<figure class="md-img-card compact"><img src="${esc(it.url)}" alt="${esc(it.name)}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(it.url)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${esc(it.name)}</span><a class="md-img-dl" href="${esc(dlUrl)}" download>下载</a></figcaption><div class="md-img-broken-tip">临时图片已过期</div></figure>`;
+            return `<figure class="md-img-card compact"><img src="${esc(it.url)}" alt="${esc(it.name)}" class="md-img-el" loading="lazy" data-lightbox-src="${esc(it.url)}" onerror="this.closest('.md-img-card')?.classList.add('is-broken')" /><figcaption class="md-img-cap"><span class="md-img-alt">${esc(it.name)}</span><a class="md-img-dl" href="${esc(dlUrl)}" download data-media-dl="${esc(dlUrl)}" data-media-name="${esc(it.name)}">下载</a></figcaption><div class="md-img-broken-tip">临时图片已过期</div></figure>`;
           }
-          return `<a class="md-file-dl-card" href="${esc(dlUrl)}" download><span class="md-file-dl-icon">📄</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${esc(it.name)}</span><span class="md-file-dl-sub">工具产物 · 点击下载</span></span><span class="md-file-dl-arrow">↓</span></a>`;
+          const previewable = isPreviewableTextMedia(it.name || it.url);
+          const subText = previewable ? "工具产物 · 点击内嵌预览 / 保存" : "工具产物 · 点击下载";
+          const arrow = previewable ? "↗" : "↓";
+          return `<a class="md-file-dl-card" href="${esc(dlUrl)}" download data-media-card="1" data-media-href="${esc(it.url)}" data-media-dl="${esc(dlUrl)}" data-media-name="${esc(it.name)}"><span class="md-file-dl-icon">📄</span><span class="md-file-dl-meta"><span class="md-file-dl-title">${esc(it.name)}</span><span class="md-file-dl-sub">${subText}</span></span><span class="md-file-dl-arrow">${arrow}</span></a>`;
         }).join("");
         passiveMediaHtml = `<div class="passive-media-strip">${itemsHtml}</div>`;
       }
@@ -5543,6 +5719,52 @@
     }
   });
 
+  $("doc-lb-close")?.addEventListener("click", closeDocLightbox);
+  $("doc-lb-mode")?.addEventListener("click", () => {
+    if (!docLightboxState.isMarkdown) return;
+    docLightboxState.rawMode = !docLightboxState.rawMode;
+    renderDocLightboxBody();
+  });
+  $("doc-lb-copy")?.addEventListener("click", async () => {
+    if (!docLightboxState.rawText) return;
+    if (await copyToClipboard(docLightboxState.rawText)) {
+      const btn = $("doc-lb-copy");
+      if (btn) {
+        btn.textContent = "已复制";
+        setTimeout(() => { btn.textContent = "复制全文"; }, 1200);
+      }
+      showToast("已复制全文到剪贴板", "success");
+    }
+  });
+  $("doc-lb-download")?.addEventListener("click", () => {
+    if (!docLightboxState.dlUrl) return;
+    downloadMediaFile(docLightboxState.dlUrl, docLightboxState.fileName);
+  });
+  $("doc-lb-stage")?.addEventListener("click", async (e) => {
+    if (e.target === $("doc-lb-stage")) {
+      closeDocLightbox();
+      return;
+    }
+    const copyCodeBtn = e.target.closest(".copy-code-btn");
+    if (copyCodeBtn) {
+      const key = copyCodeBtn.dataset.copyKey || "";
+      const txt = copyTextStore.get(key) || copyCodeBtn.closest(".code-block")?.querySelector("code")?.textContent || "";
+      if (txt && (await copyToClipboard(txt))) {
+        copyCodeBtn.textContent = "已复制";
+        setTimeout(() => { copyCodeBtn.textContent = "复制"; }, 1200);
+      }
+      return;
+    }
+    const wrapBtn = e.target.closest(".wrap-code-btn");
+    if (wrapBtn) {
+      const blk = wrapBtn.closest(".code-block");
+      if (blk) {
+        const wrapped = blk.classList.toggle("wrap");
+        wrapBtn.classList.toggle("active", wrapped);
+      }
+    }
+  });
+
   $("quota-pill").addEventListener("click", openQuotaModal);
   $("model-quota-bar").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -6270,6 +6492,27 @@
       openLightbox(imgEl.dataset.lightboxSrc);
       return;
     }
+    const mediaCard = e.target.closest(".md-file-dl-card");
+    if (mediaCard) {
+      e.preventDefault();
+      e.stopPropagation();
+      const mediaHref = mediaCard.dataset.mediaHref || mediaCard.getAttribute("href") || "";
+      const mediaDl = mediaCard.dataset.mediaDl || mediaCard.getAttribute("href") || "";
+      const mediaName = mediaCard.dataset.mediaName || "";
+      if (isPreviewableTextMedia(mediaName || mediaHref)) {
+        openDocLightbox(mediaHref, mediaDl, mediaName);
+      } else {
+        downloadMediaFile(mediaDl || mediaHref, mediaName);
+      }
+      return;
+    }
+    const mediaImgDl = e.target.closest(".md-img-dl[data-media-dl]");
+    if (mediaImgDl) {
+      e.preventDefault();
+      e.stopPropagation();
+      downloadMediaFile(mediaImgDl.dataset.mediaDl || mediaImgDl.getAttribute("href") || "", mediaImgDl.dataset.mediaName || "");
+      return;
+    }
     const fileChip = e.target.closest("[data-copy-path]");
     if (fileChip) {
       if (await copyToClipboard(fileChip.dataset.copyPath)) {
@@ -6790,7 +7033,7 @@
 
   document.addEventListener("touchstart", (e) => {
     if (window.innerWidth > 768 || e.touches.length !== 1) return;
-    if (!$("dir-modal").classList.contains("hidden") || !$("quota-modal").classList.contains("hidden") || !$("img-lightbox").classList.contains("hidden") || ($("rdp-overlay") && !$("rdp-overlay").classList.contains("hidden"))) {
+    if (!$("dir-modal").classList.contains("hidden") || !$("quota-modal").classList.contains("hidden") || !$("img-lightbox").classList.contains("hidden") || ($("doc-lightbox") && !$("doc-lightbox").classList.contains("hidden")) || ($("rdp-overlay") && !$("rdp-overlay").classList.contains("hidden"))) {
       touchEligible = false;
       return;
     }

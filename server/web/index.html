@@ -520,6 +520,25 @@
     <div id="table-lb-clean-hint" class="table-lb-clean-hint hidden">纯净模式 · 轻点任意处恢复工具栏</div>
   </div>
 
+  <!-- 内嵌文档预览灯箱（Markdown 渲染/源码切换、一键复制与安全下载，绝不跳离主界面） -->
+  <div id="doc-lightbox" class="doc-lightbox hidden" role="dialog" aria-modal="true" aria-label="文档预览">
+    <div class="doc-lb-bar">
+      <button id="doc-lb-close" class="table-lb-back" type="button" aria-label="返回对话">
+        <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        <span>返回</span>
+      </button>
+      <div id="doc-lb-title" class="doc-lb-title" title="">文档预览</div>
+      <div class="table-lb-tools">
+        <button id="doc-lb-mode" class="table-lb-btn hidden" type="button" title="切换排版预览与原始源码">源码</button>
+        <button id="doc-lb-copy" class="table-lb-btn" type="button" title="复制全文到剪贴板">复制全文</button>
+        <button id="doc-lb-download" class="table-lb-btn active" type="button" title="下载文件到本机">下载文件</button>
+      </div>
+    </div>
+    <div id="doc-lb-stage" class="doc-lb-stage">
+      <div id="doc-lb-body" class="doc-lb-paper"></div>
+    </div>
+  </div>
+
   <!-- 全窗口拖拽上传遮罩 -->
   <div id="drop-overlay" class="drop-overlay hidden">
     <div class="drop-card">
