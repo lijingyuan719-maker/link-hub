@@ -118,7 +118,7 @@ class VoiceAnnouncer(context: Context) {
     }
 
     // 前台语音对话与声纹录制引导专用：不限耳机检测，优先播放真人神经语音，播完触发 onDone。
-    fun speakDirect(spokenText: String, speechRate: Double = 1.15, onDone: (() -> Unit)? = null) {
+    fun speakDirect(spokenText: String, speechRate: Double = 1.25, onDone: (() -> Unit)? = null) {
         if (released.get()) {
             onDone?.invoke()
             return
@@ -505,7 +505,7 @@ class VoiceAnnouncer(context: Context) {
         private const val KEY_VOICE_NAME = "neural_voice_name"
         private const val DEFAULT_NEURAL_VOICE = "zh-CN-XiaoxiaoNeural"
         private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
-        private const val DEFAULT_SPEECH_RATE = 1.15f
+        private const val DEFAULT_SPEECH_RATE = 1.25f
         private const val MAX_PENDING_QUEUE = 5
     }
 }

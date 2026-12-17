@@ -19,8 +19,8 @@ import (
 const (
 	defaultVoiceAssistantID  = "ast_chief"
 	defaultVoiceSpeechRate   = 1.25
-	defaultVoiceMaxAckChars  = 45
-	defaultVoiceMaxDoneChars = 55
+	defaultVoiceMaxAckChars  = 24
+	defaultVoiceMaxDoneChars = 85
 	defaultVoiceAckWaitMs    = 25000
 	maxVoiceAnnouncements    = 60
 	maxVoiceTasksHistory     = 40
@@ -159,7 +159,7 @@ func defaultVoiceConfig() VoiceConfig {
 		AckWaitMs:        defaultVoiceAckWaitMs,
 		NotifyOnComplete: true,
 		Triggers: VoiceTriggerConfig{
-			Append:   []string{"补充一下", "补充", "顺便", "对了", "改一下", "追加", "补一句", "再加个"},
+			Append:   []string{"补充一下", "补充", "顺便", "对了", "改一下", "改成", "换成", "等一下", "忘了说", "还要", "追加", "补一句", "再加个"},
 			Dispatch: []string{"同时", "另外", "再帮我", "还有个事", "还有件事", "新任务"},
 			Status:   []string{"进度怎么样", "什么进度", "进度", "怎么样了", "在干嘛", "还有几个", "任务状态", "干完了吗", "弄完了吗"},
 			Todo:     []string{"记个待办", "加个待办", "记一下", "提醒我", "别忘了"},
@@ -409,11 +409,11 @@ func (v *VoiceHub) detectTargetNode(text string) string {
 func buildVoiceBrainPrompt(utterance, triggerKind string, maxAck, maxDone int) string {
 	var b strings.Builder
 	b.WriteString("[语音通道 · 耳机实时交互]\n")
-	b.WriteString(fmt.Sprintf("要求：1) 若本轮需要调用任何工具、查资料或操作设备，务必在发起第一个工具调用前先输出 <voice_ack>一句不超过%d字的简短自然口语计划（先说好的，简述打算怎么干）</voice_ack>，然后再正常调工具把事彻底办完；\n", maxAck))
-	b.WriteString(fmt.Sprintf("2) 全部工具执行完毕、正文给出细节后，在最后一行附 <voice_done>一句不超过%d字的自然口语结论（不念路径、代码、ID或Markdown）</voice_done>；\n", maxDone))
-	b.WriteString("3) 若无需调用工具（纯聊天或直接问答），不要输出 <voice_ack>/<voice_done> 标签，直接用 1～3 句简洁自然口语回答。\n")
+	b.WriteString(fmt.Sprintf("要求：1) 若本轮需要调用任何工具、查资料或操作设备，务必在整轮输出的第一个字符就先输出 <voice_ack>极短一句话（不超过%d字，直说先干什么，越快越好）</voice_ack>，紧接着正常调工具把事办完；\n", maxAck))
+	b.WriteString(fmt.Sprintf("2) 全部工具执行完毕、正文留好明细后，在最后一行附 <voice_done>两三句极简自然口语结论（不超过%d字，只报关键结果，不念路径、代码、ID或Markdown）</voice_done>；\n", maxDone))
+	b.WriteString("3) 若无需调用工具（纯聊天或直接问答），不要输出 <voice_ack>/<voice_done> 标签，直接用 1～2 句简洁自然口语回答。\n")
 	if triggerKind == "append" {
-		b.WriteString("（用户刚刚用语音触发词补充了要求，请立刻吸收该补充调整执行方向。）\n")
+		b.WriteString("（用户刚刚用语音补充或修改了要求，请立刻吸收该变更调整执行方向。）\n")
 	}
 	b.WriteString("\n用户语音说：\n")
 	b.WriteString(utterance)

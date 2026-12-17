@@ -321,8 +321,8 @@ class WakeWordService : Service() {
             recorder.startRecording()
             updateNotification("待命中 · 喊「你好小灵」或「嘿总管」随时唤醒")
 
-            // 1.6 秒循环缓冲：保留唤醒词自身音频一起发给云端声纹模型，提升 3D-Speaker 声纹准确度
-            val preRollMaxShorts = sampleRate * 16 / 10
+            // 1.8 秒循环缓冲：完整保留唤醒词及紧跟其后的连贯语音，像 Siri 一样一字不漏
+            val preRollMaxShorts = sampleRate * 18 / 10
             val preRoll = ShortArray(preRollMaxShorts)
             var preRollPos = 0
             var preRollFilled = false
@@ -407,14 +407,8 @@ class WakeWordService : Service() {
 
     private fun handleWakeTrigger(recorder: AudioRecord, preRollPcm: ByteArray, keyword: String, useBt: Boolean) {
         updateNotification("已唤醒（$keyword），正在听你的指令…")
+        // 无阻塞轻提示：绝不丢弃命中后紧接着说出的任何一毫秒音频，支持“你好小灵，请帮我…”一口气顺畅连说
         playCue(isStart = true, viaVoiceCall = useBt)
-
-        // 跳过「叮」提示音约 140ms 后紧接着录制完整指令
-        val chunk = ShortArray(1600)
-        val skipEnd = System.currentTimeMillis() + 140L
-        while (running.get() && !pausedForUi.get() && System.currentTimeMillis() < skipEnd) {
-            recorder.read(chunk, 0, chunk.size)
-        }
 
         val followWav = captureCommandWav(recorder, preRollPcm, followOnly = false) ?: return
         playCue(isStart = false, viaVoiceCall = useBt)
@@ -422,31 +416,27 @@ class WakeWordService : Service() {
 
         val resp = uploadAudioTurn(followWav, if (useBt) "wakeword-bose" else "wakeword-phone")
         if (resp == null) {
-            speakBlocking("连接随身总管失败，请检查网络。", 1.15)
+            speakBlocking("连接随身总管失败，请检查网络。", 1.25)
             return
         }
 
         val action = resp.optString("action", "")
         val spoken = resp.optString("spokenText", "").trim()
-        val rate = resp.optDouble("speechRate", 1.15)
+        val rate = resp.optDouble("speechRate", 1.25)
         if (spoken.isNotEmpty()) {
             speakBlocking(spoken, rate)
         }
 
-        // 若刚才用户只喊了「你好小灵」停顿了，播完「在呢，请讲。」立刻再听一句完整指令！
+        // 若刚才用户只喊了「你好小灵」停顿了，播完「在呢，请讲。」立刻无缝再听一句完整指令！
         if (action == "wake_ack" && running.get() && !pausedForUi.get()) {
             updateNotification("在呢，请讲你的指令…")
             playCue(isStart = true, viaVoiceCall = useBt)
-            val skip2 = System.currentTimeMillis() + 140L
-            while (running.get() && !pausedForUi.get() && System.currentTimeMillis() < skip2) {
-                recorder.read(chunk, 0, chunk.size)
-            }
             val cmdWav = captureCommandWav(recorder, ByteArray(0), followOnly = true) ?: return
             playCue(isStart = false, viaVoiceCall = useBt)
             val resp2 = uploadAudioTurn(cmdWav, if (useBt) "wakeword-bose" else "wakeword-phone")
             val spoken2 = resp2?.optString("spokenText", "")?.trim().orEmpty()
             if (spoken2.isNotEmpty()) {
-                speakBlocking(spoken2, resp2?.optDouble("speechRate", 1.15) ?: 1.15)
+                speakBlocking(spoken2, resp2?.optDouble("speechRate", 1.25) ?: 1.25)
             }
         }
     }
@@ -463,7 +453,8 @@ class WakeWordService : Service() {
         var lastVoiceMs = startMs
         var noiseFloor = 220.0
         var frames = 0
-        val maxWaitNoSpeech = if (followOnly) 6000L else 2800L
+        val maxWaitNoSpeech = if (followOnly) 5500L else 1700L
+        val minElapsed = if (followOnly) 800L else 450L
 
         while (running.get() && !pausedForUi.get() && !reloadRequested.get()) {
             val read = recorder.read(chunk, 0, chunk.size)
@@ -480,14 +471,14 @@ class WakeWordService : Service() {
             if (frames <= 3) {
                 noiseFloor = (noiseFloor * 0.5 + rms * 0.5).coerceIn(130.0, 900.0)
             }
-            val thresh = (noiseFloor * 2.2).coerceAtLeast(360.0)
+            val thresh = (noiseFloor * 2.1).coerceAtLeast(340.0)
             val now = System.currentTimeMillis()
             if (rms >= thresh) {
                 speechDetected = true
                 lastVoiceMs = now
             }
             val elapsed = now - startMs
-            if (speechDetected && (now - lastVoiceMs) >= 1200L && elapsed >= 900L) {
+            if (speechDetected && (now - lastVoiceMs) >= 1100L && elapsed >= minElapsed) {
                 break
             }
             if (!speechDetected && elapsed >= maxWaitNoSpeech) {
