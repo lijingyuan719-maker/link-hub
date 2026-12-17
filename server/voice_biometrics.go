@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -18,7 +19,7 @@ import (
 
 const (
 	defaultVoiceEngineURL      = "http://127.0.0.1:4195"
-	defaultVoiceprintThreshold = 0.56
+	defaultVoiceprintThreshold = 0.45
 	minEnrollSamplesToEnable   = 3
 	recommendedEnrollSamples   = 5
 	maxVoiceprintSamples       = 12
@@ -353,8 +354,8 @@ func (v *VoiceHub) EvaluateVoiceprint(embedding []float32) VoiceprintVerifyResul
 	if bestSample < 0 {
 		bestSample = cScore
 	}
-	// 质心权重 0.65 + 最近样本 0.35：兼顾抗噪稳定性与不同语速音色包容度
-	score := 0.65*cScore + 0.35*bestSample
+	// 质心权重 0.45 + 最近样本 0.55：兼顾跨麦克风信道（手机麦 + 蓝牙 HFP 压缩麦混合样本）与抗噪稳定性
+	score := 0.45*cScore + 0.55*bestSample
 	res.CentroidScore = math.Round(cScore*1000) / 1000
 	res.BestSampleScore = math.Round(bestSample*1000) / 1000
 	res.Score = math.Round(score*1000) / 1000
@@ -517,6 +518,8 @@ func (v *VoiceHub) VerifyVoiceprintAudio(ctx context.Context, audioBytes []byte,
 	res := v.EvaluateVoiceprint(analyzed.Embedding)
 	res.Transcript = analyzed.Text
 	res.ElapsedMs = analyzed.ElapsedMs
+	log.Printf("语音声纹自测: verified=%v score=%.3f centroid=%.3f best=%.3f threshold=%.2f dur=%.2fs text=%q",
+		res.Verified, res.Score, res.CentroidScore, res.BestSampleScore, res.Threshold, analyzed.DurationSec, analyzed.Text)
 
 	v.mu.Lock()
 	wakeWords := append([]string(nil), v.vp.WakeWords...)
@@ -557,6 +560,8 @@ func (v *VoiceHub) HandleAudioTurn(ctx context.Context, audioBytes []byte, conte
 	}
 
 	vpRes := v.EvaluateVoiceprint(analyzed.Embedding)
+	log.Printf("语音指令声纹校验: verified=%v score=%.3f centroid=%.3f best=%.3f threshold=%.2f dur=%.2fs text=%q",
+		vpRes.Verified, vpRes.Score, vpRes.CentroidScore, vpRes.BestSampleScore, vpRes.Threshold, analyzed.DurationSec, analyzed.Text)
 	if vpRes.Enabled && !vpRes.Verified {
 		return map[string]any{
 			"ok":              true,

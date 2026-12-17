@@ -78,9 +78,12 @@ class VoiceAssistActivity : Activity() {
     private lateinit var secondaryBtn: Button
     private lateinit var extraBtn: Button
     private lateinit var resetBtn: Button
+    private lateinit var wakeToggleBtn: Button
+    private lateinit var wakeMicBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WakeWordService.pausedForUi.set(true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
             setTurnScreenOn(true)
@@ -131,6 +134,7 @@ class VoiceAssistActivity : Activity() {
         releaseBluetoothMic()
         announcer?.shutdown()
         announcer = null
+        WakeWordService.pausedForUi.set(false)
         super.onDestroy()
     }
 
@@ -294,6 +298,39 @@ class VoiceAssistActivity : Activity() {
         btnRow2.addView(closeBtn, LinearLayout.LayoutParams(0, dp(40), 0.7f))
         card.addView(btnRow2)
 
+        val btnRow3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        wakeToggleBtn = makeActionButton("⚪ 常驻唤醒：关", "#1E293B") {
+            if (!ensureRecordPermission()) return@makeActionButton
+            val willEnable = !WakeWordService.isEnabledPref(this)
+            if (willEnable) {
+                WakeWordService.start(this)
+                statusView.text = "✅ 常驻监听已开启（收起本卡片后即开始听「你好小灵」）"
+                detailView.text = "支持随时喊「你好小灵」或「嘿总管」免按键唤醒，全程离线零流量"
+            } else {
+                WakeWordService.stop(this)
+                statusView.text = "已关闭常驻唤醒监听"
+            }
+            refreshWakeButtons()
+        }
+        wakeMicBtn = makeActionButton("📱 手机麦监听", "#1E293B") {
+            val nextBt = !WakeWordService.isUseBtMicPref(this)
+            WakeWordService.setUseBtMicPref(this, nextBt)
+            WakeWordService.reloadMicMode(this)
+            refreshWakeButtons()
+            detailView.text = if (nextBt) {
+                "🎧 耳机麦常驻：手机放兜里也能 0 秒喊「你好小灵」（耳机保持通话态，不听歌时推荐）"
+            } else {
+                "📱 手机麦监听：完全不影响 Bose 耳机听歌音质，手机放手边即可随时喊「你好小灵」"
+            }
+        }
+        btnRow3.addView(wakeToggleBtn, LinearLayout.LayoutParams(0, dp(40), 1.15f).apply { marginEnd = dp(8) })
+        btnRow3.addView(wakeMicBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
+        card.addView(btnRow3)
+        refreshWakeButtons()
+
         val lp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -320,6 +357,16 @@ class VoiceAssistActivity : Activity() {
         }
     }
 
+    private fun refreshWakeButtons() {
+        val enabled = WakeWordService.isEnabledPref(this) || WakeWordService.isRunning.get()
+        val useBt = WakeWordService.isUseBtMicPref(this)
+        wakeToggleBtn.text = if (enabled) "🟢 常驻「你好小灵」: 开" else "⚪ 常驻「你好小灵」: 关"
+        (wakeToggleBtn.background as? GradientDrawable)?.setColor(
+            Color.parseColor(if (enabled) "#14532D" else "#1E293B")
+        )
+        wakeMicBtn.text = if (useBt) "🎧 耳机麦常驻" else "📱 手机麦监听"
+    }
+
     private fun updateModeUI() {
         when (mode) {
             MODE_ENROLL -> {
@@ -330,7 +377,7 @@ class VoiceAssistActivity : Activity() {
                 secondaryBtn.text = "🎙️ 回到对话"
                 if (!recording.get()) {
                     statusView.text = "已录 $enrolledCount / 5 遍（录满 3 遍自动启用声纹保护）"
-                    detailView.text = "戴着 Bose 耳机，点「开始连录」后按耳机播报提示正常音量复读 5 遍上面的触发词（或任意常用口令）。"
+                    detailView.text = "建议听见「叮」声后说 2～3 秒自然句（如「你好小灵，帮我看看今天安排」），声纹最稳。"
                 }
             }
             MODE_VERIFY -> {
@@ -924,10 +971,12 @@ class VoiceAssistActivity : Activity() {
                 MODE_VERIFY -> {
                     val verified = root.optBoolean("verified", false)
                     val score = (root.optDouble("score", 0.0) * 100).toInt()
-                    val threshold = (root.optDouble("threshold", 0.56) * 100).toInt()
+                    val centroid = (root.optDouble("centroidScore", 0.0) * 100).toInt()
+                    val best = (root.optDouble("bestSampleScore", 0.0) * 100).toInt()
+                    val threshold = (root.optDouble("threshold", 0.45) * 100).toInt()
                     mainHandler.post {
                         statusView.text = if (verified) "✅ 本人声纹通过（$score% / 阈值 $threshold%）" else "⛔ 声纹未通过（$score% / 阈值 $threshold%）"
-                        detailView.text = "听写：「$transcript」"
+                        detailView.text = "听写：「$transcript」 · 质心 $centroid% / 最佳样本 $best%"
                     }
                     announcer?.speakDirect(spoken, rate)
                 }
