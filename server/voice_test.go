@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -303,7 +304,7 @@ doneSSECheck:
 }
 
 func TestVoiceprintEnrollVerifyAndGate(t *testing.T) {
-	vh, _, _, _ := setupVoiceTestEnv(t)
+	vh, hub, eng, _ := setupVoiceTestEnv(t)
 
 	// 模拟本地 3D-Speaker + SenseVoice 引擎：根据输入音频标记返回“主人”或“旁人”声纹向量
 	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -369,5 +370,113 @@ func TestVoiceprintEnrollVerifyAndGate(t *testing.T) {
 	okResp, err := vh.HandleAudioTurn(ctx, []byte("owner:黑总管，现在进度怎么样了"), "audio/wav", "bose-ultra", 2000, "", "")
 	if err != nil || okResp["verified"] != true || okResp["wakeWordMatched"] != true || okResp["action"] != "status" {
 		t.Fatalf("主人带口音触发词音频请求异常: %+v err=%v", okResp, err)
+	}
+
+	// 5. 非控制指令走原声音频直听：保存临时音频 -> 提示词指引大脑先 read_file 听原声 -> 跳过听音 read_file 后截获 <voice_ack>
+	type nativeRes struct {
+		resp map[string]any
+		err  error
+	}
+	nativeDone := make(chan nativeRes, 1)
+	go func() {
+		payload := []byte("owner:帮我查下 Mac 上 meshpilot 的 git status 和未提交的改动列表，顺便看下分支名")
+		r, e := vh.HandleAudioTurn(ctx, payload, "audio/wav", "bose-ultra", 5000, "", "")
+		nativeDone <- nativeRes{resp: r, err: e}
+	}()
+
+	var run *voiceMockRun
+	select {
+	case run = <-eng.started:
+	case nr := <-nativeDone:
+		t.Fatalf("原声直听未启动主大脑便提前返回: resp=%+v err=%v", nr.resp, nr.err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("原声直听语音回合未启动主大脑")
+	}
+	if !strings.Contains(run.turn.prompt, "[语音通道 · 原声音频直听]") || !strings.Contains(run.turn.prompt, voiceTempAudioDir) {
+		t.Fatalf("原声直听提示词未包含临时 WAV 路径: %s", run.turn.prompt)
+	}
+	// 模拟大脑先调用未带参数的 read_file（不得误触发默认 ack），再补齐 WAV 路径，随后吐出 <voice_ack>
+	hub.setActiveTurn(run.turn.sessionID, &HubMessage{
+		ID:    run.turn.assistantID,
+		Role:  "assistant",
+		Parts: []HubPart{{Type: "tool", ToolName: "read_file", Input: nil}},
+	})
+	select {
+	case nr := <-nativeDone:
+		t.Fatalf("尚未听完原声不应提前返回 voice_ack: %+v", nr)
+	case <-time.After(60 * time.Millisecond):
+	}
+	hub.setActiveTurn(run.turn.sessionID, &HubMessage{
+		ID:   run.turn.assistantID,
+		Role: "assistant",
+		Parts: []HubPart{
+			{Type: "tool", ToolName: "read_file", Input: map[string]any{"Path": voiceTempAudioDir + "/audio_demo.wav"}},
+			{Type: "text", Text: "<voice_ack>好，我先查下 Mac 的仓库状态。</voice_ack>"},
+		},
+	})
+
+	select {
+	case nr := <-nativeDone:
+		if nr.err != nil {
+			t.Fatalf("原声直听 HandleAudioTurn 返回错误: %v", nr.err)
+		}
+		if nr.resp["nativeAudio"] != true || !strings.Contains(fmt.Sprint(nr.resp["spokenText"]), "Mac") {
+			t.Fatalf("原声直听回执异常: %+v", nr.resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("原声直听未及时返回 <voice_ack>")
+	}
+	beforeSeq := vh.latestSeq()
+	run.release <- cliResult{
+		parts: []HubPart{{Type: "text", Text: "查询完毕。<voice_done>Mac 仓库一切干净。</voice_done>"}},
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if vh.latestSeq() > beforeSeq {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if vh.latestSeq() <= beforeSeq {
+		t.Fatalf("原声直听任务完成后未推送 voice.announcement")
+	}
+	time.Sleep(40 * time.Millisecond)
+}
+
+func TestExtractStreamingVoiceAck_SkipsNativeAudioReadTool(t *testing.T) {
+	// 场景 1：agy 首条 step_update 的 read_file 参数尚未到达（Input 为 nil）时，原声直听轮次也不得误触发默认 ack
+	partsEarly := []HubPart{
+		{Type: "tool", ToolName: "read_file", Input: nil},
+	}
+	if _, ok := extractStreamingVoiceAck(partsEarly, 24, true); ok {
+		t.Fatalf("原声直听首个未带参数的 read_file 不应提前触发 voice_ack")
+	}
+
+	// 场景 2：第一步大脑调用 read_file 原声听取临时 WAV 时，不应提前误触发默认提示语
+	partsReading := []HubPart{
+		{Type: "tool", ToolName: "read_file", Input: map[string]any{"Path": "/tmp/link-voice-audio/audio_123.wav"}},
+	}
+	if _, ok := extractStreamingVoiceAck(partsReading, 24, true); ok {
+		t.Fatalf("读取临时原声音频的 read_file 不应提前触发 voice_ack 截获")
+	}
+
+	// 场景 3：听完原声后大脑输出 <voice_ack>，立即截获放行
+	partsAck := append(partsReading, HubPart{
+		Type: "text",
+		Text: "<voice_ack>好，我先查下 Mac 的 git 状态。</voice_ack>",
+	})
+	got, ok := extractStreamingVoiceAck(partsAck, 24, true)
+	if !ok || !strings.Contains(got, "git") {
+		t.Fatalf("听完原声后的 <voice_ack> 未正确截获: got=%q ok=%v", got, ok)
+	}
+
+	// 场景 4：若读取的是普通业务文件（非临时音频），应立刻识别为业务工具并放行 ack
+	partsOtherFile := []HubPart{
+		{Type: "text", Text: "我先看看配置文件。"},
+		{Type: "tool", ToolName: "read_file", Input: map[string]any{"Path": "/etc/hosts"}},
+	}
+	gotBiz, okBiz := extractStreamingVoiceAck(partsOtherFile, 24, true)
+	if !okBiz || !strings.Contains(gotBiz, "配置文件") {
+		t.Fatalf("普通业务 read_file 未正确触发 ack: got=%q ok=%v", gotBiz, okBiz)
 	}
 }

@@ -19,12 +19,50 @@ import (
 
 const (
 	defaultVoiceEngineURL      = "http://127.0.0.1:4195"
+	voiceTempAudioDir          = "/tmp/link-voice-audio"
 	defaultVoiceprintThreshold = 0.45
 	minEnrollSamplesToEnable   = 3
 	recommendedEnrollSamples   = 5
 	maxVoiceprintSamples       = 12
 	maxAudioTurnBytes          = 12 * 1024 * 1024
 )
+
+// writeTempVoiceAudio 将本轮耳机录音写入临时目录供 Google 多模态大脑原声直听，并在 5 分钟后自动清理不留副本。
+func writeTempVoiceAudio(audioBytes []byte, contentType string) (string, error) {
+	if len(audioBytes) < 64 {
+		return "", errors.New("音频体积过小")
+	}
+	if err := os.MkdirAll(voiceTempAudioDir, 0o700); err != nil {
+		return "", err
+	}
+	// 顺手清理超过 5 分钟的历史临时音频
+	if entries, err := os.ReadDir(voiceTempAudioDir); err == nil {
+		cutoff := time.Now().Add(-5 * time.Minute)
+		for _, ent := range entries {
+			if info, ierr := ent.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+				_ = os.Remove(filepath.Join(voiceTempAudioDir, ent.Name()))
+			}
+		}
+	}
+	ext := ".wav"
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	switch {
+	case strings.Contains(ct, "mpeg") || strings.Contains(ct, "mp3"):
+		ext = ".mp3"
+	case strings.Contains(ct, "webm"):
+		ext = ".webm"
+	case strings.Contains(ct, "ogg"):
+		ext = ".ogg"
+	case strings.Contains(ct, "mp4") || strings.Contains(ct, "m4a"):
+		ext = ".m4a"
+	}
+	p := filepath.Join(voiceTempAudioDir, newShortTaskID("audio")+ext)
+	if err := os.WriteFile(p, audioBytes, 0o600); err != nil {
+		return "", err
+	}
+	time.AfterFunc(5*time.Minute, func() { _ = os.Remove(p) })
+	return p, nil
+}
 
 // VoiceprintSample 保存单次声纹复读注册样本（只落 192 维特征向量与文本，不落大体积原始音频）。
 type VoiceprintSample struct {
@@ -543,11 +581,12 @@ func (v *VoiceHub) VerifyVoiceprintAudio(ctx context.Context, audioBytes []byte,
 // HandleAudioTurn 处理耳机录制的原始音频：声纹验真 + SenseVoice 高精度转写 + 唤醒词剥离 + 单一满血大脑执行。
 func (v *VoiceHub) HandleAudioTurn(ctx context.Context, audioBytes []byte, contentType, source string, ackWaitMs int, explicitTrigger, assistantID string) (map[string]any, error) {
 	cfg := v.GetConfig()
+	useNativeAudio := cfg.NativeAudioMode != "off"
 	analyzed, err := v.analyzeAudioWithEngine(ctx, audioBytes, contentType, "full")
 	if err != nil {
 		return nil, err
 	}
-	if analyzed.TooQuiet || strings.TrimSpace(analyzed.Text) == "" {
+	if analyzed.TooQuiet || (!useNativeAudio && strings.TrimSpace(analyzed.Text) == "") {
 		return map[string]any{
 			"ok":         true,
 			"action":     "empty",
@@ -599,14 +638,31 @@ func (v *VoiceHub) HandleAudioTurn(ctx context.Context, audioBytes []byte, conte
 		}, nil
 	}
 
+	// 开启原声直听时：非毫秒级纯控制短令一律保存短命临时音频交给 Google 多模态大脑直接听原声
+	var audioFile string
+	if useNativeAudio {
+		intent, _ := classifyVoiceIntent(cleanedText, explicitTrigger, cfg.Triggers)
+		if intent != "replay" && intent != "status" && intent != "cancel" {
+			p, werr := writeTempVoiceAudio(audioBytes, contentType)
+			if werr != nil {
+				return nil, fmt.Errorf("保存原声临时音频失败: %w", werr)
+			}
+			audioFile = p
+		}
+	}
+
 	turnResp, err := v.HandleTurn(ctx, VoiceTurnRequest{
-		Text:        cleanedText,
-		Trigger:     explicitTrigger,
-		AssistantID: assistantID,
-		Source:      firstNonEmptyString(strings.TrimSpace(source), "android-audio"),
-		AckWaitMs:   ackWaitMs,
+		Text:          cleanedText,
+		Trigger:       explicitTrigger,
+		AssistantID:   assistantID,
+		Source:        firstNonEmptyString(strings.TrimSpace(source), "android-audio"),
+		AckWaitMs:     ackWaitMs,
+		AudioFilePath: audioFile,
 	})
 	if err != nil {
+		if audioFile != "" {
+			_ = os.Remove(audioFile)
+		}
 		return nil, err
 	}
 	return map[string]any{
@@ -623,6 +679,7 @@ func (v *VoiceHub) HandleAudioTurn(ctx context.Context, audioBytes []byte, conte
 		"latestSeq":       turnResp.LatestSeq,
 		"transcript":      analyzed.Text,
 		"cleanedText":     cleanedText,
+		"nativeAudio":     audioFile != "",
 		"wakeWordMatched": wakeMatched,
 		"matchedWord":     matchedWord,
 		"verified":        vpRes.Verified,

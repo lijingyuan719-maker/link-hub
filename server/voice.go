@@ -50,6 +50,7 @@ type VoiceConfig struct {
 	MaxDoneChars     int                `json:"maxDoneChars"`
 	AckWaitMs        int                `json:"ackWaitMs"`
 	NotifyOnComplete bool               `json:"notifyOnComplete"`
+	NativeAudioMode  string             `json:"nativeAudioMode"` // always（默认，原声音频交给 Google 多模态直听）| off（仅本地转文字）
 	Triggers         VoiceTriggerConfig `json:"triggers"`
 }
 
@@ -83,15 +84,17 @@ type VoiceTaskRecord struct {
 	SpokenDone     string `json:"spokenDone,omitempty"`
 	CreatedAt      int64  `json:"createdAt"`
 	FinishedAt     int64  `json:"finishedAt,omitempty"`
+	AudioFilePath  string `json:"-"` // 临时原声 WAV，任务完成后阅后即焚删除
 }
 
 // VoiceTurnRequest 是 POST /hub/api/voice/turn 的入参。
 type VoiceTurnRequest struct {
-	Text        string `json:"text"`
-	Trigger     string `json:"trigger,omitempty"`     // 可选显式覆盖意图: auto|append|dispatch|status|todo|cancel|replay
-	AssistantID string `json:"assistantId,omitempty"` // 可选覆盖默认终极总管
-	Source      string `json:"source,omitempty"`      // tasker-bose | android | web
-	AckWaitMs   int    `json:"ackWaitMs,omitempty"`   // 可选覆盖首句等待上限（毫秒）
+	Text          string `json:"text"`
+	Trigger       string `json:"trigger,omitempty"`     // 可选显式覆盖意图: auto|append|dispatch|status|todo|cancel|replay
+	AssistantID   string `json:"assistantId,omitempty"` // 可选覆盖默认终极总管
+	Source        string `json:"source,omitempty"`      // tasker-bose | android | web
+	AckWaitMs     int    `json:"ackWaitMs,omitempty"`   // 可选覆盖首句等待上限（毫秒）
+	AudioFilePath string `json:"-"`                     // 内部传入：本次原声 WAV 临时路径（开启原声直听时使用）
 }
 
 // VoiceTurnResponse 是 POST /hub/api/voice/turn 的轻量口语回执。
@@ -113,6 +116,7 @@ type voiceAckWaiter struct {
 	sessionID      string
 	taskID         string // "main" | "bg_..."
 	assistantMsgID string // 为空表示捕获该 session 下即将启动的下一轮 main
+	hasNativeAudio bool   // true 表示本轮启用了原声音频直听，首个 read_file 尚未到达参数时也不得误触默认提示语
 	once           sync.Once
 	ch             chan voiceWaitResult
 }
@@ -158,6 +162,7 @@ func defaultVoiceConfig() VoiceConfig {
 		MaxDoneChars:     defaultVoiceMaxDoneChars,
 		AckWaitMs:        defaultVoiceAckWaitMs,
 		NotifyOnComplete: true,
+		NativeAudioMode:  "always",
 		Triggers: VoiceTriggerConfig{
 			Append:   []string{"补充一下", "补充", "顺便", "对了", "改一下", "改成", "换成", "等一下", "忘了说", "还要", "追加", "补一句", "再加个"},
 			Dispatch: []string{"同时", "另外", "再帮我", "还有个事", "还有件事", "新任务"},
@@ -185,6 +190,12 @@ func normalizeVoiceConfig(in VoiceConfig) VoiceConfig {
 	}
 	if in.AckWaitMs < 3000 || in.AckWaitMs > 60000 {
 		in.AckWaitMs = def.AckWaitMs
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.NativeAudioMode))
+	if mode != "always" && mode != "off" {
+		in.NativeAudioMode = def.NativeAudioMode
+	} else {
+		in.NativeAudioMode = mode
 	}
 	if len(in.Triggers.Append) == 0 {
 		in.Triggers.Append = def.Triggers.Append
@@ -406,8 +417,25 @@ func (v *VoiceHub) detectTargetNode(text string) string {
 	}
 }
 
-func buildVoiceBrainPrompt(utterance, triggerKind string, maxAck, maxDone int) string {
+func buildVoiceBrainPrompt(utterance, triggerKind, audioFilePath string, maxAck, maxDone int) string {
 	var b strings.Builder
+	if strings.TrimSpace(audioFilePath) != "" {
+		b.WriteString("[语音通道 · 原声音频直听]\n")
+		b.WriteString(fmt.Sprintf("用户本轮原声 WAV 文件位于：%s\n", audioFilePath))
+		b.WriteString("请**第一步先调用 read_file 原声听取该音频文件**，直接依据原声理解用户真实意图、语气与中英文专有名词（下方本地小模型粗听可能有错别字或漏词，仅供参考，切勿盲信）。\n")
+		b.WriteString(fmt.Sprintf("听完原声后严格遵守：1) 若本轮需要调用其他工具、查资料或操作设备，在发起业务工具前立刻输出 <voice_ack>极短一句话（不超过%d字，直说先干什么，越快越好）</voice_ack>，紧接着正常把事办完；\n", maxAck))
+		b.WriteString(fmt.Sprintf("2) 全部工具执行完毕、正文留好明细后，在最后一行附 <voice_done>两三句极简自然口语结论（不超过%d字，只报关键结果，不念路径、代码、ID或Markdown）</voice_done>；\n", maxDone))
+		b.WriteString("3) 若无需调用业务工具（纯聊天或直接问答），听完原声直接用 1～2 句简洁自然口语回答，不加 <voice_ack>/<voice_done> 标签。\n")
+		if triggerKind == "append" {
+			b.WriteString("（用户刚刚用语音补充或修改了要求，请立刻吸收该变更调整执行方向。）\n")
+		}
+		if strings.TrimSpace(utterance) != "" {
+			b.WriteString("\n本地小模型粗听参考（可能有误差，以原声为准）：\n")
+			b.WriteString(utterance)
+		}
+		return b.String()
+	}
+
 	b.WriteString("[语音通道 · 耳机实时交互]\n")
 	b.WriteString(fmt.Sprintf("要求：1) 若本轮需要调用任何工具、查资料或操作设备，务必在整轮输出的第一个字符就先输出 <voice_ack>极短一句话（不超过%d字，直说先干什么，越快越好）</voice_ack>，紧接着正常调工具把事办完；\n", maxAck))
 	b.WriteString(fmt.Sprintf("2) 全部工具执行完毕、正文留好明细后，在最后一行附 <voice_done>两三句极简自然口语结论（不超过%d字，只报关键结果，不念路径、代码、ID或Markdown）</voice_done>；\n", maxDone))
@@ -424,7 +452,8 @@ func buildVoiceBrainPrompt(utterance, triggerKind string, maxAck, maxDone int) s
 // 捕获首句口语计划立刻播报，同时后台无降智跑完并在结束时自动推送一句话完成播报。
 func (v *VoiceHub) HandleTurn(ctx context.Context, req VoiceTurnRequest) (VoiceTurnResponse, error) {
 	rawText := strings.TrimSpace(req.Text)
-	if rawText == "" {
+	audioFile := strings.TrimSpace(req.AudioFilePath)
+	if rawText == "" && audioFile == "" {
 		return VoiceTurnResponse{}, errors.New("语音内容不能为空")
 	}
 	if v.hub == nil || v.assistants == nil {
@@ -450,7 +479,10 @@ func (v *VoiceHub) HandleTurn(ctx context.Context, req VoiceTurnRequest) (VoiceT
 	case "status":
 		return v.handleStatus(astID, sess.ID, rawText, cfg), nil
 	case "todo":
-		return v.handleTodo(astID, sess.ID, rawText, body, cfg)
+		// 开启原声直听时，仅在粗听较短明确时走毫秒记待办；否则交给原声直听防止错别字记错待办
+		if audioFile == "" || len([]rune(body)) <= 24 {
+			return v.handleTodo(astID, sess.ID, rawText, body, cfg)
+		}
 	case "cancel":
 		return v.handleCancel(ctx, astID, sess.ID, rawText, body, cfg)
 	}
@@ -458,28 +490,31 @@ func (v *VoiceHub) HandleTurn(ctx context.Context, req VoiceTurnRequest) (VoiceT
 	// 判断当前主线是否忙碌，决定走主线、插话补充还是并行后台杂活（全部使用同一个满血大脑）
 	mainBusy := v.isSessionMainBusy(sess.ID)
 	targetNode := v.detectTargetNode(rawText)
-	displayUser := "🎙️ " + rawText
-	brainPrompt := buildVoiceBrainPrompt(rawText, intent, cfg.MaxAckChars, cfg.MaxDoneChars)
+	displayUser := "🎙️ " + firstNonEmptyString(rawText, "[原声语音]")
+	if audioFile != "" && rawText != "" {
+		displayUser = "🎙️ " + rawText + "（原声直听）"
+	}
+	brainPrompt := buildVoiceBrainPrompt(rawText, intent, audioFile, cfg.MaxAckChars, cfg.MaxDoneChars)
 
 	// 1. 显式「补充」触发词：优先定位匹配的运行中后台任务重派，否则对主线直接 Auto-Steer 插话
 	if intent == "append" {
 		if matched := v.findTaskForAppend(sess.ID, body); matched != nil && matched.TaskID != "main" {
-			return v.handleAppendBackgroundTask(ctx, astID, sess.ID, matched, rawText, body, targetNode, cfg, waitMs)
+			return v.handleAppendBackgroundTask(ctx, astID, sess.ID, matched, displayUser, rawText, body, audioFile, targetNode, cfg, waitMs)
 		}
 		if mainBusy {
-			return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, "append", true, cfg, waitMs)
+			return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "append", true, cfg, waitMs)
 		}
 		// 主线空闲且最近无特定后台任务：带着补充语境直接走主线续聊
-		return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, "append", false, cfg, waitMs)
+		return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "append", false, cfg, waitMs)
 	}
 
 	// 2. 显式「另外/同时」并行触发词，或主线正忙时来了新杂活：用同一个满血模型开独立并行后台任务，绝不打断原任务
 	if intent == "dispatch" || mainBusy {
-		return v.runBackgroundTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, targetNode, cfg, waitMs)
+		return v.runBackgroundTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, targetNode, cfg, waitMs)
 	}
 
 	// 3. 主线空闲的常规语音对话/杂活：直接走主线（拥有完整连贯对话上下文与长期记忆）
-	return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, "auto", false, cfg, waitMs)
+	return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "auto", false, cfg, waitMs)
 }
 
 func (v *VoiceHub) isSessionMainBusy(sessionID string) bool {
@@ -661,7 +696,7 @@ func (v *VoiceHub) handleAppendBackgroundTask(
 	ctx context.Context,
 	astID, sessionID string,
 	prev *VoiceTaskRecord,
-	rawText, supplement, targetNode string,
+	displayUser, rawText, supplement, audioFile, targetNode string,
 	cfg VoiceConfig,
 	waitMs int,
 ) (VoiceTurnResponse, error) {
@@ -673,23 +708,24 @@ func (v *VoiceHub) handleAppendBackgroundTask(
 		prev.Label,
 		prev.Prompt,
 		supplement,
-		buildVoiceBrainPrompt(rawText, "append", cfg.MaxAckChars, cfg.MaxDoneChars),
+		buildVoiceBrainPrompt(rawText, "append", audioFile, cfg.MaxAckChars, cfg.MaxDoneChars),
 	)
 	node := firstNonEmptyString(targetNode, prev.NodeID)
-	return v.runBackgroundTurnAndWaitAck(ctx, astID, sessionID, "🎙️ "+rawText, combinedPrompt, prev.Label+"·补充", node, cfg, waitMs)
+	return v.runBackgroundTurnAndWaitAck(ctx, astID, sessionID, displayUser, combinedPrompt, prev.Label+"·补充", audioFile, node, cfg, waitMs)
 }
 
 func (v *VoiceHub) runMainTurnAndWaitAck(
 	ctx context.Context,
-	astID, sessionID, displayUser, brainPrompt, rawText, actionHint string,
+	astID, sessionID, displayUser, brainPrompt, rawText, audioFile, actionHint string,
 	isSteer bool,
 	cfg VoiceConfig,
 	waitMs int,
 ) (VoiceTurnResponse, error) {
 	waiter := &voiceAckWaiter{
-		sessionID: sessionID,
-		taskID:    "main",
-		ch:        make(chan voiceWaitResult, 1),
+		sessionID:      sessionID,
+		taskID:         "main",
+		hasNativeAudio: audioFile != "",
+		ch:             make(chan voiceWaitResult, 1),
 	}
 	// 先注册 waiter 再启动 turn，彻底避免极快 mock/模型在注册前就完成导致的竞态
 	v.addWaiter(waiter)
@@ -704,7 +740,7 @@ func (v *VoiceHub) runMainTurnAndWaitAck(
 		return VoiceTurnResponse{}, err
 	}
 
-	taskLabel := buildPromptPreview(rawText, nil, 18)
+	taskLabel := buildPromptPreview(firstNonEmptyString(rawText, "原声语音指令"), nil, 18)
 	v.mu.Lock()
 	if !isSteer && receipt.assistantMessageID != "" {
 		waiter.assistantMsgID = receipt.assistantMessageID
@@ -716,6 +752,7 @@ func (v *VoiceHub) runMainTurnAndWaitAck(
 		AssistantID:    astID,
 		Label:          taskLabel,
 		Prompt:         rawText,
+		AudioFilePath:  audioFile,
 		Status:         "running",
 		CreatedAt:      time.Now().UnixMilli(),
 	}
@@ -765,17 +802,18 @@ func (v *VoiceHub) runMainTurnAndWaitAck(
 
 func (v *VoiceHub) runBackgroundTurnAndWaitAck(
 	ctx context.Context,
-	astID, sessionID, displayUser, brainPrompt, rawText, targetNode string,
+	astID, sessionID, displayUser, brainPrompt, rawText, audioFile, targetNode string,
 	cfg VoiceConfig,
 	waitMs int,
 ) (VoiceTurnResponse, error) {
-	taskLabel := buildPromptPreview(rawText, nil, 18)
+	taskLabel := buildPromptPreview(firstNonEmptyString(rawText, "原声语音指令"), nil, 18)
 	// 先把用户说的语音指令实时同步到主对话气泡（与主线并行互不打断）
 	_, _, _ = v.hub.RecordVoiceExchange(sessionID, displayUser, "", "", "")
 
 	waiter := &voiceAckWaiter{
-		sessionID: sessionID,
-		ch:        make(chan voiceWaitResult, 1),
+		sessionID:      sessionID,
+		hasNativeAudio: audioFile != "",
+		ch:             make(chan voiceWaitResult, 1),
 	}
 	v.addWaiter(waiter)
 	defer v.removeWaiter(waiter)
@@ -795,6 +833,7 @@ func (v *VoiceHub) runBackgroundTurnAndWaitAck(
 		AssistantID:    astID,
 		Label:          meta.Label,
 		Prompt:         rawText,
+		AudioFilePath:  audioFile,
 		NodeID:         targetNode,
 		Status:         "running",
 		CreatedAt:      time.Now().UnixMilli(),
@@ -975,11 +1014,8 @@ func runeOverlapScore(a, b string) int {
 
 // OnVoiceTurnProgress 在满血大脑流式吐字或开始调用首个工具时触发，第一时间把首句计划送回语音接口。
 func (v *VoiceHub) OnVoiceTurnProgress(sessionID, taskID, assistantMsgID string, parts []HubPart) {
-	ackText, ok := extractStreamingVoiceAck(parts, v.GetConfig().MaxAckChars)
-	if !ok {
-		return
-	}
 	v.mu.Lock()
+	maxAckChars := v.cfg.MaxAckChars
 	var matched []*voiceAckWaiter
 	for _, w := range v.waiters {
 		if w.sessionID != sessionID {
@@ -995,8 +1031,15 @@ func (v *VoiceHub) OnVoiceTurnProgress(sessionID, taskID, assistantMsgID string,
 		matched = append(matched, w)
 	}
 	v.mu.Unlock()
+	if len(matched) == 0 {
+		return
+	}
 
 	for _, w := range matched {
+		ackText, ok := extractStreamingVoiceAck(parts, maxAckChars, w.hasNativeAudio)
+		if !ok {
+			continue
+		}
 		w.once.Do(func() {
 			w.ch <- voiceWaitResult{spokenText: ackText, done: false}
 		})
@@ -1200,30 +1243,70 @@ func cleanVoiceTagsForDisplay(parts []HubPart) []HubPart {
 	return out
 }
 
+func isEmptyToolInput(in any) bool {
+	if in == nil {
+		return true
+	}
+	if m, ok := in.(map[string]any); ok {
+		return len(m) == 0
+	}
+	return false
+}
+
+// isVoiceAudioReadTool 判断该工具调用是否是原声直听阶段用于读取临时录音文件的 read_file。
+// 注意：agy 的首条 step_update 可能早于 tool_info.parameters 到达，因此开启原声直听时，
+// 第 0 个尚未带参数的 read_file / 占位工具名也视作正在听取原声，防止提前触发默认 ack。
+func isVoiceAudioReadTool(p HubPart, hasNativeAudio bool, toolIdx int) bool {
+	if p.Type != "tool" {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(p.ToolName))
+	isReadLike := name == "read_file" || name == "view_file" || strings.HasSuffix(name, "_read_file")
+	if !isEmptyToolInput(p.Input) {
+		raw, _ := json.Marshal(p.Input)
+		s := strings.ToLower(string(raw))
+		if strings.Contains(s, voiceTempAudioDir) {
+			return true
+		}
+		return isReadLike && strings.Contains(s, ".wav")
+	}
+	if hasNativeAudio && toolIdx == 0 {
+		return isReadLike || name == "" || name == "工具执行"
+	}
+	return false
+}
+
 // extractStreamingVoiceAck 从流式输出中尽早捕获满血大脑说出的首句计划：
-// 1) 一旦出现闭合的 <voice_ack>...</voice_ack> 立即返回；
-// 2) 若模型未带标签但已开始调用第一个工具，则取工具前已输出的开场句（若无文字则给出简短执行提示）。
-func extractStreamingVoiceAck(parts []HubPart, maxChars int) (string, bool) {
-	var beforeToolText strings.Builder
-	sawTool := false
+// 1) 任意文本段中一旦出现闭合的 <voice_ack>...</voice_ack> 立即返回；
+// 2) 若模型未带标签但已开始调用业务工具（跳过第一步原声直听的 read_file 音频读取），则取其前面的开场句。
+func extractStreamingVoiceAck(parts []HubPart, maxChars int, hasNativeAudio bool) (string, bool) {
+	var allText strings.Builder
+	var beforeBizToolText strings.Builder
+	sawBizTool := false
+	toolIdx := 0
 	for _, p := range parts {
 		if p.Type == "tool" {
-			sawTool = true
+			if isVoiceAudioReadTool(p, hasNativeAudio, toolIdx) {
+				// 大脑正在原声听取临时 WAV，不算进入业务执行，继续等它听完开口！
+				toolIdx++
+				continue
+			}
+			sawBizTool = true
 			break
 		}
 		if p.Type == "text" && p.Text != "" {
-			beforeToolText.WriteString(p.Text)
+			allText.WriteString(p.Text)
+			beforeBizToolText.WriteString(p.Text)
 		}
 	}
-	raw := beforeToolText.String()
-	if m := voiceAckTagRe.FindStringSubmatch(raw); len(m) == 2 {
+	if m := voiceAckTagRe.FindStringSubmatch(allText.String()); len(m) == 2 {
 		clean := sanitizeSpokenText(m[1], maxChars)
 		if clean != "" {
 			return clean, true
 		}
 	}
-	if sawTool {
-		clean := sanitizeSpokenText(raw, maxChars)
+	if sawBizTool {
+		clean := sanitizeSpokenText(beforeBizToolText.String(), maxChars)
 		if clean != "" {
 			return clean, true
 		}
