@@ -13,10 +13,13 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -505,22 +508,22 @@ class VoiceAssistActivity : Activity() {
         mainHandler.post {
             updateModeUI()
             levelBar.progress = 0
-            statusView.text = when (currentMode) {
-                MODE_ENROLL -> "🎙️ 请复读第 ${enrolledCount + 1} 遍：「$phrase」"
-                MODE_VERIFY -> "🎙️ 请随便说一句（或喊「$phrase」）测试声纹…"
-                else -> "🎙️ 正在听，请讲…"
-            }
-            detailView.text = "说完停顿 1 秒会自动发送（蓝牙耳机麦收音，说完自动切回高音质）"
+            statusView.text = "⏳ 正在唤醒蓝牙耳机麦克风…"
+            detailView.text = "Bose 耳机切麦通常需 1～2 秒，听到「叮」声再开口即可一字不落"
         }
 
         workerThread = Thread({
-            val wavBytes = recordUtteranceWav(maxDurationMs = if (currentMode == MODE_ENROLL) 8000L else 20000L)
+            val wavBytes = recordUtteranceWav(
+                currentMode = currentMode,
+                phrase = phrase,
+                maxDurationMs = if (currentMode == MODE_ENROLL) 8000L else 20000L
+            )
             recording.set(false)
             if (destroyed.get()) return@Thread
             if (wavBytes == null || wavBytes.size <= 44) {
                 mainHandler.post {
                     updateModeUI()
-                    statusView.text = "未采集到声音，请确认耳机已佩戴后重试"
+                    statusView.text = "未采集到声音，请听到「叮」声后再开口重试"
                 }
                 return@Thread
             }
@@ -531,8 +534,46 @@ class VoiceAssistActivity : Activity() {
         }
     }
 
-    private fun acquireBluetoothMic(): Boolean {
-        val am = audioManager ?: return false
+    private fun playCueTone(isStart: Boolean, viaVoiceCall: Boolean) {
+        try {
+            val stream = if (viaVoiceCall) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
+            val tone = if (isStart) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_ACK
+            val tg = ToneGenerator(stream, 68)
+            tg.startTone(tone, if (isStart) 90 else 65)
+            mainHandler.postDelayed({
+                try {
+                    tg.release()
+                } catch (_: Exception) {
+                }
+            }, 260L)
+        } catch (_: Exception) {
+        }
+        if (isStart) {
+            try {
+                @Suppress("DEPRECATION")
+                val vib = getSystemService(Vibrator::class.java)
+                if (vib != null && vib.hasVibrator()) {
+                    vib.vibrate(VibrationEffect.createOneShot(32L, VibrationEffect.DEFAULT_AMPLITUDE))
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun findBluetoothInputDevice(): AudioDeviceInfo? {
+        val am = audioManager ?: return null
+        return try {
+            am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun acquireBluetoothMic(): Pair<AudioDeviceInfo?, String> {
+        val am = audioManager ?: return null to ""
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val devs = am.availableCommunicationDevices
@@ -541,11 +582,12 @@ class VoiceAssistActivity : Activity() {
                         it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 }
                 if (bt != null) {
+                    val label = bt.productName?.toString()?.trim()?.ifEmpty { "蓝牙耳机" } ?: "蓝牙耳机"
                     am.mode = AudioManager.MODE_IN_COMMUNICATION
                     val ok = am.setCommunicationDevice(bt)
                     if (ok) {
-                        Thread.sleep(380L)
-                        return true
+                        val btIn = findBluetoothInputDevice()
+                        return btIn to label
                     }
                 }
             }
@@ -556,13 +598,14 @@ class VoiceAssistActivity : Activity() {
                 am.startBluetoothSco()
                 @Suppress("DEPRECATION")
                 am.isBluetoothScoOn = true
-                Thread.sleep(420L)
-                return true
+                val btIn = findBluetoothInputDevice()
+                val label = btIn?.productName?.toString()?.trim()?.ifEmpty { "蓝牙耳机" } ?: "蓝牙耳机"
+                return btIn to label
             }
-            false
+            null to ""
         } catch (e: Exception) {
             Log.w(TAG, "切换蓝牙麦克风失败，回退手机本机麦: ${e.message}")
-            false
+            null to ""
         }
     }
 
@@ -585,8 +628,15 @@ class VoiceAssistActivity : Activity() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun recordUtteranceWav(maxDurationMs: Long): ByteArray? {
-        val usedBt = acquireBluetoothMic()
+    private fun recordUtteranceWav(currentMode: String, phrase: String, maxDurationMs: Long): ByteArray? {
+        val (btInput, btLabel) = acquireBluetoothMic()
+        val wantBt = btLabel.isNotEmpty()
+        if (wantBt) {
+            mainHandler.post {
+                statusView.text = "⏳ 正在唤醒 $btLabel 麦克风…"
+                detailView.text = "正在等待耳机蓝牙通话麦就绪，听到「叮」声再说话"
+            }
+        }
         val sampleRate = 16000
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -596,7 +646,7 @@ class VoiceAssistActivity : Activity() {
 
         var recorder: AudioRecord? = null
         try {
-            val source = if (usedBt) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
+            val source = if (wantBt) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
             recorder = AudioRecord(
                 source,
                 sampleRate,
@@ -617,15 +667,84 @@ class VoiceAssistActivity : Activity() {
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 return null
             }
+            if (btInput != null) {
+                recorder.setPreferredDevice(btInput)
+            }
 
             val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 6)
             val chunk = ShortArray(1600) // 100ms
             recorder.startRecording()
 
+            // 等待蓝牙耳机 SCO 麦克风真正握手完成（Bose Open Earbuds Ultra 通常需要 1.0~1.8 秒）
+            var activeMicLabel = "手机麦克风"
+            var routedBt = false
+            if (wantBt) {
+                val waitStart = System.currentTimeMillis()
+                var nonZeroFrames = 0
+                while (!destroyed.get() && !stopRequested.get()) {
+                    val read = recorder.read(chunk, 0, chunk.size)
+                    val routed = recorder.routedDevice
+                    val isBtNow = routed != null && (
+                        routed.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && routed.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                        )
+                    if (isBtNow) {
+                        routedBt = true
+                        activeMicLabel = routed?.productName?.toString()?.trim()?.ifEmpty { btLabel } ?: btLabel
+                    }
+                    if (read > 0) {
+                        var sumSq = 0.0
+                        for (i in 0 until read) {
+                            val s = chunk[i].toInt()
+                            sumSq += s.toDouble() * s.toDouble()
+                        }
+                        val rms = sqrt(sumSq / read.toDouble())
+                        if (rms >= 3.0) nonZeroFrames++
+                    }
+                    val waited = System.currentTimeMillis() - waitStart
+                    // 确认已路由到蓝牙耳机且连续收到非零真实音频帧（且至少稳定 450ms），或等待超时 2400ms
+                    if ((routedBt && nonZeroFrames >= 2 && waited >= 450L) || waited >= 2400L) {
+                        break
+                    }
+                }
+                if (!routedBt) {
+                    val routed = recorder.routedDevice
+                    activeMicLabel = routed?.productName?.toString()?.trim()?.ifEmpty { "手机麦克风" } ?: "手机麦克风"
+                }
+                // 额外丢弃 1 帧握手瞬态爆音
+                recorder.read(chunk, 0, chunk.size)
+            }
+
+            if (destroyed.get() || stopRequested.get()) {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                return null
+            }
+
+            // 耳机麦真正就绪：响一声清晰「叮」+ 微震，并明确显示当前收音设备名
+            playCueTone(isStart = true, viaVoiceCall = routedBt)
+            val micBadge = if (routedBt) "🎧 $activeMicLabel" else "📱 $activeMicLabel"
+            mainHandler.post {
+                statusView.text = when (currentMode) {
+                    MODE_ENROLL -> "🟢 麦已开，请复读第 ${enrolledCount + 1} 遍：「$phrase」"
+                    MODE_VERIFY -> "🟢 麦已开，请试说一句验证声纹…"
+                    else -> "🟢 麦已开，请讲…"
+                }
+                detailView.text = "当前收音：$micBadge · 说完停顿 1 秒自动发送"
+            }
+
+            // 跳过「叮」提示音本身约 160ms，防止提示音被录进声纹特征里
+            val skipUntil = System.currentTimeMillis() + 160L
+            while (!destroyed.get() && !stopRequested.get() && System.currentTimeMillis() < skipUntil) {
+                recorder.read(chunk, 0, chunk.size)
+            }
+
             val startMs = System.currentTimeMillis()
             var speechDetected = false
             var lastVoiceMs = startMs
-            var noiseFloor = 220.0
+            var noiseFloor = 200.0
             var frames = 0
 
             while (!destroyed.get() && !stopRequested.get()) {
@@ -642,9 +761,9 @@ class VoiceAssistActivity : Activity() {
                 }
                 val rms = sqrt(sumSq / read.toDouble())
                 if (frames <= 4) {
-                    noiseFloor = (noiseFloor * 0.5 + rms * 0.5).coerceIn(140.0, 900.0)
+                    noiseFloor = (noiseFloor * 0.5 + rms * 0.5).coerceIn(120.0, 900.0)
                 }
-                val threshold = (noiseFloor * 2.4).coerceAtLeast(420.0)
+                val threshold = (noiseFloor * 2.3).coerceAtLeast(380.0)
                 val now = System.currentTimeMillis()
                 if (rms >= threshold) {
                     speechDetected = true
@@ -655,10 +774,10 @@ class VoiceAssistActivity : Activity() {
                 mainHandler.post { levelBar.progress = uiLevel }
 
                 val elapsed = now - startMs
-                if (speechDetected && (now - lastVoiceMs) >= 1250L && elapsed >= 1100L) {
+                if (speechDetected && (now - lastVoiceMs) >= 1200L && elapsed >= 1000L) {
                     break
                 }
-                if (!speechDetected && elapsed >= 6500L) {
+                if (!speechDetected && elapsed >= 7000L) {
                     break
                 }
                 if (elapsed >= maxDurationMs) {
@@ -666,6 +785,7 @@ class VoiceAssistActivity : Activity() {
                 }
             }
 
+            playCueTone(isStart = false, viaVoiceCall = routedBt)
             try {
                 recorder.stop()
             } catch (_: Exception) {
@@ -681,10 +801,10 @@ class VoiceAssistActivity : Activity() {
                 recorder?.release()
             } catch (_: Exception) {
             }
-            // 录音结束瞬间立即释放 SCO 通道，等 180ms 让 Bose 切回高音质 A2DP 立体声再播报
+            // 录音结束瞬间立即释放 SCO 通道，等 260ms 让 Bose 稳稳切回高音质 A2DP 立体声再播报
             releaseBluetoothMic()
             try {
-                Thread.sleep(180L)
+                Thread.sleep(260L)
             } catch (_: InterruptedException) {
             }
             mainHandler.post { levelBar.progress = 0 }

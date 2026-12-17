@@ -777,4 +777,51 @@ func (v *VoiceHub) registerBiometricRoutes(mux *http.ServeMux, auth *AuthManager
 		}
 		writeJSON(w, http.StatusOK, res)
 	}))
+
+	// 神经网络真人级语音合成代理（透传给本机 link-voice-engine /tts，返回 24kHz MP3）
+	mux.HandleFunc("POST /hub/api/voice/tts", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			Text  string  `json:"text"`
+			Voice string  `json:"voice"`
+			Rate  float64 `json:"rate"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&reqBody); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "TTS 请求 JSON 格式错误"})
+			return
+		}
+		reqBody.Text = strings.TrimSpace(reqBody.Text)
+		if reqBody.Text == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "播报文本不能为空"})
+			return
+		}
+		cfg := v.GetConfig()
+		if reqBody.Rate <= 0.1 {
+			reqBody.Rate = cfg.SpeechRate
+		}
+		if strings.TrimSpace(reqBody.Voice) == "" {
+			reqBody.Voice = "zh-CN-XiaoxiaoNeural"
+		}
+		payload, _ := json.Marshal(reqBody)
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, v.engineURL+"/tts", bytes.NewReader(payload))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		upReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+		upResp, err := v.voiceEngineHTTPClient().Do(upReq)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "本地神经网络 TTS 引擎不可达"})
+			return
+		}
+		defer upResp.Body.Close()
+		audioBytes, err := io.ReadAll(io.LimitReader(upResp.Body, 4*1024*1024))
+		if err != nil || upResp.StatusCode != http.StatusOK || len(audioBytes) == 0 {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "神经网络语音合成失败"})
+			return
+		}
+		w.Header().Set("Content-Type", "audio/mpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(audioBytes)
+	}))
 }
