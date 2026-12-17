@@ -19,7 +19,7 @@ object TodoNotifier {
     const val CHANNEL_NOTICE = "link_notices"
     const val CHANNEL_TODO = "link_todos"
     const val CHANNEL_VOICE = "link_voice"
-    const val CHANNEL_SERVICE = "link_bg_sync"
+    const val CHANNEL_SERVICE = "link_bg_sync_v2"
     const val SERVICE_NOTIF_ID = 10001
 
     private const val PREFS_NAME = "meshpilot_notify"
@@ -76,10 +76,10 @@ object TodoNotifier {
 
         val serviceChannel = NotificationChannel(
             CHANNEL_SERVICE,
-            "后台消息通道",
-            NotificationManager.IMPORTANCE_MIN
+            "后台语音与消息通道",
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "保持与 Link 云端实时连接，用于后台接收待办与通知提醒"
+            description = "保持与 Link 云端实时连接，下拉通知栏可直接点击「随身说话」或「录声纹」"
             setShowBadge(false)
             enableLights(false)
             enableVibration(false)

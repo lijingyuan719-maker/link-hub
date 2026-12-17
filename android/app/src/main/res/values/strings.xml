@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_voice_talk_short">随身说话</string>
+    <string name="shortcut_voice_talk_long">向随身总管下达语音指令</string>
+    <string name="shortcut_voice_enroll_short">录制声纹</string>
+    <string name="shortcut_voice_enroll_long">复读 5 遍建立专属声纹</string>
+</resources>

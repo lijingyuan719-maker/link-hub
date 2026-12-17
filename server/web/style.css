@@ -3277,7 +3277,7 @@ table.md-table tbody tr:hover td { background: var(--bg-table-row-hover); }
 #node-menu button.menu-item { width: 100%; color: var(--text); background: none; border: none; min-height: 40px; }
 #node-menu button.menu-item:hover { background: var(--bg-hover); }
 @media (min-width: 769px) {
-  #browser-dock-btn, .rdp-entry #rdp-open-btn {
+  #voice-assist-btn, #browser-dock-btn, .rdp-entry #rdp-open-btn {
     width: auto;
     padding: 0 9px;
     gap: 6px;

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="voice_talk"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_voice_talk_short"
+        android:shortcutLongLabel="@string/shortcut_voice_talk_long">
+        <intent
+            android:action="android.intent.action.ASSIST"
+            android:targetPackage="io.meshpilot.app"
+            android:targetClass="io.meshpilot.app.VoiceAssistActivity">
+            <extra android:name="mode" android:value="talk" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="voice_enroll"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_voice_enroll_short"
+        android:shortcutLongLabel="@string/shortcut_voice_enroll_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="io.meshpilot.app"
+            android:targetClass="io.meshpilot.app.VoiceAssistActivity">
+            <extra android:name="mode" android:value="enroll" />
+        </intent>
+    </shortcut>
+</shortcuts>

@@ -492,6 +492,25 @@ class MainActivity : Activity() {
         fun startNativeUpdate(rawUrl: String, expectedSha256: String, targetVersion: String) {
             beginAndroidSelfUpdate(rawUrl, expectedSha256, targetVersion)
         }
+
+        @JavascriptInterface
+        fun openVoiceAssistant(mode: String) {
+            val cleanMode = when (mode.trim().lowercase()) {
+                VoiceAssistActivity.MODE_ENROLL -> VoiceAssistActivity.MODE_ENROLL
+                VoiceAssistActivity.MODE_VERIFY -> VoiceAssistActivity.MODE_VERIFY
+                else -> VoiceAssistActivity.MODE_TALK
+            }
+            runOnUiThread {
+                try {
+                    val intent = Intent(this@MainActivity, VoiceAssistActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        putExtra(VoiceAssistActivity.EXTRA_MODE, cleanMode)
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private fun beginAndroidSelfUpdate(rawUrl: String, expectedSha256: String, targetVersion: String) {

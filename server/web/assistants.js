@@ -232,11 +232,12 @@
 
     const isHistory = Boolean(ast.sessionId && curSess.id !== ast.sessionId);
     const isBusy = Boolean(curSess.busy);
+    const isChief = ast.id === "ast_chief" || ast.slug === "chief";
     const affairCnt = (ast.openTodoCount || 0) + (ast.unreadNoticeCount || 0);
     const color = ast.color || "#3b82f6";
     const key = [
       ast.id, ast.name, ast.avatar, ast.role, color, curSess.id,
-      isHistory ? "1" : "0", isBusy ? "1" : "0", affairCnt,
+      isHistory ? "1" : "0", isBusy ? "1" : "0", isChief ? "1" : "0", affairCnt,
     ].join("|");
     if (bannerEl._lastKey === key && !bannerEl.classList.contains("hidden")) return;
     bannerEl._lastKey = key;
@@ -244,12 +245,19 @@
     const avatarStyle = `background:${hexToSoftBg(color, 0.16)};border-color:${hexToSoftBg(color, 0.36)};`;
     const historyBadge = isHistory ? `<span class="ast-banner-hist-tag">历史窗口</span>` : "";
     const dotHtml = affairCnt > 0 ? `<span class="ast-btn-dot" title="${affairCnt} 项待办/未读通知"></span>` : "";
+    const voiceBtnsHtml = isChief
+      ? `
+        <button type="button" class="ast-banner-btn primary" data-banner-act="voice-talk" data-ast-id="${esc(ast.id)}" title="呼出蓝牙耳机随身语音对话">🎙️ 语音</button>
+        <button type="button" class="ast-banner-btn subtle" data-banner-act="voice-enroll" data-ast-id="${esc(ast.id)}" title="复读 5 遍建立或测试专属声纹">🔐 声纹</button>
+      `
+      : "";
     const actionsHtml = isHistory
       ? `
         <button type="button" class="ast-banner-btn primary" data-banner-act="return-main" data-ast-id="${esc(ast.id)}">回到当前窗口</button>
         <button type="button" class="ast-banner-btn subtle" data-banner-act="config" data-ast-id="${esc(ast.id)}">记忆与档案</button>
       `
       : `
+        ${voiceBtnsHtml}
         <button type="button" class="ast-banner-btn subtle" data-banner-act="config" data-ast-id="${esc(ast.id)}" title="查看记忆、待办、巡检、跨窗档案与设定">记忆与档案${dotHtml}</button>
         <div class="ast-more-wrap">
           <button type="button" class="ast-banner-btn subtle ast-more-trigger" data-banner-act="toggle-menu" aria-haspopup="menu" aria-expanded="false" title="更多操作">⋯</button>
@@ -999,11 +1007,70 @@
     if (trig) trig.setAttribute("aria-expanded", "false");
   }
 
+  async function triggerNativeVoice(mode = "talk") {
+    if (typeof window.AgentHubAndroid?.openVoiceAssistant === "function") {
+      window.AgentHubAndroid.openVoiceAssistant(mode);
+      return;
+    }
+    if (window.AgentHubAndroid) {
+      toast("请在侧边栏左下角点「客户端」一键更新至 v1.0.7，即可直接点按钮呼出耳机语音与录声纹", "info");
+      return;
+    }
+    try {
+      const vp = await apiJson("/hub/api/voice/voiceprint");
+      const cnt = Number(vp.sampleCount || 0);
+      const state = vp.enabled ? `已启用声纹保护（${cnt} 条样本）` : `未启用声纹保护（已录 ${cnt}/3 遍）`;
+      toast(`随身语音在线 · ${state}。在手机 Link App 中点此按钮可直接语音/录声纹`, "info");
+    } catch (err) {
+      toast(`读取语音状态失败: ${err.message}`, "error");
+    }
+  }
+
+  const voiceTopBtn = $("voice-assist-btn");
+  if (voiceTopBtn) {
+    let lpTimer = null;
+    let longPressed = false;
+    voiceTopBtn.addEventListener("pointerdown", () => {
+      longPressed = false;
+      clearTimeout(lpTimer);
+      lpTimer = setTimeout(() => {
+        longPressed = true;
+        triggerNativeVoice("enroll");
+      }, 520);
+    });
+    const cancelLp = () => { clearTimeout(lpTimer); };
+    voiceTopBtn.addEventListener("pointerup", cancelLp);
+    voiceTopBtn.addEventListener("pointerleave", cancelLp);
+    voiceTopBtn.addEventListener("pointercancel", cancelLp);
+    voiceTopBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (longPressed) {
+        longPressed = false;
+        return;
+      }
+      triggerNativeVoice("talk");
+    });
+    voiceTopBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      triggerNativeVoice("enroll");
+    });
+  }
+
   bannerEl?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-banner-act]");
     if (!btn) return;
     const act = btn.dataset.bannerAct;
     const id = btn.dataset.astId;
+    if (act === "voice-talk") {
+      closeBannerMenu();
+      triggerNativeVoice("talk");
+      return;
+    }
+    if (act === "voice-enroll") {
+      closeBannerMenu();
+      triggerNativeVoice("enroll");
+      return;
+    }
     if (act === "toggle-menu") {
       e.stopPropagation();
       const menu = bannerEl.querySelector(".ast-more-menu");
