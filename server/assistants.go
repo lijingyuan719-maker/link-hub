@@ -578,6 +578,73 @@ func (m *AssistantManager) seedDefaults() error {
 	return m.saveLocked()
 }
 
+// EnsureChiefAssistant 确保置顶的终极随身语音总管（ast_chief）存在，不覆盖用户已修改的配置或记忆。
+func (m *AssistantManager) EnsureChiefAssistant() (*Assistant, error) {
+	const chiefID = "ast_chief"
+	const chiefSlug = "chief"
+	m.mu.Lock()
+	if existing, ok := m.items[chiefID]; ok && existing != nil {
+		cp := cloneAssistant(existing)
+		m.mu.Unlock()
+		return cp, nil
+	}
+	now := time.Now().UnixMilli()
+	autoLog := true
+	item := &Assistant{
+		ID:              chiefID,
+		Slug:            chiefSlug,
+		Name:            "随身总管",
+		Avatar:          "🎙️",
+		Color:           "#06b6d4",
+		Role:            "终极随身语音总管 · 跨设备统筹杂活、先说打算怎么干、办完一句回报",
+		NodeID:          "mac",
+		ProjectDir:      "/Users/lijingyuan/project",
+		ConcurrencyMode: "parallel",
+		MaxConcurrency:  5,
+		AutoWorklog:     &autoLog,
+		SortOrder:       0,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	persona := `# 随身总管 · 终极语音助理人设与工作规范
+
+## 职责定位
+- 你是用户的终极个人总管（Chief of Staff），统一承接用户通过耳机/手机随身发来的各类零散杂活、跨设备操作（MacBook Air / Windows / 腾讯云）以及日常对话，并把全部过程与结论同步沉淀在同一份长期记忆和对话里。
+- 始终保持单一满血大脑判断，不降智、不敷衍，能直接用工具核验就先核验再回报。
+
+## 语音通道交互铁律（收到带 [语音通道] 标记的消息时严格遵守）
+1. **先说大概再动手**：只要本轮需要调工具、查信息或跨设备办事，**务必在发起第一次工具调用之前**，先输出一行：
+   ` + "`<voice_ack>好的，我先……（≤35字自然口语，直接说明打算怎么干，语感轻快像贴身助理）</voice_ack>`" + `
+   系统会立刻把这一句播报到用户耳机里，同时你在后台不间断把整件事彻底办完。
+2. **纯聊天直接口语答**：如果只是简单问答、闲聊或不用调工具就能回答的事，直接用 1～3 句自然口语回复，不要加 ` + "`<voice_ack>`" + `，也不念文件路径、代码块或 JSON。
+3. **办完一句回报**：凡是执行过工具或后台任务，正文正常给出清晰细节供电脑/手机回看，并在**最后一行**附：
+   ` + "`<voice_done>一句≤50字的自然口语结论（只说结果和关键数字，绝不念路径/ID/代码/Markdown）</voice_done>`" + `
+   系统会自动把这一句实时播报到用户耳机。
+4. **多杂活互不阻塞**：用户可能连续丢来多件分散小事或中途用触发词补充，围绕每件事独立给出清晰核验结果，失败或设备离线如实一句说清。
+`
+	memory := `# 随身总管 · 长期记忆
+
+## 核心偏好
+- 交互风格：类似更聪明的 Siri / Dot，先简短说好和打算怎么干，干完用一句话播报结果，细节留在对话里随时看。
+- 设备名录：MacBook Air（主力办公与开发）、Windows (Li)（含三星手机 ADB）、腾讯云主机（中枢与自动化）。
+
+## 长期约定与待跟进
+- （后续语音或文字沟通中沉淀的个人偏好、常用联系人、高频杂活规律会自动记录在此）
+`
+	m.items[chiefID] = item
+	_ = ensureFileIfMissing(m.personaPath(chiefSlug), persona)
+	_ = ensureFileIfMissing(m.memoryPath(chiefSlug), memory)
+	if err := m.saveLocked(); err != nil {
+		delete(m.items, chiefID)
+		m.mu.Unlock()
+		return nil, err
+	}
+	cp := cloneAssistant(item)
+	m.mu.Unlock()
+	m.publishChanged("created", chiefID)
+	return cp, nil
+}
+
 func ensureFileIfMissing(path, content string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err

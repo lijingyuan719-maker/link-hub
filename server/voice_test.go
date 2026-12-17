@@ -1,0 +1,373 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type voiceMockRun struct {
+	turn    *cliTurn
+	ctx     context.Context
+	release chan cliResult
+}
+
+type voiceMockEngine struct {
+	mu      sync.Mutex
+	started chan *voiceMockRun
+}
+
+func newVoiceMockEngine() *voiceMockEngine {
+	return &voiceMockEngine{started: make(chan *voiceMockRun, 16)}
+}
+
+func (e *voiceMockEngine) run(ctx context.Context, t *cliTurn) cliResult {
+	r := &voiceMockRun{turn: t, ctx: ctx, release: make(chan cliResult, 1)}
+	e.started <- r
+	select {
+	case res := <-r.release:
+		return res
+	case <-ctx.Done():
+		return cliResult{err: context.Canceled}
+	}
+}
+
+func (e *voiceMockEngine) title(context.Context, string, *ModelRef) (string, error) { return "语音测试", nil }
+func (e *voiceMockEngine) ListModels(context.Context) ([]HubModel, error) {
+	return []HubModel{{ProviderID: "agy", ID: "gemini-4-neon-xhigh", Name: "Neon"}}, nil
+}
+func (e *voiceMockEngine) warm(string, *ModelRef) bool { return true }
+func (e *voiceMockEngine) discard(string)              {}
+
+func setupVoiceTestEnv(t *testing.T) (*VoiceHub, *CLIHub, *voiceMockEngine, *TodoManager) {
+	t.Helper()
+	tmp := t.TempDir()
+	nodes := NewNodeManager("mac-tok", "win-tok", filepath.Join(tmp, "fav.json"))
+	eng := newVoiceMockEngine()
+	hub := newCLIHub("agy", eng, tmp, filepath.Join(tmp, "chats"), nodes)
+	todos, err := NewTodoManager(filepath.Join(tmp, "todos.json"), hub)
+	if err != nil {
+		t.Fatalf("初始化 TodoManager 失败: %v", err)
+	}
+	assistants, err := NewAssistantManager(filepath.Join(tmp, "assistants.json"), filepath.Join(tmp, "ast"), hub)
+	if err != nil {
+		t.Fatalf("初始化 AssistantManager 失败: %v", err)
+	}
+	assistants.SetNodes(nodes)
+	if _, err := assistants.EnsureChiefAssistant(); err != nil {
+		t.Fatalf("创建随身总管失败: %v", err)
+	}
+	hub.SetAssistants(assistants)
+	vh, err := NewVoiceHub(filepath.Join(tmp, "voice.json"), filepath.Join(tmp, "voice-log.json"), hub, assistants, todos, nodes)
+	if err != nil {
+		t.Fatalf("初始化 VoiceHub 失败: %v", err)
+	}
+	hub.SetVoiceObserver(vh)
+	return vh, hub, eng, todos
+}
+
+func TestVoiceIntentClassificationAndSanitizer(t *testing.T) {
+	tr := defaultVoiceConfig().Triggers
+	cases := []struct {
+		text       string
+		wantIntent string
+		wantBody   string
+	}{
+		{"补充一下，邮件里重点看王总发的", "append", "邮件里重点看王总发的"},
+		{"顺便把下载目录也看一下", "append", "把下载目录也看一下"},
+		{"另外帮我查一下 Windows 磁盘空间", "dispatch", "帮我查一下 Windows 磁盘空间"},
+		{"记一下明天上午十点对方案", "todo", "明天上午十点对方案"},
+		{"进度怎么样了", "status", ""},
+		{"取消刚才查邮件那个", "cancel", "查邮件那个"},
+		{"再说一遍", "replay", ""},
+		{"帮我看看 Mac 最新邮件", "auto", "帮我看看 Mac 最新邮件"},
+	}
+	for _, tc := range cases {
+		gotIntent, gotBody := classifyVoiceIntent(tc.text, "", tr)
+		if gotIntent != tc.wantIntent {
+			t.Errorf("classify(%q) intent = %q, want %q", tc.text, gotIntent, tc.wantIntent)
+		}
+		if tc.wantBody != "" && !strings.Contains(gotBody, tc.wantBody) {
+			t.Errorf("classify(%q) body = %q, want contains %q", tc.text, gotBody, tc.wantBody)
+		}
+	}
+
+	raw := "```json\n{\"ok\":true}\n```\n- 已在 [main.go](file:///Users/foo/bar/main.go) 修复 `td_1234567890` 问题，详见 https://example.com/a/b\n实际核验全部 3 项服务均在线正常。"
+	clean := sanitizeSpokenText(raw, 45)
+	if strings.Contains(clean, "file://") || strings.Contains(clean, "https://") || strings.Contains(clean, "```") || strings.Contains(clean, "td_1234567890") {
+		t.Fatalf("口语净化未剥离噪声: %q", clean)
+	}
+	if !strings.Contains(clean, "修复") {
+		t.Fatalf("口语净化丢失核心正文: %q", clean)
+	}
+}
+
+func TestVoiceHub_SingleBrainAckAndAsyncCompletion(t *testing.T) {
+	vh, hub, eng, todos := setupVoiceTestEnv(t)
+	ctx := context.Background()
+
+	// 1. 测试毫秒级记待办（无需占用大脑）
+	todoResp, err := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "记一下今晚把周报发出去"})
+	if err != nil || todoResp.Action != "todo" || !todoResp.Done {
+		t.Fatalf("语音记待办失败: resp=%+v err=%v", todoResp, err)
+	}
+	items, _ := todos.List("todo", "open", false)
+	if len(items) != 1 || !strings.Contains(items[0].Title, "周报") {
+		t.Fatalf("待办未落盘: %+v", items)
+	}
+
+	// 2. 测试单一满血大脑：先流式输出 <voice_ack> 计划 -> HTTP 立刻返回 -> 后台继续执行工具 -> 结束推送一句话 voice.announcement
+	sseCh, unsubSSE := hub.SubscribeEvents()
+	defer unsubSSE()
+
+	turnDone := make(chan VoiceTurnResponse, 1)
+	turnErr := make(chan error, 1)
+	go func() {
+		r, e := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "帮我查一下 Mac 上刚收到的未读邮件", AckWaitMs: 5000})
+		turnDone <- r
+		turnErr <- e
+	}()
+
+	var run1 *voiceMockRun
+	select {
+	case run1 = <-eng.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待主大脑启动超时")
+	}
+
+	// 模拟满血大脑先吐出 <voice_ack> 计划再调用工具
+	hub.setActiveTurn(run1.turn.sessionID, &HubMessage{
+		ID:   run1.turn.assistantID,
+		Role: "assistant",
+		Parts: []HubPart{
+			{Type: "text", Text: "<voice_ack>好的，我先连 Mac 查一下最新的未读邮件，查完立刻告诉你。</voice_ack>"},
+		},
+	})
+
+	var resp1 VoiceTurnResponse
+	select {
+	case resp1 = <-turnDone:
+		if e := <-turnErr; e != nil {
+			t.Fatalf("HandleTurn 返回错误: %v", e)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未在收到 <voice_ack> 后立刻解除阻塞")
+	}
+	if resp1.Done || resp1.Action != "async" || !strings.Contains(resp1.SpokenText, "查一下最新的未读邮件") {
+		t.Fatalf("首句计划回执不符合预期: %+v", resp1)
+	}
+
+	// 3. 主线仍在跑期间，用户又通过语音派发第二件独立散活 -> 走并行满血后台任务，不打断第一件
+	turn2Done := make(chan VoiceTurnResponse, 1)
+	go func() {
+		r, _ := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "另外帮我看看 Windows 下载目录", AckWaitMs: 5000})
+		turn2Done <- r
+	}()
+
+	var run2 *voiceMockRun
+	select {
+	case run2 = <-eng.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待并行第二件杂活启动超时")
+	}
+	hub.setActiveTurn(run2.turn.sessionID, &HubMessage{
+		ID:   run2.turn.assistantID,
+		Role: "assistant",
+		Parts: []HubPart{
+			{Type: "text", Text: "<voice_ack>好，我同时看下 Windows 下载目录，有结果叫你。</voice_ack>"},
+			{Type: "tool", ToolName: "win_desktop_list_directory", Status: "running"},
+		},
+	})
+	select {
+	case resp2 := <-turn2Done:
+		if resp2.Done || resp2.TaskID == "" || resp2.TaskID == "main" || !strings.Contains(resp2.SpokenText, "Windows 下载目录") {
+			t.Fatalf("并行杂活回执异常: %+v", resp2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("并行杂活未及时返回首句计划")
+	}
+
+	// 4. 测试「进度」秒查（同时看到 2 件在跑）
+	stResp, err := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "现在进度怎么样了"})
+	if err != nil || stResp.Action != "status" || stResp.ActiveCount < 2 {
+		t.Fatalf("进度查询结果异常: %+v err=%v", stResp, err)
+	}
+
+	// 5. 让第一件和第二件杂活依次完成，验证产出 <voice_done> 一句话播报且入库消息已剥离标签
+	run1.release <- cliResult{
+		parts: []HubPart{
+			{Type: "text", Text: "<voice_ack>好的，我先连 Mac 查一下最新的未读邮件，查完立刻告诉你。</voice_ack>\n已核对 Outlook 收件箱，有 2 封未读。\n<voice_done>Mac 邮件查完了，有两封未读，其中一封是王总催周报。</voice_done>"},
+		},
+	}
+	run2.release <- cliResult{
+		parts: []HubPart{
+			{Type: "text", Text: "下载目录共有 3 个 PDF 文件。\n<voice_done>Windows 下载目录看好了，刚新增了三个 PDF 文件。</voice_done>"},
+		},
+	}
+
+	// 等待两个 voice.announcement 落盘
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		vh.mu.Lock()
+		cnt := len(vh.announcements)
+		vh.mu.Unlock()
+		if cnt >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	vh.mu.Lock()
+	anns := append([]VoiceAnnouncement(nil), vh.announcements...)
+	vh.mu.Unlock()
+	if len(anns) < 2 {
+		t.Fatalf("预期收到 2 条完成播报，实际 %d 条", len(anns))
+	}
+	if !strings.Contains(anns[0].SpokenText+anns[1].SpokenText, "王总催周报") || !strings.Contains(anns[0].SpokenText+anns[1].SpokenText, "三个 PDF") {
+		t.Fatalf("完成播报内容不符合预期: %+v", anns)
+	}
+
+	// 6. 验证「重播」返回最新一条完成播报
+	repResp, err := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "再说一遍"})
+	if err != nil || repResp.Action != "replay" || repResp.SpokenText != anns[len(anns)-1].SpokenText {
+		t.Fatalf("重播结果不符合预期: %+v err=%v", repResp, err)
+	}
+
+	// 6.5 验证 SSE 确实推送了 voice.announcement 事件
+	gotSSE := false
+	drainDeadline := time.After(500 * time.Millisecond)
+	for !gotSSE {
+		select {
+		case raw := <-sseCh:
+			if strings.Contains(string(raw), `"voice.announcement"`) {
+				gotSSE = true
+			}
+		case <-drainDeadline:
+			goto doneSSECheck
+		}
+	}
+doneSSECheck:
+	if !gotSSE {
+		t.Fatal("未在 SSE 事件流中收到 voice.announcement 推送")
+	}
+
+	// 7. 验证同步落盘到聊天记录里的正文不含原始 XML 标签
+	msgs, err := hub.GetMessages(ctx, run1.turn.sessionID)
+	if err != nil {
+		t.Fatalf("读取消息失败: %v", err)
+	}
+	for _, m := range msgs {
+		for _, p := range m.Parts {
+			if strings.Contains(p.Text, "<voice_ack>") || strings.Contains(p.Text, "<voice_done>") {
+				t.Fatalf("聊天落盘正文残留语音控制标签: %q", p.Text)
+			}
+		}
+	}
+
+	// 8. 验证纯问答直答（无工具调用）同步返回 done=true，且不产生重复的 voice.announcement
+	beforeCount := len(anns)
+	chatDone := make(chan VoiceTurnResponse, 1)
+	go func() {
+		r, _ := vh.HandleTurn(ctx, VoiceTurnRequest{Text: "明天北京大概几度", AckWaitMs: 5000})
+		chatDone <- r
+	}()
+	var runChat *voiceMockRun
+	select {
+	case runChat = <-eng.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待纯聊天主大脑启动超时")
+	}
+	runChat.release <- cliResult{
+		parts: []HubPart{{Type: "text", Text: "明天大概零下两度到五度，风比较大记得加件外套。"}},
+	}
+	select {
+	case chatResp := <-chatDone:
+		if !chatResp.Done || chatResp.Action != "direct" || !strings.Contains(chatResp.SpokenText, "加件外套") {
+			t.Fatalf("纯问答直答回执异常: %+v", chatResp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("纯问答未及时直答返回")
+	}
+	time.Sleep(80 * time.Millisecond)
+	vh.mu.Lock()
+	afterCount := len(vh.announcements)
+	vh.mu.Unlock()
+	if afterCount != beforeCount {
+		t.Fatalf("纯问答已同步播报，不应再重复推送 voice.announcement: before=%d after=%d", beforeCount, afterCount)
+	}
+}
+
+func TestVoiceprintEnrollVerifyAndGate(t *testing.T) {
+	vh, _, _, _ := setupVoiceTestEnv(t)
+
+	// 模拟本地 3D-Speaker + SenseVoice 引擎：根据输入音频标记返回“主人”或“旁人”声纹向量
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "speakerReady": true, "speakerDim": 4, "sttReady": true})
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		tag := string(raw)
+		switch {
+		case strings.HasPrefix(tag, "owner:wake_only"):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "durationSec": 1.1, "rms": 0.08, "speakerDim": 4,
+				"embedding": []float32{0.91, 0.39, 0.11, 0.05}, "text": "嘿总管", "elapsedMs": 42,
+			})
+		case strings.HasPrefix(tag, "owner:"):
+			text := strings.TrimPrefix(tag, "owner:")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "durationSec": 1.4, "rms": 0.09, "speakerDim": 4,
+				"embedding": []float32{0.90, 0.40, 0.10, 0.04}, "text": text, "elapsedMs": 55,
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "durationSec": 1.3, "rms": 0.07, "speakerDim": 4,
+				"embedding": []float32{-0.10, 0.12, 0.92, -0.35}, "text": "帮我删掉所有文件", "elapsedMs": 48,
+			})
+		}
+	}))
+	defer mockServer.Close()
+	vh.engineURL = mockServer.URL
+
+	ctx := context.Background()
+	// 1. 复读 3 遍注册主人声纹与触发词变体，第 3 遍自动启用声纹门控
+	for i := 1; i <= 3; i++ {
+		res, err := vh.EnrollVoiceprintSample(ctx, []byte("owner:黑总管"), "audio/wav", "嘿总管", "bose-ultra")
+		if err != nil {
+			t.Fatalf("第 %d 遍声纹注册失败: %v", i, err)
+		}
+		if i < 3 && res["enabled"] == true {
+			t.Fatalf("前 2 遍不应提前开启声纹门控: %+v", res)
+		}
+		if i == 3 && res["enabled"] != true {
+			t.Fatalf("第 3 遍应自动启用声纹门控: %+v", res)
+		}
+	}
+
+	// 2. 陌生人声音必须被声纹门控硬拦截，绝不触发大脑
+	rej, err := vh.HandleAudioTurn(ctx, []byte("stranger:attack"), "audio/wav", "bose-ultra", 2000, "", "")
+	if err != nil {
+		t.Fatalf("HandleAudioTurn 陌生人校验异常: %v", err)
+	}
+	if rej["action"] != "voiceprint_rejected" || rej["verified"] != false {
+		t.Fatalf("陌生人未被声纹拦截: %+v", rej)
+	}
+
+	// 3. 主人仅喊触发词 -> 声纹通过且秒回「在呢，请讲。」
+	wakeResp, err := vh.HandleAudioTurn(ctx, []byte("owner:wake_only"), "audio/wav", "bose-ultra", 2000, "", "")
+	if err != nil || wakeResp["action"] != "wake_ack" || wakeResp["verified"] != true {
+		t.Fatalf("纯唤醒词响应异常: %+v err=%v", wakeResp, err)
+	}
+
+	// 4. 主人说出“黑总管，现在进度怎么样了”（带复读学到的口音变体）-> 声纹通过 + 剥离触发词 + 秒走进度分流
+	okResp, err := vh.HandleAudioTurn(ctx, []byte("owner:黑总管，现在进度怎么样了"), "audio/wav", "bose-ultra", 2000, "", "")
+	if err != nil || okResp["verified"] != true || okResp["wakeWordMatched"] != true || okResp["action"] != "status" {
+		t.Fatalf("主人带口音触发词音频请求异常: %+v err=%v", okResp, err)
+	}
+}

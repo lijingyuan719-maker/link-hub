@@ -20,6 +20,7 @@ const (
 
 type turnRequest struct {
 	text         string
+	displayText  string // 可选：仅用于聊天界面展示的用户文案（为空时直接展示 text）
 	images       []PromptImage
 	model        *ModelRef
 	interrupt    bool
@@ -28,11 +29,12 @@ type turnRequest struct {
 }
 
 type turnReceipt struct {
-	userMessageID string
-	mode          string // main | coalesced | background
-	taskID        string
-	queueID       string
-	done          <-chan error
+	userMessageID      string
+	assistantMessageID string
+	mode               string // main | coalesced | steered | background
+	taskID             string
+	queueID            string
+	done               <-chan error
 }
 
 // 调度器按本轮回执等待终态，不靠易丢的界面事件或会话最后一条消息推断。
@@ -234,7 +236,7 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, st
 	}
 
 	now := time.Now().UnixMilli()
-	displayText := formatDisplayText(req.text, req.images)
+	displayText := formatDisplayText(firstNonEmptyString(req.displayText, req.text), req.images)
 	userMsg := HubMessage{
 		ID:        newSessionID(),
 		Role:      "user",
@@ -409,9 +411,9 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	if pendingFork == "" && (thread.ID == "" || rec.LastEngine != provider) {
 		bridge = handoff(rec.Messages, thread.Through)
 	}
-	displayText := formatDisplayText(text, images)
-	preview := buildPromptPreview(text, images, 48)
-	taskLabel := buildPromptPreview(text, images, 20)
+	displayText := formatDisplayText(firstNonEmptyString(req.displayText, text), images)
+	preview := buildPromptPreview(firstNonEmptyString(req.displayText, text), images, 48)
+	taskLabel := buildPromptPreview(firstNonEmptyString(req.displayText, text), images, 20)
 
 	now := time.Now().UnixMilli()
 	var userMsg HubMessage
@@ -585,10 +587,11 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 		close(resultCh)
 	}()
 	return turnReceipt{
-		userMessageID: userMsgID,
-		mode:          "main",
-		taskID:        "main",
-		done:          resultCh,
+		userMessageID:      userMsgID,
+		assistantMessageID: assistantMsgID,
+		mode:               "main",
+		taskID:             "main",
+		done:               resultCh,
 	}, nil
 }
 
@@ -610,9 +613,18 @@ func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, p
 		a.mu.Unlock()
 		return HubActiveTask{}, nil, fmt.Errorf("会话不存在: %s", sessionID)
 	}
-	if len(a.subTurns[sessionID]) >= maxSessionBackgroundTasks {
+	sessionLimit := maxSessionBackgroundTasks
+	if a.assistants != nil && rec.AssistantID != "" {
+		if _, mc := a.assistants.DispatchPolicy(rec.AssistantID); mc > sessionLimit {
+			sessionLimit = mc
+		}
+	}
+	if sessionLimit > maxGlobalParallelSubTurns {
+		sessionLimit = maxGlobalParallelSubTurns
+	}
+	if len(a.subTurns[sessionID]) >= sessionLimit {
 		a.mu.Unlock()
-		return HubActiveTask{}, nil, fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", maxSessionBackgroundTasks)
+		return HubActiveTask{}, nil, fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", sessionLimit)
 	}
 	if a.totalActiveParallelLocked() >= maxGlobalParallelSubTurns {
 		a.mu.Unlock()
@@ -736,23 +748,31 @@ func (a *CLIHub) setActiveTurn(sessionID string, msg *HubMessage) {
 	if msg == nil {
 		return
 	}
+	var obs voiceTurnObserver
+	var taskID string
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	obs = a.voiceObs
 	if active := a.activeTurns[sessionID]; active != nil && active.ID == msg.ID {
 		active.Parts = msg.Parts
 		if msg.Model != nil {
 			active.Model = msg.Model
 		}
-		return
-	}
-	for _, st := range a.subTurns[sessionID] {
-		if st != nil && st.msg != nil && st.msg.ID == msg.ID {
-			st.msg.Parts = msg.Parts
-			if msg.Model != nil {
-				st.msg.Model = msg.Model
+		taskID = "main"
+	} else {
+		for tid, st := range a.subTurns[sessionID] {
+			if st != nil && st.msg != nil && st.msg.ID == msg.ID {
+				st.msg.Parts = msg.Parts
+				if msg.Model != nil {
+					st.msg.Model = msg.Model
+				}
+				taskID = tid
+				break
 			}
-			return
 		}
+	}
+	a.mu.Unlock()
+	if obs != nil && taskID != "" {
+		obs.OnVoiceTurnProgress(sessionID, taskID, msg.ID, msg.Parts)
 	}
 }
 
@@ -766,20 +786,27 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		delete(a.steering, id)
 	}
 	var worklogAssistantID, worklogAnswer string
+	var voiceRawAnswer string
+	var boundAstID string
+	var obs voiceTurnObserver
 	var coalescedBatch []*queuedPromptItem
+	obs = a.voiceObs
 	if rec == nil || a.activeTurns[id] == nil {
 		err = context.Canceled
 	} else {
+		boundAstID = rec.AssistantID
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
 		var toInsert []HubMessage
 		if len(result.parts) > 0 {
+			voiceRawAnswer = extractPartsPlainText(result.parts)
+			cleanedParts := cleanVoiceTagsForDisplay(result.parts)
 			savedAssistant = HubMessage{
 				ID:           t.assistantID,
 				Role:         "assistant",
 				CreatedAt:    now,
 				Model:        t.model,
-				Parts:        result.parts,
+				Parts:        cleanedParts,
 				ReplyToID:    t.replyToID,
 				ReplyPreview: t.replyPreview,
 			}
@@ -902,6 +929,9 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	if worklogAssistantID != "" && a.assistants != nil && strings.TrimSpace(worklogAnswer) != "" {
 		go a.assistants.AppendWorklog(worklogAssistantID, id, t.userText, worklogAnswer, false)
 	}
+	if obs != nil {
+		go obs.OnVoiceTurnFinished(id, boundAstID, "main", t.taskLabel, t.assistantID, t.replyToID, voiceRawAnswer, err, wasSteered)
+	}
 	if len(coalescedBatch) > 0 {
 		go a.startCoalescedBatch(id, coalescedBatch, wasSteered)
 	}
@@ -912,6 +942,7 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	id := t.sessionID
 	taskID := t.taskID
 	a.mu.Lock()
+	obs := a.voiceObs
 	rec := a.sessions[id]
 	var st *activeSubTurn
 	if subs := a.subTurns[id]; subs != nil {
@@ -923,19 +954,24 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	}
 	err := result.err
 	var worklogAssistantID, worklogAnswer string
+	var voiceRawAnswer string
+	var boundAstID string
 	var deliveredMsg *HubMessage
 	if rec == nil || st == nil {
 		err = context.Canceled
 	} else {
+		boundAstID = rec.AssistantID
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
 		if len(result.parts) > 0 && !errors.Is(err, context.Canceled) {
+			voiceRawAnswer = extractPartsPlainText(result.parts)
+			cleanedParts := cleanVoiceTagsForDisplay(result.parts)
 			savedAssistant = HubMessage{
 				ID:        t.assistantID,
 				Role:      "assistant",
 				CreatedAt: now,
 				Model:     t.model,
-				Parts:     result.parts,
+				Parts:     cleanedParts,
 				TaskID:    taskID,
 				TaskLabel: t.taskLabel,
 			}
@@ -1010,6 +1046,9 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 
 	if worklogAssistantID != "" && a.assistants != nil && strings.TrimSpace(worklogAnswer) != "" {
 		go a.assistants.AppendWorklog(worklogAssistantID, id, t.userText, worklogAnswer, true)
+	}
+	if obs != nil {
+		go obs.OnVoiceTurnFinished(id, boundAstID, taskID, t.taskLabel, t.assistantID, "", voiceRawAnswer, err, false)
 	}
 	return err
 }

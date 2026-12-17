@@ -25,6 +25,7 @@ type CLIHub struct {
 	nodes        *NodeManager
 	uploads      *TempUploadStore
 	assistants   *AssistantManager
+	voiceObs     voiceTurnObserver
 
 	mu           sync.Mutex
 	sessions     map[string]*cliSessionRecord
@@ -117,6 +118,98 @@ func (a *CLIHub) SetUploadStore(u *TempUploadStore) {
 // SetAssistants 绑定专属助理管理器，用于对话首轮与续聊自动注入助理人设与长期记忆
 func (a *CLIHub) SetAssistants(m *AssistantManager) {
 	a.assistants = m
+}
+
+// SetVoiceObserver 绑定随身语音中枢观察器，用于捕获首句口语计划与任务完成一句话回报
+func (a *CLIHub) SetVoiceObserver(obs voiceTurnObserver) {
+	a.mu.Lock()
+	a.voiceObs = obs
+	a.mu.Unlock()
+}
+
+// RecordVoiceExchange 将语音入口产生的用户指令与即时口语回复同步写入会话消息流并实时广播，保持全端画面一致。
+func (a *CLIHub) RecordVoiceExchange(sessionID, userText, assistantText, taskID, taskLabel string) (string, string, error) {
+	a.mu.Lock()
+	rec, ok := a.sessions[sessionID]
+	if !ok {
+		a.mu.Unlock()
+		return "", "", fmt.Errorf("会话不存在: %s", sessionID)
+	}
+	now := time.Now().UnixMilli()
+	var userMsg *HubMessage
+	var astMsg *HubMessage
+	if strings.TrimSpace(userText) != "" {
+		um := HubMessage{
+			ID:        newSessionID(),
+			Role:      "user",
+			CreatedAt: now,
+			Model:     rec.Model,
+			Text:      strings.TrimSpace(userText),
+		}
+		rec.Messages = append(rec.Messages, um)
+		userMsg = &um
+	}
+	if strings.TrimSpace(assistantText) != "" {
+		am := HubMessage{
+			ID:        newSessionID(),
+			Role:      "assistant",
+			CreatedAt: now + 1,
+			Model:     rec.Model,
+			Parts:     []HubPart{{Type: "text", Text: strings.TrimSpace(assistantText)}},
+			TaskID:    taskID,
+			TaskLabel: taskLabel,
+		}
+		if userMsg != nil {
+			am.ReplyToID = userMsg.ID
+			am.ReplyPreview = buildPromptPreview(userText, nil, 48)
+		}
+		rec.Messages = append(rec.Messages, am)
+		astMsg = &am
+	}
+	rec.UpdatedAt = now
+	if err := a.saveLocked(rec); err != nil {
+		a.mu.Unlock()
+		return "", "", err
+	}
+	msgCount := len(rec.Messages)
+	activeTasks := a.activeTasksLocked(sessionID)
+	queuedItems := a.queuedItemsLocked(sessionID)
+	a.mu.Unlock()
+
+	var uID, aID string
+	if userMsg != nil {
+		uID = userMsg.ID
+		a.publishSSE("session.user.message", map[string]any{
+			"sessionID":    sessionID,
+			"message":      *userMsg,
+			"messageCount": msgCount,
+			"activeTasks":  activeTasks,
+			"queuedItems":  queuedItems,
+			"coalesced":    true,
+		})
+	}
+	if astMsg != nil {
+		aID = astMsg.ID
+		a.publishSSE("session.task.finished", map[string]any{
+			"sessionID":   sessionID,
+			"taskID":      firstNonEmptyString(taskID, "voice"),
+			"taskLabel":   firstNonEmptyString(taskLabel, "语音回复"),
+			"status":      "succeeded",
+			"message":     *astMsg,
+			"activeTasks": activeTasks,
+			"queuedItems": queuedItems,
+		})
+	}
+	return uID, aID, nil
+}
+
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func (a *CLIHub) Name() string { return a.primary }

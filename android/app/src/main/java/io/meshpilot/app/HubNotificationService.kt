@@ -23,10 +23,13 @@ class HubNotificationService : Service() {
     private var workerThread: Thread? = null
     @Volatile
     private var activeConn: HttpURLConnection? = null
+    @Volatile
+    private var voiceAnnouncer: VoiceAnnouncer? = null
 
     override fun onCreate() {
         super.onCreate()
         TodoNotifier.ensureChannels(this)
+        voiceAnnouncer = VoiceAnnouncer(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -66,6 +69,11 @@ class HubNotificationService : Service() {
         }
         workerThread?.interrupt()
         workerThread = null
+        try {
+            voiceAnnouncer?.shutdown()
+        } catch (_: Exception) {
+        }
+        voiceAnnouncer = null
         super.onDestroy()
     }
 
@@ -175,6 +183,8 @@ class HubNotificationService : Service() {
                         continue
                     }
                 }
+                // 同步随身总管语音完成播报基线，并补播断网 3 分钟内错过的新汇报
+                syncVoiceAnnouncements(hubUrl, cookie)
 
                 val connectedOk = streamEvents(hubUrl, cookie)
                 backoffMs = if (connectedOk) 3000L else (backoffMs * 2).coerceAtMost(30000L)
@@ -297,7 +307,14 @@ class HubNotificationService : Service() {
     private fun handleSsePayload(rawJson: String, hubUrl: String, cookie: String) {
         try {
             val ev = JSONObject(rawJson)
-            if (ev.optString("type", "") != "todos.changed") return
+            val evType = ev.optString("type", "")
+            if (evType == "voice.announcement") {
+                val data = ev.optJSONObject("data") ?: return
+                val ann = data.optJSONObject("announcement") ?: data
+                handleVoiceAnnouncement(ann, allowSpeak = true)
+                return
+            }
+            if (evType != "todos.changed") return
             val data = ev.optJSONObject("data") ?: return
             val action = data.optString("action")
             if (action == "delete") {
@@ -338,6 +355,77 @@ class HubNotificationService : Service() {
         } catch (e: Exception) {
             Log.w("LinkNotifySvc", "解析 SSE 事件失败: ${e.message}")
         }
+    }
+
+    private fun syncVoiceAnnouncements(hubUrl: String, cookie: String) {
+        val announcer = voiceAnnouncer ?: return
+        var conn: HttpURLConnection? = null
+        try {
+            val baselineReady = announcer.isBaselineReady()
+            val after = if (baselineReady) announcer.getLastSeq() else 0L
+            val query = if (baselineReady) "after=$after&limit=10" else "limit=1"
+            conn = (URL("${hubUrl}hub/api/voice/announcements?$query").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Cookie", cookie)
+            }
+            if (conn.responseCode != 200) return
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = JSONObject(body)
+            val latestSeq = root.optLong("latestSeq", 0L)
+            if (!baselineReady) {
+                announcer.markBaselineSeq(latestSeq)
+                return
+            }
+            val arr = root.optJSONArray("announcements") ?: return
+            val nowMs = System.currentTimeMillis()
+            for (i in 0 until arr.length()) {
+                val ann = arr.optJSONObject(i) ?: continue
+                val createdAt = ann.optLong("createdAt", 0L)
+                // 仅补播 3 分钟内新产生的完成播报，避免断网很久重连后刷屏打扰
+                val fresh = createdAt <= 0L || (nowMs - createdAt) <= 180_000L
+                handleVoiceAnnouncement(ann, allowSpeak = fresh)
+            }
+            if (latestSeq > announcer.getLastSeq()) {
+                announcer.markBaselineSeq(latestSeq)
+            }
+        } catch (e: Exception) {
+            Log.w("LinkNotifySvc", "同步语音播报列表失败: ${e.message}")
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun handleVoiceAnnouncement(ann: JSONObject, allowSpeak: Boolean) {
+        val seq = ann.optLong("seq", 0L)
+        val spokenText = ann.optString("spokenText", "").trim()
+        if (spokenText.isEmpty()) return
+        val speechRate = ann.optDouble("speechRate", 1.25)
+        val taskLabel = ann.optString("taskLabel", "").trim()
+        val kind = ann.optString("kind", "task_done")
+
+        val announcer = voiceAnnouncer
+        if (allowSpeak && announcer != null) {
+            announcer.announce(seq, spokenText, speechRate)
+        } else if (seq > 0L && announcer != null) {
+            announcer.markBaselineSeq(seq)
+        }
+
+        // 同时落一条轻量视觉通知，方便摘下耳机后一键点回随身总管对话看详情
+        val title = when {
+            taskLabel.isNotEmpty() -> "随身总管 · $taskLabel"
+            kind == "task_failed" -> "随身总管 · 执行异常"
+            else -> "随身总管 · 任务完成"
+        }
+        val notifId = if (seq > 0L) "voice_$seq" else ann.optString("id", "voice_${System.currentTimeMillis()}")
+        TodoNotifier.notifyVoiceAnnouncement(
+            context = this,
+            id = notifId,
+            title = title,
+            spokenText = spokenText
+        )
     }
 
     private fun buildItemDetail(obj: JSONObject): String {

@@ -405,8 +405,23 @@ func main() {
 	}
 	assistants.SetWorkspaceDeps(todos, automations)
 	assistants.SetNodes(nodes)
+	if _, cerr := assistants.EnsureChiefAssistant(); cerr != nil {
+		log.Printf("[assistants] 初始化终极随身总管失败: %v", cerr)
+	}
+	var voiceHub *VoiceHub
 	if hub, ok := brain.(*CLIHub); ok {
 		hub.SetAssistants(assistants)
+		vh, verr := NewVoiceHub(
+			filepath.Join(filepath.Dir(favPath), "hub-voice.json"),
+			filepath.Join(filepath.Dir(favPath), "hub-voice-log.json"),
+			hub, assistants, todos, nodes,
+		)
+		if verr != nil {
+			log.Printf("[voice] 初始化随身语音中枢失败: %v", verr)
+		} else {
+			voiceHub = vh
+			hub.SetVoiceObserver(voiceHub)
+		}
 	}
 	mailer := NewNoticeMailerFromEnv()
 	todos.SetMailer(mailer)
@@ -445,6 +460,9 @@ func main() {
 	}
 	work.register(mux, auth, nodes, brain)
 	assistants.RegisterRoutes(mux, auth, archive)
+	if voiceHub != nil {
+		voiceHub.RegisterRoutes(mux, auth)
+	}
 
 	// 健康检查（不含敏感数据；公开活跃会话数与预发布版本状态供防打断热更新脚本轮询）
 	mux.HandleFunc("GET /hub/healthz", func(w http.ResponseWriter, r *http.Request) {

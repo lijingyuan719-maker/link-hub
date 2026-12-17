@@ -1503,7 +1503,12 @@
 
   function renderMarkdown(raw) {
     if (!raw) return "";
-    const normalized = String(raw).replace(/\r\n?/g, "\n");
+    // 实时流式展示阶段即剥离语音控制标签，避免页面闪现原始 <voice_ack>/<voice_done>
+    const cleaned = String(raw)
+      .replace(/<voice_ack>([\s\S]*?)<\/voice_ack>/g, "$1")
+      .replace(/<voice_done>[\s\S]*?<\/voice_done>/g, "")
+      .replace(/<\/?voice_(?:ack|done)>/g, "");
+    const normalized = cleaned.replace(/\r\n?/g, "\n");
     return renderMarkdownBlocks(normalized.split("\n"));
   }
 

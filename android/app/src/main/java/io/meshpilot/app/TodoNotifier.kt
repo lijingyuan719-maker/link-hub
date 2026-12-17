@@ -18,6 +18,7 @@ import org.json.JSONArray
 object TodoNotifier {
     const val CHANNEL_NOTICE = "link_notices"
     const val CHANNEL_TODO = "link_todos"
+    const val CHANNEL_VOICE = "link_voice"
     const val CHANNEL_SERVICE = "link_bg_sync"
     const val SERVICE_NOTIF_ID = 10001
 
@@ -61,6 +62,18 @@ object TodoNotifier {
             setShowBadge(true)
         }
 
+        val voiceChannel = NotificationChannel(
+            CHANNEL_VOICE,
+            "随身语音汇报",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "随身总管后台任务完成时的耳机语音汇报记录（静音，不与耳机 TTS 语音重叠）"
+            enableVibration(false)
+            setSound(null, null)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setShowBadge(false)
+        }
+
         val serviceChannel = NotificationChannel(
             CHANNEL_SERVICE,
             "后台消息通道",
@@ -75,6 +88,7 @@ object TodoNotifier {
 
         nm.createNotificationChannel(noticeChannel)
         nm.createNotificationChannel(todoChannel)
+        nm.createNotificationChannel(voiceChannel)
         nm.createNotificationChannel(serviceChannel)
     }
 
@@ -99,13 +113,35 @@ object TodoNotifier {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val talkIntent = Intent(context, VoiceAssistActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(VoiceAssistActivity.EXTRA_MODE, VoiceAssistActivity.MODE_TALK)
+        }
+        val talkPi = PendingIntent.getActivity(
+            context,
+            SERVICE_NOTIF_ID + 101,
+            talkIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val enrollIntent = Intent(context, VoiceAssistActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(VoiceAssistActivity.EXTRA_MODE, VoiceAssistActivity.MODE_ENROLL)
+        }
+        val enrollPi = PendingIntent.getActivity(
+            context,
+            SERVICE_NOTIF_ID + 102,
+            enrollIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return Notification.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_link)
             .setContentTitle("Link 消息通道运行中")
-            .setContentText("正在实时接收云端待办与通知提醒")
+            .setContentText("正在实时接收云端待办、通知与耳机播报")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
+            .addAction(Notification.Action.Builder(null, "🎙️ 随身说话", talkPi).build())
+            .addAction(Notification.Action.Builder(null, "🔐 录声纹", enrollPi).build())
             .build()
     }
 
@@ -242,6 +278,51 @@ object TodoNotifier {
             true
         } catch (e: SecurityException) {
             Log.w("LinkNotify", "发送系统通知被权限拦截: ${e.message}")
+            false
+        }
+    }
+
+    // 随身总管静音视觉记录：不发叮咚提示音、不震动，避免与蓝牙耳机 TTS 语音重叠；点击直达 Link 主界面
+    fun notifyVoiceAnnouncement(
+        context: Context,
+        id: String,
+        title: String,
+        spokenText: String
+    ): Boolean {
+        val cleanId = id.trim()
+        val cleanText = spokenText.trim()
+        if (cleanId.isEmpty() || cleanText.isEmpty()) return false
+        if (!hasNotificationPermission(context)) return false
+
+        ensureChannels(context)
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return false
+        val notifId = notificationId(cleanId)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(context, CHANNEL_VOICE)
+            .setSmallIcon(R.drawable.ic_stat_link)
+            .setContentTitle(title.ifBlank { "随身总管" })
+            .setContentText(cleanText)
+            .setStyle(Notification.BigTextStyle().bigText(cleanText))
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(pi)
+            .build()
+        return try {
+            nm.notify(notifId, notif)
+            true
+        } catch (e: SecurityException) {
+            Log.w("LinkNotify", "发送语音汇报通知被权限拦截: ${e.message}")
             false
         }
     }
