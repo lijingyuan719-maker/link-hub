@@ -776,6 +776,52 @@ func (a *CLIHub) setActiveTurn(sessionID string, msg *HubMessage) {
 	}
 }
 
+// setTurnLiveState 更新当前运行轮次的真实等待/执行态势，并在状态发生变化时轻量广播给全端
+func (a *CLIHub) setTurnLiveState(sessionID, assistantMsgID string, st *HubLiveState, broadcast bool) {
+	if sessionID == "" || assistantMsgID == "" {
+		return
+	}
+	var shouldBroadcast bool
+	var hasMain bool
+	var busyStartedAt int64
+	var activeTasks []HubActiveTask
+	var queuedItems []HubQueuedPrompt
+
+	a.mu.Lock()
+	var target *HubActiveTask
+	if meta := a.mainTurnMeta[sessionID]; meta != nil && meta.AssistantMessageID == assistantMsgID {
+		target = meta
+	} else {
+		for _, sub := range a.subTurns[sessionID] {
+			if sub != nil && sub.meta.AssistantMessageID == assistantMsgID {
+				target = &sub.meta
+				break
+			}
+		}
+	}
+	if target != nil && !hubLiveStateEqual(target.LiveState, st) {
+		target.LiveState = cloneHubLiveState(st)
+		if broadcast {
+			shouldBroadcast = true
+			hasMain = a.turnDone[sessionID] != nil || a.activeTurns[sessionID] != nil
+			busyStartedAt = a.earliestBusyStartedLocked(sessionID)
+			activeTasks = a.activeTasksLocked(sessionID)
+			queuedItems = a.queuedItemsLocked(sessionID)
+		}
+	}
+	a.mu.Unlock()
+
+	if shouldBroadcast {
+		a.publishSSE("session.status", map[string]any{
+			"sessionID":     sessionID,
+			"busy":          hasMain,
+			"busyStartedAt": busyStartedAt,
+			"activeTasks":   activeTasks,
+			"queuedItems":   queuedItems,
+		})
+	}
+}
+
 func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState, consumedDigests int) error {
 	id := t.sessionID
 	a.mu.Lock()

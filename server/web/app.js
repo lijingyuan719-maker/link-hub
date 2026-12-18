@@ -697,8 +697,107 @@
     if (pill) pill.classList.toggle("hidden", !active);
   }
 
+  function formatStepElapsed(ms) {
+    const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const rem = sec % 60;
+    return `${m}m${String(rem).padStart(2, "0")}s`;
+  }
+
+  function formatActivityAgo(msAgo) {
+    const sec = Math.max(0, Math.floor((msAgo || 0) / 1000));
+    if (sec < 3) return "刚刚";
+    if (sec < 60) return `${sec} 秒前`;
+    const m = Math.floor(sec / 60);
+    const rem = sec % 60;
+    if (m < 60) return rem > 0 ? `${m} 分 ${rem} 秒前` : `${m} 分钟前`;
+    const h = Math.floor(m / 60);
+    return `${h} 小时前`;
+  }
+
+  function getMainLiveState() {
+    const tasks = Array.isArray(state.activeTasks) ? state.activeTasks : [];
+    const main = tasks.find((t) => t && !t.parallel && t.liveState);
+    return main ? main.liveState : null;
+  }
+
+  function formatLiveStateDisplay(ls, fallbackPhase) {
+    const now = Date.now();
+    if (ls && ls.kind === "subagent") {
+      const ago = ls.lastActivityAt ? formatActivityAgo(Math.max(0, now - ls.lastActivityAt)) : "";
+      if ((ls.subagentCount || 1) > 1) {
+        const suffix = ago ? `（最新 ${ago}活跃）` : "";
+        return {
+          title: "后台任务",
+          sub: `· ${ls.subagentCount} 个子代理运行中${suffix}`,
+          pill: "后台任务",
+        };
+      }
+      const role = ls.subagentRole || "子代理";
+      let meta = "";
+      if (ls.subagentSteps > 0 && ago) meta = `（第 ${ls.subagentSteps} 步 · ${ago}活跃）`;
+      else if (ls.subagentSteps > 0) meta = `（第 ${ls.subagentSteps} 步）`;
+      else if (ago) meta = `（${ago}活跃）`;
+      return {
+        title: "后台任务",
+        sub: `· ${role} 运行中${meta}`,
+        pill: "后台任务",
+      };
+    }
+    if (ls && ls.kind === "tool") {
+      const base = ls.detail || "执行工具中";
+      const dur = ls.stepStartedAt ? formatStepElapsed(Math.max(0, now - ls.stepStartedAt)) : "";
+      return {
+        title: ls.title || "Working",
+        sub: dur ? `${base} · 已运行 ${dur}` : base,
+        pill: "Working",
+      };
+    }
+    if (ls && ls.kind === "schedule") {
+      const base = ls.detail || "定时等待中";
+      const dur = ls.stepStartedAt ? formatStepElapsed(Math.max(0, now - ls.stepStartedAt)) : "";
+      return {
+        title: ls.title || "定时等待",
+        sub: dur ? `${base} · 已等待 ${dur}` : base,
+        pill: "定时等待",
+      };
+    }
+    if (ls && ls.kind === "workflow") {
+      const base = ls.detail || "后台工作流运行中";
+      const dur = ls.stepStartedAt ? formatStepElapsed(Math.max(0, now - ls.stepStartedAt)) : "";
+      return {
+        title: ls.title || "后台工作流",
+        sub: dur ? `${base} · 已运行 ${dur}` : base,
+        pill: "后台工作流",
+      };
+    }
+    return {
+      title: "Thinking",
+      sub: state.livePhase || fallbackPhase || "正在继续思考与执行…",
+      pill: "",
+    };
+  }
+
+  function formatRunningStepSub(verb, target, ls) {
+    const now = Date.now();
+    const baseVerb = (verb && verb !== "工具执行") ? verb : (ls?.detail || "执行工具中");
+    const elapsed = (ls && ls.stepStartedAt) ? formatStepElapsed(Math.max(0, now - ls.stepStartedAt)) : "";
+    const parts = [baseVerb];
+    if (elapsed) {
+      parts.push(ls.kind === "schedule" ? `已等待 ${elapsed}` : `已运行 ${elapsed}`);
+    }
+    if (target) parts.push(target);
+    return parts.join(" · ");
+  }
+
   function currentLivePillLabel() {
     if (state.sending && !state.streaming) return "发送中";
+    const ls = getMainLiveState();
+    if (ls && ls.kind && ls.kind !== "thinking") {
+      const disp = formatLiveStateDisplay(ls);
+      if (disp.pill) return disp.pill;
+    }
     const last = state.messages[state.messages.length - 1];
     if (last && last.role === "assistant" && Array.isArray(last.parts) && last.parts.length > 0) {
       const hasRunningTool = last.parts.some((p) => p.type === "tool" && p.status === "running");
@@ -722,9 +821,31 @@
     wrap.querySelectorAll(".live-timer").forEach((el) => {
       el.textContent = elapsed;
     });
-    if (state.livePhase) {
-      wrap.querySelectorAll(".msg-row.assistant:last-child .pending-phase-text").forEach((el) => {
-        el.textContent = state.livePhase;
+    const ls = getMainLiveState();
+    const lastAstRow = wrap.querySelector(".msg-row.assistant:last-child");
+    if (lastAstRow) {
+      lastAstRow.querySelectorAll(".pending-phase-text").forEach((el) => {
+        const defPhase = el.dataset.defaultPhase || "正在继续思考与执行…";
+        const isConnecting = el.dataset.connecting === "1";
+        if (isConnecting && (!ls || !ls.kind || ls.kind === "thinking")) {
+          if (state.livePhase) el.textContent = state.livePhase;
+          return;
+        }
+        const disp = formatLiveStateDisplay(ls, defPhase);
+        el.textContent = disp.sub;
+        const head = el.closest(".work-head-left");
+        const titleEl = head ? head.querySelector(".tail-live-title") : null;
+        if (titleEl) titleEl.textContent = disp.title;
+      });
+      lastAstRow.querySelectorAll("[data-live-step-verb]").forEach((el) => {
+        const verb = el.dataset.liveStepVerb || "";
+        const target = el.dataset.liveStepTarget || "";
+        el.textContent = formatRunningStepSub(verb, target, ls);
+        const head = el.closest(".work-head-left");
+        const titleEl = head ? head.querySelector(".work-title") : null;
+        if (titleEl && ls && (ls.kind === "tool" || ls.kind === "workflow" || ls.kind === "schedule")) {
+          titleEl.textContent = ls.title || "Working";
+        }
       });
     }
     const ctb = $("concurrent-task-bar");
@@ -2778,13 +2899,28 @@
     const active = isLiveTurn && (Boolean(runningPart) || isTrailingWork);
     const collapsed = isWorkCollapsed(workKey, active, hasLaterBlock || !isLiveTurn);
 
+    const ls = active ? getMainLiveState() : null;
     let titleText = active ? (runningPart ? "Working" : "Thinking") : (toolCount > 0 ? `Worked · ${toolCount} 步` : "Thought");
     let subHint = "";
+    let titleCls = active ? "shimmer" : "";
+    let subCls = "work-sub";
+    let subAttrs = "";
     if (runningPart) {
       const info = formatToolStep(runningPart);
-      subHint = info.target ? `${info.verb} ${info.target}` : info.verb;
+      if (ls && (ls.kind === "tool" || ls.kind === "workflow" || ls.kind === "schedule")) {
+        titleText = ls.title || "Working";
+      }
+      subHint = active ? formatRunningStepSub(info.verb, info.target, ls) : (info.target ? `${info.verb} ${info.target}` : info.verb);
+      if (active) {
+        subAttrs = ` data-live-step-verb="${esc(info.verb)}" data-live-step-target="${esc(info.target || "")}"`;
+      }
     } else if (active) {
-      subHint = state.livePhase || "正在深度思考...";
+      const disp = formatLiveStateDisplay(ls, "正在深度思考...");
+      titleText = disp.title;
+      subHint = disp.sub;
+      titleCls = "shimmer tail-live-title";
+      subCls = "work-sub pending-phase-text";
+      subAttrs = ` data-default-phase="正在深度思考..."`;
     }
 
     // 折叠状态下不生成任何步骤与大详情 DOM，消除数百个隐藏大节点造成的卡顿
@@ -2839,8 +2975,8 @@
         <div class="work-head" data-toggle-work="${esc(workKey)}">
           <div class="work-head-left">
             ${activeIndicatorHtml}
-            <span class="work-title ${active ? "shimmer" : ""}">${esc(titleText)}</span>
-            ${subHint ? `<span class="work-sub">${esc(subHint)}</span>` : ""}
+            <span class="work-title ${titleCls}">${esc(titleText)}</span>
+            ${subHint ? `<span class="${subCls}"${subAttrs}>${esc(subHint)}</span>` : ""}
             ${timerHtml}
           </div>
           ${WORK_CHEV_SVG}
@@ -2852,12 +2988,19 @@
 
   function buildPendingPlaceholderHtml(phaseText) {
     const timer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
-    return `<div class="agent-work"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Connecting</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+    const ls = getMainLiveState();
+    if (ls && ls.kind && ls.kind !== "thinking") {
+      const disp = formatLiveStateDisplay(ls, phaseText);
+      return `<div class="agent-work"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer tail-live-title">${esc(disp.title)}</span><span class="work-sub pending-phase-text" data-connecting="1" data-default-phase="${esc(phaseText)}">${esc(disp.sub)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+    }
+    return `<div class="agent-work"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer tail-live-title">Connecting</span><span class="work-sub pending-phase-text" data-connecting="1" data-default-phase="${esc(phaseText)}">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
   }
 
   function buildTailLiveIndicatorHtml(phaseText) {
     const timer = state.streamStartedAt ? formatDurationSec(Date.now() - state.streamStartedAt) : "0.0s";
-    return `<div class="agent-work tail-live"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer">Thinking</span><span class="work-sub pending-phase-text">${esc(phaseText)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
+    const defPhase = phaseText || "正在继续思考与执行…";
+    const disp = formatLiveStateDisplay(getMainLiveState(), defPhase);
+    return `<div class="agent-work tail-live"><div class="work-head tail-only"><div class="work-head-left"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span class="work-title shimmer tail-live-title">${esc(disp.title)}</span><span class="work-sub pending-phase-text" data-default-phase="${esc(defPhase)}">${esc(disp.sub)}</span><span class="live-timer">${esc(timer)}</span></div></div></div>`;
   }
 
   function getQueuedUserIdSet() {
@@ -4267,6 +4410,8 @@
         }
         if (changed || busyChanged || hasMore !== prevHasMore) {
           renderMessages((scrollOnNew && changed && state.autoScrollLocked) ? "auto" : "none");
+        } else if (state.streaming) {
+          refreshLivePhaseDOM();
         }
       })
       .catch(() => {})
@@ -4346,6 +4491,7 @@
         }
         syncSessionBusy(d.sessionID, busy);
         updateSendButton();
+        if (busy) refreshLivePhaseDOM();
         reconcileServerSyncState(d);
       }
       return;

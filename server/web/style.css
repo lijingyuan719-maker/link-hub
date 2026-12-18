@@ -1403,6 +1403,8 @@ body.native-desktop .sidebar-head .new-chat-btn {
 .agent-work.tail-live { margin: 10px 0 2px; }
 .work-head.tail-only { cursor: default; }
 .work-head.tail-only:hover { background: transparent; }
+.work-head.tail-only .work-head-left { flex-wrap: wrap; row-gap: 3px; }
+.work-head.tail-only .work-sub { white-space: normal; line-height: 1.4; }
 .work-head {
   display: inline-flex;
   align-items: center;

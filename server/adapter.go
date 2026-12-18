@@ -36,15 +36,28 @@ type HubSession struct {
 	Metadata        map[string]any    `json:"metadata,omitempty"`
 }
 
+// HubLiveState 表示当前运行轮次真实的等待/执行态势（用于前端区分后台子代理、长耗时工具、定时等待与思考中）
+type HubLiveState struct {
+	Kind           string `json:"kind,omitempty"`           // thinking | tool | subagent | schedule | workflow
+	Title          string `json:"title,omitempty"`          // 状态短标签：Thinking / Working / 后台任务 / 定时等待 / 后台工作流
+	Detail         string `json:"detail,omitempty"`         // 状态主文案（前端结合时间戳拼接实时耗时或活跃秒数）
+	SubagentCount  int    `json:"subagentCount,omitempty"`  // 当前活跃子代理数量
+	SubagentRole   string `json:"subagentRole,omitempty"`   // 单个活跃子代理的角色名
+	SubagentSteps  int    `json:"subagentSteps,omitempty"`  // 单个活跃子代理累计步数
+	StepStartedAt  int64  `json:"stepStartedAt,omitempty"`  // 当前阻塞步骤/等待起始时间戳（毫秒）
+	LastActivityAt int64  `json:"lastActivityAt,omitempty"` // 最近一次真实进展时间戳（毫秒，含子代理 transcript mtime）
+}
+
 // HubActiveTask 表示会话中当前正在运行的主线任务或后台派发子任务
 type HubActiveTask struct {
-	TaskID             string `json:"taskId"`
-	AssistantMessageID string `json:"assistantMessageId"`
-	ReplyToID          string `json:"replyToId,omitempty"`
-	Label              string `json:"label,omitempty"`
-	CurrentStep        string `json:"currentStep,omitempty"`
-	StartedAt          int64  `json:"startedAt"`
-	Parallel           bool   `json:"parallel,omitempty"`
+	TaskID             string        `json:"taskId"`
+	AssistantMessageID string        `json:"assistantMessageId"`
+	ReplyToID          string        `json:"replyToId,omitempty"`
+	Label              string        `json:"label,omitempty"`
+	CurrentStep        string        `json:"currentStep,omitempty"`
+	LiveState          *HubLiveState `json:"liveState,omitempty"`
+	StartedAt          int64         `json:"startedAt"`
+	Parallel           bool          `json:"parallel,omitempty"`
 }
 
 // HubQueuedPrompt 表示会话忙时排队等待顺序执行的待发指令摘要

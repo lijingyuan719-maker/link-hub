@@ -396,6 +396,7 @@ func (a *CLIHub) activeTasksLocked(id string) []HubActiveTask {
 	out := make([]HubActiveTask, 0, 1+len(a.subTurns[id]))
 	if meta := a.mainTurnMeta[id]; meta != nil {
 		cp := *meta
+		cp.LiveState = cloneHubLiveState(meta.LiveState)
 		if live := a.activeTurns[id]; live != nil {
 			cp.CurrentStep = latestToolHintFromParts(live.Parts)
 		}
@@ -414,6 +415,7 @@ func (a *CLIHub) activeTasksLocked(id string) []HubActiveTask {
 	for _, st := range a.subTurns[id] {
 		if st != nil {
 			cp := st.meta
+			cp.LiveState = cloneHubLiveState(st.meta.LiveState)
 			if st.msg != nil {
 				cp.CurrentStep = latestToolHintFromParts(st.msg.Parts)
 			}

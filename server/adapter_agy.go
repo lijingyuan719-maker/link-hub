@@ -488,11 +488,27 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 		})
 	}
 
+	tracker := newAGYLiveTracker(time.Now().UnixMilli())
+	var lastSubProbeMs int64
+	publishLiveState := func() {
+		t.hub.setTurnLiveState(sessionID, assistantMsgID, tracker.snapshot(), !t.silentStream)
+	}
+	publishLiveState()
+
+	probeTicker := time.NewTicker(3 * time.Second)
+	defer probeTicker.Stop()
+
 readLoop:
 	for {
 		select {
 		case <-ctx.Done():
 			break readLoop
+		case <-probeTicker.C:
+			if tracker.hasActiveSubagents() {
+				lastSubProbeMs = time.Now().UnixMilli()
+				tracker.probeSubagents()
+				publishLiveState()
+			}
 		case line, ok := <-w.lines:
 			if !ok {
 				break readLoop
@@ -532,6 +548,8 @@ readLoop:
 				if f, ok := su["step_index"].(float64); ok {
 					stepIndex = int(f)
 				}
+				nowMs := time.Now().UnixMilli()
+				tracker.onEvent(nowMs, stepType, stepIndex)
 
 				for _, tk := range []string{"thinking_delta", "reasoning_delta", "thought"} {
 					if td, _ := su[tk].(string); td != "" {
@@ -546,9 +564,17 @@ readLoop:
 					} else if td, _ := su["text"].(string); td != "" && (activeReasoningIdx < 0 || activeReasoningIdx != len(parts)-1) {
 						appendReasoning(td)
 					}
+					if tracker.hasActiveSubagents() && nowMs-lastSubProbeMs >= 1500 {
+						lastSubProbeMs = nowMs
+						tracker.probeSubagents()
+					}
 				case "agent_response":
 					delta, _ := su["text_delta"].(string)
 					appendText(delta)
+					if tracker.hasActiveSubagents() && nowMs-lastSubProbeMs >= 1500 {
+						lastSubProbeMs = nowMs
+						tracker.probeSubagents()
+					}
 				case "tool":
 					toolName, _ := su["tool_name"].(string)
 					toolInfo, _ := su["tool_info"].(map[string]any)
@@ -590,19 +616,26 @@ readLoop:
 								"toolCalls": []map[string]any{{"tool": toolName}},
 							},
 						})
-					} else if toolInfo != nil && toolInfo["parameters"] != nil {
-						parts[idx].Input = toolInfo["parameters"]
-						// 工具参数可能晚于首次 step_update 才完整到达，实时补推给前端确保步骤节点卡与参数摘要即时刷新
-						pubSSE("session.tool.called", map[string]any{
-							"sessionID":          sessionID,
-							"assistantMessageID": assistantMsgID,
-							"id":                 toolID,
-							"input":              parts[idx].Input,
-						})
+					} else {
+						if toolName != "" && toolName != "工具执行" && (parts[idx].ToolName == "" || parts[idx].ToolName == "工具执行") {
+							parts[idx].ToolName = toolName
+						}
+						if toolInfo != nil && toolInfo["parameters"] != nil {
+							parts[idx].Input = toolInfo["parameters"]
+							// 工具参数可能晚于首次 step_update 才完整到达，实时补推给前端确保步骤节点卡与参数摘要即时刷新
+							pubSSE("session.tool.called", map[string]any{
+								"sessionID":          sessionID,
+								"assistantMessageID": assistantMsgID,
+								"id":                 toolID,
+								"input":              parts[idx].Input,
+							})
+						}
 					}
 
 					isActive := upperState == "" || upperState == "ACTIVE" || upperState == "RUNNING" || upperState == "PENDING" || upperState == "IN_PROGRESS"
-					if !isActive {
+					if isActive {
+						tracker.onToolStarted(nowMs, stepIndex, parts[idx].ToolName, parts[idx].Input)
+					} else {
 						var output string
 						var errObj map[string]any
 						if toolInfo != nil {
@@ -615,6 +648,11 @@ readLoop:
 							if msg != "" {
 								output = strings.TrimSpace(output + "\nERROR: " + msg)
 							}
+						}
+						tracker.onToolFinished(nowMs, stepIndex, parts[idx].ToolName, parts[idx].Input, output, isFailed)
+						if !isFailed && parts[idx].ToolName == "invoke_subagent" {
+							lastSubProbeMs = nowMs
+							tracker.probeSubagents()
 						}
 						if isFailed {
 							parts[idx].Status = "error"
@@ -640,6 +678,7 @@ readLoop:
 					}
 				}
 				syncActive()
+				publishLiveState()
 			case "result":
 				gotResult = true
 				res, _ := ev["result"].(map[string]any)
