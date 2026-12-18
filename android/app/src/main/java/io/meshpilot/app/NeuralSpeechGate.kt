@@ -44,11 +44,14 @@ class NeuralSpeechGate private constructor(
     }
 
     private val lock = Any()
+    @Volatile
+    private var released = false
     private val vadCarry = FloatArray(4096)
     private var vadCarryLen = 0
 
     fun reset() {
         synchronized(lock) {
+            if (released) return
             vadCarryLen = 0
             try {
                 denoiser.reset()
@@ -63,7 +66,7 @@ class NeuralSpeechGate private constructor(
     }
 
     fun processPcm(pcm: ShortArray, count: Int): FrameDecision {
-        if (count <= 0) {
+        if (count <= 0 || released) {
             return FrameDecision(isSpeech = false, denoisedRms = 0.0, completedSegmentSamples = 0)
         }
         val floatIn = FloatArray(count)
@@ -71,6 +74,9 @@ class NeuralSpeechGate private constructor(
             floatIn[i] = pcm[i] / 32768.0f
         }
         synchronized(lock) {
+            if (released) {
+                return FrameDecision(isSpeech = false, denoisedRms = 0.0, completedSegmentSamples = 0)
+            }
             val enhanced = denoiser.run(floatIn, SAMPLE_RATE).samples
             var sumSq = 0.0
             for (v in enhanced) {
@@ -114,6 +120,8 @@ class NeuralSpeechGate private constructor(
 
     fun release() {
         synchronized(lock) {
+            if (released) return
+            released = true
             try {
                 vad.release()
             } catch (_: Exception) {
