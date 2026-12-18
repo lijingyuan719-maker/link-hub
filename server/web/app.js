@@ -1776,9 +1776,6 @@
       nodeRecoverState.lastAutoAt.set(nodeId, now);
     }
     const task = (async () => {
-      if (isNativeLocalClientNode(nodeId)) {
-        notifyDesktopReconnectNode();
-      }
       renderTopContext();
       try {
         const res = await api(`/hub/api/nodes/${encodeURIComponent(nodeId)}/recover`, {
@@ -1791,6 +1788,11 @@
         if (res && res.online) {
           if (manual) showToast(`${res.node?.name || nodeId} 已恢复在线`, "success");
           return res;
+        }
+        // 仅在云端实测节点离线（且已完成僵死隧道释放）时才通知本机桌面端重连 SSH 隧道，
+        // 避免短暂抖动无谓反复抖隧道或与云端释放端口竞态。
+        if (isNativeLocalClientNode(nodeId)) {
+          notifyDesktopReconnectNode();
         }
         if (waitAfterEvictMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, waitAfterEvictMs));
@@ -1805,13 +1807,16 @@
           if (res && res.evicted) {
             showToast("已释放旧的僵死隧道，正在等待新隧道自动重连…", "info");
           } else if (nodeId === LOCAL_CLIENT_NODE_ID) {
-            showToast("已通知本机桌面端重连远程控制隧道，请稍候…", "info");
+            showToast("已通知本机桌面端仅重连 SSH 隧道（不中断 Chrome），请稍候…", "info");
           } else {
             showToast(`${res?.node?.name || nodeId} 隧道仍未连接（${res?.node?.statusText || "离线"}）`, "error");
           }
         }
         return res;
       } catch (err) {
+        if (isNativeLocalClientNode(nodeId)) {
+          notifyDesktopReconnectNode();
+        }
         if (manual) showToast(err.message || "触发节点重连失败", "error");
         return null;
       } finally {

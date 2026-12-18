@@ -1035,7 +1035,8 @@ internal sealed class HubForm : Form
                     if ((DateTime.UtcNow - _lastAutoReconnectUtc).TotalSeconds >= 15)
                     {
                         _lastAutoReconnectUtc = DateTime.UtcNow;
-                        _ = RestartLocalNodeAsync();
+                        // 仅重连 SSH 隧道，保留本机 mcp-proxy / chrome-devtools-mcp，避免 Chrome 反复弹远程调试授权
+                        _ = ReconnectTunnelOnlyAsync();
                     }
                 }
                 else if (msg != null && msg.StartsWith("update:start:", StringComparison.Ordinal))
@@ -1601,6 +1602,26 @@ Remove-Item -Path '{escWork}' -Recurse -Force -ErrorAction SilentlyContinue
         _stopWaitEvent.Set();
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
+    }
+
+    private async Task ReconnectTunnelOnlyAsync()
+    {
+        if (_restartingNode || !_supervisor.IsEnabled) return;
+        _restartingNode = true;
+        if (IsHandleCreated && !IsDisposed)
+        {
+            BeginInvoke(() => _nodeStatusItem.Text = "本机节点：正在重连 SSH 隧道...");
+        }
+        try
+        {
+            _supervisor.RestartTunnel();
+            await Task.Delay(1500);
+        }
+        finally
+        {
+            _restartingNode = false;
+        }
+        await ProbeLocalNodeAsync();
     }
 
     private async Task RestartLocalNodeAsync()
