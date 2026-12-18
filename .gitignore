@@ -18,6 +18,7 @@ android/app/build/
 android/local.properties
 android/app/libs/*.aar
 android/app/src/main/assets/kws/*.onnx
+android/app/src/main/assets/vad/*.onnx
 *.jks
 *.keystore
 
