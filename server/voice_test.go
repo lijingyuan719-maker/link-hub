@@ -480,3 +480,113 @@ func TestExtractStreamingVoiceAck_SkipsNativeAudioReadTool(t *testing.T) {
 		t.Fatalf("普通业务 read_file 未正确触发 ack: got=%q ok=%v", gotBiz, okBiz)
 	}
 }
+
+func TestVoiceprint_AntiDriftAdaptiveAndNoSpeechGate(t *testing.T) {
+	vh, _, eng, _ := setupVoiceTestEnv(t)
+	ctx := context.Background()
+
+	// 构造 8 维归一化模拟向量：铁锚在 [1, 0, ...] 附近，验证防漂移 4 重闸门与无声拦截
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		tag := string(raw)
+		switch {
+		case strings.HasPrefix(tag, "noise_only"):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "tooQuiet": true, "noSpeech": true, "rawDurationSec": 2.4,
+				"durationSec": 0.0, "speechDurationSec": 0.0, "rms": 0.0, "speakerDim": 8,
+				"speakerModel": "3dspeaker_eres2netv2_zh_16k", "text": "", "elapsedMs": 120,
+			})
+		case strings.HasPrefix(tag, "anchor"):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "durationSec": 1.6, "speechDurationSec": 1.6, "rms": 0.08, "speakerDim": 8,
+				"speakerModel": "3dspeaker_eres2netv2_zh_16k",
+				"embedding": []float32{0.96, 0.28, 0, 0, 0, 0, 0, 0}, "text": "你好小灵", "elapsedMs": 50,
+			})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tooQuiet": true, "noSpeech": true})
+		}
+	}))
+	defer mockServer.Close()
+	vh.engineURL = mockServer.URL
+
+	// 1. 嘈杂纯噪音（noSpeech=true）经 wakeword 传入：静默拦截，绝不启动主大脑
+	noiseResp, err := vh.HandleAudioTurn(ctx, []byte("noise_only_street_roar"), "audio/wav", "wakeword-phone", 2000, "", "")
+	if err != nil {
+		t.Fatalf("纯噪音门控返回错误: %v", err)
+	}
+	if noiseResp["action"] != "empty" || noiseResp["noSpeech"] != true || noiseResp["spokenText"] != "" {
+		t.Fatalf("常驻唤醒纯噪音应静默拦截: %+v", noiseResp)
+	}
+	select {
+	case <-eng.started:
+		t.Fatal("纯噪音不应触发主大脑")
+	default:
+	}
+
+	// 2. 复读 3 遍注册铁锚（固定 8 维）
+	for i := 0; i < 3; i++ {
+		if _, err := vh.EnrollVoiceprintSample(ctx, []byte("anchor"), "audio/wav", "你好小灵", "bose-ultra"); err != nil {
+			t.Fatalf("铁锚录入失败: %v", err)
+		}
+	}
+
+	// 3. 擦边球声音（与铁锚相似度 ~0.50，刚过 0.45 阈值但低于 0.62 自适应准入门槛）-> 绝不入库
+	borderline := []float32{0.50, 0.05, 0.86, 0, 0, 0, 0, 0}
+	if learned, cnt := vh.maybeLearnAdaptiveVoiceprint(borderline, 1.8, 0.06, "bose-ultra", "测试", "3dspeaker_eres2netv2_zh_16k"); learned || cnt != 0 {
+		t.Fatalf("擦边球不应被纳入自适应槽位: learned=%v cnt=%d", learned, cnt)
+	}
+
+	// 4. 高置信但几乎完全重复（sim > 0.92）-> 去重跳过不占坑
+	dup := []float32{0.96, 0.28, 0.01, 0, 0, 0, 0, 0}
+	if learned, cnt := vh.maybeLearnAdaptiveVoiceprint(dup, 1.8, 0.06, "bose-ultra", "重复", "3dspeaker_eres2netv2_zh_16k"); learned || cnt != 0 {
+		t.Fatalf("高度雷同样本应去重跳过: learned=%v cnt=%d", learned, cnt)
+	}
+
+	// 5. 高置信且具备新声学特征（sim ~0.78，如手机麦新信道）-> 成功入库；铁锚数量保持 3 不变
+	novelBose := []float32{0.78, 0.20, 0.59, 0, 0, 0, 0, 0}
+	if learned, cnt := vh.maybeLearnAdaptiveVoiceprint(novelBose, 2.0, 0.07, "bose-ultra", "帮我看邮件", "3dspeaker_eres2netv2_zh_16k"); !learned || cnt != 1 {
+		t.Fatalf("高置信差异样本应入库: learned=%v cnt=%d", learned, cnt)
+	}
+
+	// 6. 连续给 phone 信道注入 8 条不同方向高置信样本 -> phone 信道封顶 6 条且不得挤掉 bose 样本
+	phoneVariants := [][]float32{
+		{0.76, 0.22, 0.0, 0.61, 0, 0, 0, 0},
+		{0.76, 0.22, 0.0, 0, 0.61, 0, 0, 0},
+		{0.76, 0.22, 0.0, 0, 0, 0.61, 0, 0},
+		{0.76, 0.22, 0.0, 0, 0, 0, 0.61, 0},
+		{0.76, 0.22, 0.0, 0, 0, 0, 0, 0.61},
+		{0.75, 0.20, 0.0, -0.63, 0, 0, 0, 0},
+		{0.75, 0.20, 0.0, 0, -0.63, 0, 0, 0},
+		{0.75, 0.20, 0.0, 0, 0, -0.63, 0, 0},
+	}
+	for _, pv := range phoneVariants {
+		vh.maybeLearnAdaptiveVoiceprint(pv, 1.8, 0.06, "wakeword-phone", "测试手机麦", "3dspeaker_eres2netv2_zh_16k")
+	}
+	vh.mu.Lock()
+	anchorCnt := len(vh.vp.Samples)
+	boseCnt, phoneCnt := 0, 0
+	for _, s := range vh.vp.AdaptiveSamples {
+		if s.Channel == "bose" {
+			boseCnt++
+		} else if s.Channel == "phone" {
+			phoneCnt++
+		}
+	}
+	vh.mu.Unlock()
+	if anchorCnt != 3 || boseCnt != 1 || phoneCnt != maxAdaptivePerChannel {
+		t.Fatalf("分信道自适应配额不符预期: anchor=%d bose=%d phone=%d", anchorCnt, boseCnt, phoneCnt)
+	}
+
+	// 7. 陌生人向量在自适应学习后仍必须被硬拦截（铁锚保底）
+	stranger := []float32{0.05, -0.10, 0.0, 0.50, 0.50, 0.50, 0.50, 0}
+	sRes := vh.EvaluateVoiceprintWithModel(stranger, "3dspeaker_eres2netv2_zh_16k")
+	if sRes.Verified {
+		t.Fatalf("陌生人在自适应学习后仍必须被拦截: %+v", sRes)
+	}
+
+	// 8. 维度不匹配检测（模拟底层声纹模型升级）
+	mismatchRes := vh.EvaluateVoiceprintWithModel([]float32{0.5, 0.5, 0.5, 0.5}, "3dspeaker_eres2netv2_zh_16k")
+	if !mismatchRes.ModelMismatch || mismatchRes.Verified {
+		t.Fatalf("模型维度不一致应显式标记 ModelMismatch 并阻止误放行: %+v", mismatchRes)
+	}
+}

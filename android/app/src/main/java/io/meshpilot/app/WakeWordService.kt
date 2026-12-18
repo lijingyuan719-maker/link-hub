@@ -50,6 +50,13 @@ class WakeWordService : Service() {
     private var audioManager: AudioManager? = null
     private var announcer: VoiceAnnouncer? = null
     private var spotter: KeywordSpotter? = null
+    private var speechGate: NeuralSpeechGate? = null
+
+    private data class CapturedAudio(
+        val wavBytes: ByteArray,
+        val hasSpeech: Boolean,
+        val speechMs: Long
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -116,6 +123,11 @@ class WakeWordService : Service() {
         } catch (_: Exception) {
         }
         spotter = null
+        try {
+            speechGate?.release()
+        } catch (_: Exception) {
+        }
+        speechGate = null
         try {
             announcer?.shutdown()
         } catch (_: Exception) {
@@ -198,10 +210,23 @@ class WakeWordService : Service() {
         }
     }
 
+    private fun initSpeechGate(): NeuralSpeechGate? {
+        speechGate?.let { return it }
+        return try {
+            val gate = NeuralSpeechGate.create(assets)
+            speechGate = gate
+            gate
+        } catch (e: Exception) {
+            Log.e(TAG, "加载离线神经降噪/Silero VAD 门控失败: ${e.message}", e)
+            null
+        }
+    }
+
     private fun runWakeLoop() {
         val kws = initSpotter()
-        if (kws == null) {
-            updateNotification("离线唤醒引擎加载失败，请重试")
+        val gate = initSpeechGate()
+        if (kws == null || gate == null) {
+            updateNotification("离线唤醒或神经 VAD 引擎加载失败，请重试")
             stopSelf()
             return
         }
@@ -293,6 +318,7 @@ class WakeWordService : Service() {
         ).coerceAtLeast(3200)
 
         var recorder: AudioRecord? = null
+        var hwEffects: NeuralSpeechGate.HardwareEffectsHandle? = null
         val stream = kws.createStream()
         try {
             val source = if (useBt && btIn != null) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
@@ -317,6 +343,7 @@ class WakeWordService : Service() {
             if (useBt && btIn != null) {
                 recorder.setPreferredDevice(btIn)
             }
+            hwEffects = NeuralSpeechGate.attachHardwareEffects(recorder.audioSessionId)
 
             recorder.startRecording()
             updateNotification("待命中 · 喊「你好小灵」或「嘿总管」随时唤醒")
@@ -378,6 +405,10 @@ class WakeWordService : Service() {
             } catch (_: Exception) {
             }
             try {
+                hwEffects?.release()
+            } catch (_: Exception) {
+            }
+            try {
                 recorder?.release()
             } catch (_: Exception) {
             }
@@ -410,11 +441,11 @@ class WakeWordService : Service() {
         // 无阻塞轻提示：绝不丢弃命中后紧接着说出的任何一毫秒音频，支持“你好小灵，请帮我…”一口气顺畅连说
         playCue(isStart = true, viaVoiceCall = useBt)
 
-        val followWav = captureCommandWav(recorder, preRollPcm, followOnly = false) ?: return
+        val captured = captureCommandWav(recorder, preRollPcm, followOnly = false) ?: return
         playCue(isStart = false, viaVoiceCall = useBt)
         updateNotification("正在验声纹并交给随身总管…")
 
-        val resp = uploadAudioTurn(followWav, if (useBt) "wakeword-bose" else "wakeword-phone")
+        val resp = uploadAudioTurn(captured.wavBytes, if (useBt) "wakeword-bose" else "wakeword-phone")
         if (resp == null) {
             speakBlocking("连接随身总管失败，请检查网络。", 1.25)
             return
@@ -431,9 +462,13 @@ class WakeWordService : Service() {
         if (action == "wake_ack" && running.get() && !pausedForUi.get()) {
             updateNotification("在呢，请讲你的指令…")
             playCue(isStart = true, viaVoiceCall = useBt)
-            val cmdWav = captureCommandWav(recorder, ByteArray(0), followOnly = true) ?: return
+            val follow = captureCommandWav(recorder, ByteArray(0), followOnly = true)
             playCue(isStart = false, viaVoiceCall = useBt)
-            val resp2 = uploadAudioTurn(cmdWav, if (useBt) "wakeword-bose" else "wakeword-phone")
+            if (follow == null || !follow.hasSpeech) {
+                Log.i(TAG, "在呢请讲后未检测到真实人声，本地直接退回待命，不上传云端")
+                return
+            }
+            val resp2 = uploadAudioTurn(follow.wavBytes, if (useBt) "wakeword-bose" else "wakeword-phone")
             val spoken2 = resp2?.optString("spokenText", "")?.trim().orEmpty()
             if (spoken2.isNotEmpty()) {
                 speakBlocking(spoken2, resp2?.optDouble("speechRate", 1.25) ?: 1.25)
@@ -441,56 +476,66 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun captureCommandWav(recorder: AudioRecord, preRollPcm: ByteArray, followOnly: Boolean): ByteArray? {
-        val sampleRate = 16000
-        val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 8)
-        if (preRollPcm.isNotEmpty()) {
-            pcmOut.write(preRollPcm)
-        }
-        val chunk = ShortArray(1600) // 100ms
+    private fun captureCommandWav(recorder: AudioRecord, preRollPcm: ByteArray, followOnly: Boolean): CapturedAudio? {
+        val gate = initSpeechGate() ?: return null
+        gate.reset()
+
+        val sampleRate = NeuralSpeechGate.SAMPLE_RATE
+        val livePcmOut = ByteArrayOutputStream(sampleRate * 2 * 8)
+        val chunk = ShortArray(NeuralSpeechGate.VAD_WINDOW) // 32ms @ 16kHz
         val startMs = System.currentTimeMillis()
-        var speechDetected = false
-        var lastVoiceMs = startMs
-        var noiseFloor = 220.0
-        var frames = 0
-        val maxWaitNoSpeech = if (followOnly) 5500L else 1700L
-        val minElapsed = if (followOnly) 800L else 450L
+        var activeSpeechMs = 0L
+        var lastSpeechMs = startMs
+        val maxWaitNoSpeech = if (followOnly) 5500L else 1600L
+        val minElapsed = if (followOnly) 750L else 420L
 
         while (running.get() && !pausedForUi.get() && !reloadRequested.get()) {
             val read = recorder.read(chunk, 0, chunk.size)
             if (read <= 0) continue
-            frames++
-            var sumSq = 0.0
             for (i in 0 until read) {
                 val s = chunk[i].toInt()
-                sumSq += s.toDouble() * s.toDouble()
-                pcmOut.write(s and 0xff)
-                pcmOut.write((s shr 8) and 0xff)
+                livePcmOut.write(s and 0xff)
+                livePcmOut.write((s shr 8) and 0xff)
             }
-            val rms = sqrt(sumSq / read.toDouble())
-            if (frames <= 3) {
-                noiseFloor = (noiseFloor * 0.5 + rms * 0.5).coerceIn(130.0, 900.0)
-            }
-            val thresh = (noiseFloor * 2.1).coerceAtLeast(340.0)
+            val decision = gate.processPcm(chunk, read)
             val now = System.currentTimeMillis()
-            if (rms >= thresh) {
-                speechDetected = true
-                lastVoiceMs = now
+            if (decision.isSpeech) {
+                activeSpeechMs += (read * 1000L) / sampleRate
+                lastSpeechMs = now
             }
+            val speechConfirmed = activeSpeechMs >= 256L
             val elapsed = now - startMs
-            if (speechDetected && (now - lastVoiceMs) >= 1100L && elapsed >= minElapsed) {
+            // 经 GTCRN 降噪 + Silero VAD v5 确认说完话，停顿 0.95s 立刻干脆停麦（嘈杂环境绝不傻等 18 秒）
+            if (speechConfirmed && (now - lastSpeechMs) >= 950L && elapsed >= minElapsed) {
                 break
             }
-            if (!speechDetected && elapsed >= maxWaitNoSpeech) {
+            if (!speechConfirmed && elapsed >= maxWaitNoSpeech) {
                 break
             }
             if (elapsed >= 18000L) {
                 break
             }
         }
-        val bytes = pcmOut.toByteArray()
+
+        val elapsed = System.currentTimeMillis() - startMs
+        val hasSpeech = activeSpeechMs >= 256L
+        Log.i(TAG, "神经VAD收音完成: followOnly=$followOnly hasSpeech=$hasSpeech speechMs=$activeSpeechMs elapsedMs=$elapsed")
+
+        val finalPcm = ByteArrayOutputStream(preRollPcm.size + livePcmOut.size())
+        if (preRollPcm.isNotEmpty()) {
+            finalPcm.write(preRollPcm)
+        }
+        // 若唤醒词后确实接着说话，拼接完整音频；若只喊了唤醒词未续说，仅传唤醒词前导供验声纹，不夹带环境噪音
+        if (hasSpeech) {
+            finalPcm.write(livePcmOut.toByteArray())
+        }
+        val bytes = finalPcm.toByteArray()
         if (bytes.size < 4800) return null
-        return wrapPcmAsWav(bytes, sampleRate)
+        return CapturedAudio(
+            wavBytes = wrapPcmAsWav(bytes, sampleRate),
+            hasSpeech = hasSpeech,
+            speechMs = activeSpeechMs
+        )
     }
 
     private fun speakBlocking(text: String, rate: Double) {

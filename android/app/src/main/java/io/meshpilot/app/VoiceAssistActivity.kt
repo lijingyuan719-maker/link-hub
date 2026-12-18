@@ -55,7 +55,14 @@ class VoiceAssistActivity : Activity() {
 
     private var audioManager: AudioManager? = null
     private var announcer: VoiceAnnouncer? = null
+    private var speechGate: NeuralSpeechGate? = null
     private var workerThread: Thread? = null
+
+    private data class CaptureOutcome(
+        val wavBytes: ByteArray?,
+        val hasSpeech: Boolean,
+        val micChannel: String
+    )
 
     // 当前模式：talk | enroll | verify
     @Volatile
@@ -132,6 +139,11 @@ class VoiceAssistActivity : Activity() {
         stopRequested.set(true)
         autoContinueEnroll = false
         releaseBluetoothMic()
+        try {
+            speechGate?.release()
+        } catch (_: Exception) {
+        }
+        speechGate = null
         announcer?.shutdown()
         announcer = null
         WakeWordService.pausedForUi.set(false)
@@ -481,12 +493,16 @@ class VoiceAssistActivity : Activity() {
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 val root = JSONObject(body)
                 enrolledCount = root.optInt("sampleCount", 0)
+                val adaptiveCount = root.optInt("adaptiveCount", 0)
+                val modelMismatch = root.optBoolean("modelMismatch", false)
                 voiceprintEnabled = root.optBoolean("enabled", false)
                 val engine = root.optJSONObject("engine")
                 val speakerReady = engine?.optBoolean("speakerReady", false) ?: false
                 val sttReady = engine?.optBoolean("sttReady", false) ?: false
                 val badge = when {
                     !speakerReady || !sttReady -> "引擎加载中"
+                    modelMismatch -> "需升级重录声纹"
+                    voiceprintEnabled && adaptiveCount > 0 -> "声纹已保护 · ${enrolledCount}铁锚+${adaptiveCount}学习"
                     voiceprintEnabled -> "声纹已保护 · ${enrolledCount}样本"
                     enrolledCount > 0 -> "已录 ${enrolledCount}/3 遍"
                     else -> "未录声纹"
@@ -560,21 +576,25 @@ class VoiceAssistActivity : Activity() {
         }
 
         workerThread = Thread({
-            val wavBytes = recordUtteranceWav(
+            val outcome = recordUtteranceWav(
                 currentMode = currentMode,
                 phrase = phrase,
                 maxDurationMs = if (currentMode == MODE_ENROLL) 8000L else 20000L
             )
             recording.set(false)
             if (destroyed.get()) return@Thread
-            if (wavBytes == null || wavBytes.size <= 44) {
+            if (outcome.wavBytes == null || outcome.wavBytes.size <= 44 || !outcome.hasSpeech) {
                 mainHandler.post {
                     updateModeUI()
-                    statusView.text = "未采集到声音，请听到「叮」声后再开口重试"
+                    statusView.text = if (!outcome.hasSpeech) {
+                        "未检测到你说话（已自动过滤环境噪音），请听到「叮」声后再开口"
+                    } else {
+                        "未采集到声音，请听到「叮」声后再开口重试"
+                    }
                 }
                 return@Thread
             }
-            uploadAndHandle(currentMode, phrase, wavBytes)
+            uploadAndHandle(currentMode, phrase, outcome.wavBytes, outcome.micChannel)
         }, "LinkVoiceCapture").apply {
             isDaemon = true
             start()
@@ -674,8 +694,24 @@ class VoiceAssistActivity : Activity() {
         }
     }
 
+    private fun getOrCreateSpeechGate(): NeuralSpeechGate? {
+        speechGate?.let { return it }
+        return try {
+            val g = NeuralSpeechGate.create(assets)
+            speechGate = g
+            g
+        } catch (e: Exception) {
+            Log.e(TAG, "初始化神经降噪/Silero VAD 门控失败: ${e.message}", e)
+            null
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    private fun recordUtteranceWav(currentMode: String, phrase: String, maxDurationMs: Long): ByteArray? {
+    private fun recordUtteranceWav(currentMode: String, phrase: String, maxDurationMs: Long): CaptureOutcome {
+        val gate = getOrCreateSpeechGate()
+            ?: return CaptureOutcome(wavBytes = null, hasSpeech = false, micChannel = "phone-mic")
+        gate.reset()
+
         val (btInput, btLabel) = acquireBluetoothMic()
         val wantBt = btLabel.isNotEmpty()
         if (wantBt) {
@@ -684,7 +720,7 @@ class VoiceAssistActivity : Activity() {
                 detailView.text = "正在等待耳机蓝牙通话麦就绪，听到「叮」声再说话"
             }
         }
-        val sampleRate = 16000
+        val sampleRate = NeuralSpeechGate.SAMPLE_RATE
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -692,6 +728,8 @@ class VoiceAssistActivity : Activity() {
         ).coerceAtLeast(3200)
 
         var recorder: AudioRecord? = null
+        var hwEffects: NeuralSpeechGate.HardwareEffectsHandle? = null
+        var routedBt = false
         try {
             val source = if (wantBt) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION
             recorder = AudioRecord(
@@ -712,24 +750,25 @@ class VoiceAssistActivity : Activity() {
                 )
             }
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                return null
+                return CaptureOutcome(wavBytes = null, hasSpeech = false, micChannel = "phone-mic")
             }
             if (btInput != null) {
                 recorder.setPreferredDevice(btInput)
             }
+            hwEffects = NeuralSpeechGate.attachHardwareEffects(recorder.audioSessionId)
 
             val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 6)
-            val chunk = ShortArray(1600) // 100ms
+            val handshakeChunk = ShortArray(1600) // 100ms
+            val vadChunk = ShortArray(NeuralSpeechGate.VAD_WINDOW) // 32ms
             recorder.startRecording()
 
             // 等待蓝牙耳机 SCO 麦克风真正握手完成（Bose Open Earbuds Ultra 通常需要 1.0~1.8 秒）
             var activeMicLabel = "手机麦克风"
-            var routedBt = false
             if (wantBt) {
                 val waitStart = System.currentTimeMillis()
                 var nonZeroFrames = 0
                 while (!destroyed.get() && !stopRequested.get()) {
-                    val read = recorder.read(chunk, 0, chunk.size)
+                    val read = recorder.read(handshakeChunk, 0, handshakeChunk.size)
                     val routed = recorder.routedDevice
                     val isBtNow = routed != null && (
                         routed.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -742,14 +781,13 @@ class VoiceAssistActivity : Activity() {
                     if (read > 0) {
                         var sumSq = 0.0
                         for (i in 0 until read) {
-                            val s = chunk[i].toInt()
+                            val s = handshakeChunk[i].toInt()
                             sumSq += s.toDouble() * s.toDouble()
                         }
                         val rms = sqrt(sumSq / read.toDouble())
                         if (rms >= 3.0) nonZeroFrames++
                     }
                     val waited = System.currentTimeMillis() - waitStart
-                    // 确认已路由到蓝牙耳机且连续收到非零真实音频帧（且至少稳定 450ms），或等待超时 2400ms
                     if ((routedBt && nonZeroFrames >= 2 && waited >= 450L) || waited >= 2400L) {
                         break
                     }
@@ -758,16 +796,16 @@ class VoiceAssistActivity : Activity() {
                     val routed = recorder.routedDevice
                     activeMicLabel = routed?.productName?.toString()?.trim()?.ifEmpty { "手机麦克风" } ?: "手机麦克风"
                 }
-                // 额外丢弃 1 帧握手瞬态爆音
-                recorder.read(chunk, 0, chunk.size)
+                recorder.read(handshakeChunk, 0, handshakeChunk.size)
             }
 
+            val micChannel = if (routedBt) "bose-ultra" else "phone-mic"
             if (destroyed.get() || stopRequested.get()) {
                 try {
                     recorder.stop()
                 } catch (_: Exception) {
                 }
-                return null
+                return CaptureOutcome(wavBytes = null, hasSpeech = false, micChannel = micChannel)
             }
 
             // 耳机麦真正就绪：响一声清晰「叮」+ 微震，并明确显示当前收音设备名
@@ -779,52 +817,48 @@ class VoiceAssistActivity : Activity() {
                     MODE_VERIFY -> "🟢 麦已开，请试说一句验证声纹…"
                     else -> "🟢 麦已开，请讲…"
                 }
-                detailView.text = "当前收音：$micBadge · 说完停顿 1 秒自动发送"
+                detailView.text = "当前收音：$micBadge · 神经降噪+VAD 开启，说完自动发"
             }
 
             // 跳过「叮」提示音本身约 160ms，防止提示音被录进声纹特征里
             val skipUntil = System.currentTimeMillis() + 160L
             while (!destroyed.get() && !stopRequested.get() && System.currentTimeMillis() < skipUntil) {
-                recorder.read(chunk, 0, chunk.size)
+                recorder.read(vadChunk, 0, vadChunk.size)
             }
 
             val startMs = System.currentTimeMillis()
-            var speechDetected = false
-            var lastVoiceMs = startMs
-            var noiseFloor = 200.0
-            var frames = 0
+            var activeSpeechMs = 0L
+            var lastSpeechMs = startMs
+            var frameCount = 0
 
             while (!destroyed.get() && !stopRequested.get()) {
-                val read = recorder.read(chunk, 0, chunk.size)
+                val read = recorder.read(vadChunk, 0, vadChunk.size)
                 if (read <= 0) continue
-                frames++
+                frameCount++
 
-                var sumSq = 0.0
                 for (i in 0 until read) {
-                    val s = chunk[i].toInt()
-                    sumSq += s.toDouble() * s.toDouble()
+                    val s = vadChunk[i].toInt()
                     pcmOut.write(s and 0xff)
                     pcmOut.write((s shr 8) and 0xff)
                 }
-                val rms = sqrt(sumSq / read.toDouble())
-                if (frames <= 4) {
-                    noiseFloor = (noiseFloor * 0.5 + rms * 0.5).coerceIn(120.0, 900.0)
-                }
-                val threshold = (noiseFloor * 2.3).coerceAtLeast(380.0)
+                val decision = gate.processPcm(vadChunk, read)
                 val now = System.currentTimeMillis()
-                if (rms >= threshold) {
-                    speechDetected = true
-                    lastVoiceMs = now
+                if (decision.isSpeech) {
+                    activeSpeechMs += (read * 1000L) / sampleRate
+                    lastSpeechMs = now
+                }
+                if (frameCount % 3 == 0) {
+                    val uiLevel = min(100, ((decision.denoisedRms / 3800.0) * 100.0).toInt())
+                    mainHandler.post { levelBar.progress = uiLevel }
                 }
 
-                val uiLevel = min(100, ((rms / 4500.0) * 100.0).toInt())
-                mainHandler.post { levelBar.progress = uiLevel }
-
+                val speechConfirmed = activeSpeechMs >= 256L
                 val elapsed = now - startMs
-                if (speechDetected && (now - lastVoiceMs) >= 1200L && elapsed >= 1000L) {
+                // 神经降噪 + Silero VAD v5 判定说完后，停顿 1.05s 自动干脆停麦
+                if (speechConfirmed && (now - lastSpeechMs) >= 1050L && elapsed >= 900L) {
                     break
                 }
-                if (!speechDetected && elapsed >= 7000L) {
+                if (!speechConfirmed && elapsed >= 6500L) {
                     break
                 }
                 if (elapsed >= maxDurationMs) {
@@ -838,12 +872,24 @@ class VoiceAssistActivity : Activity() {
             } catch (_: Exception) {
             }
             val pcmBytes = pcmOut.toByteArray()
-            if (pcmBytes.size < 3200) return null
-            return wrapPcmAsWav(pcmBytes, sampleRate)
+            val hasSpeech = activeSpeechMs >= 256L
+            Log.i(TAG, "浮层神经VAD收音完成: mode=$currentMode channel=$micChannel hasSpeech=$hasSpeech speechMs=$activeSpeechMs bytes=${pcmBytes.size}")
+            if (pcmBytes.size < 3200 || !hasSpeech) {
+                return CaptureOutcome(wavBytes = null, hasSpeech = false, micChannel = micChannel)
+            }
+            return CaptureOutcome(
+                wavBytes = wrapPcmAsWav(pcmBytes, sampleRate),
+                hasSpeech = true,
+                micChannel = micChannel
+            )
         } catch (e: Exception) {
             Log.w(TAG, "录音采集失败: ${e.message}")
-            return null
+            return CaptureOutcome(wavBytes = null, hasSpeech = false, micChannel = if (routedBt) "bose-ultra" else "phone-mic")
         } finally {
+            try {
+                hwEffects?.release()
+            } catch (_: Exception) {
+            }
             try {
                 recorder?.release()
             } catch (_: Exception) {
@@ -889,7 +935,7 @@ class VoiceAssistActivity : Activity() {
         buf[offset + 3] = ((value shr 24) and 0xff).toByte()
     }
 
-    private fun uploadAndHandle(currentMode: String, phrase: String, wavBytes: ByteArray) {
+    private fun uploadAndHandle(currentMode: String, phrase: String, wavBytes: ByteArray, micChannel: String) {
         val hubUrl = readHubUrl()
         if (hubUrl.isEmpty()) {
             mainHandler.post {
@@ -909,10 +955,11 @@ class VoiceAssistActivity : Activity() {
         }
 
         val encPhrase = URLEncoder.encode(phrase, "UTF-8")
+        val encSource = URLEncoder.encode(micChannel, "UTF-8")
         val endpoint = when (currentMode) {
-            MODE_ENROLL -> "${hubUrl}hub/api/voice/voiceprint/enroll?phrase=$encPhrase&source=bose-ultra"
+            MODE_ENROLL -> "${hubUrl}hub/api/voice/voiceprint/enroll?phrase=$encPhrase&source=$encSource"
             MODE_VERIFY -> "${hubUrl}hub/api/voice/voiceprint/verify"
-            else -> "${hubUrl}hub/api/voice/audio-turn?source=bose-ultra&ackWaitMs=25000"
+            else -> "${hubUrl}hub/api/voice/audio-turn?source=$encSource&ackWaitMs=25000"
         }
 
         var conn: HttpURLConnection? = null
