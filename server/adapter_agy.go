@@ -112,7 +112,7 @@ func (a *agyRuntime) reapIdleWorkers() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
-		cutoff := time.Now().Add(-15 * time.Minute)
+		cutoff := time.Now().Add(-10 * time.Minute)
 		var toClose []*agyWorker
 		a.mu.Lock()
 		for sid, w := range a.workers {
@@ -303,14 +303,14 @@ func (a *agyRuntime) acquireWorker(sessionID, convID, modelID string) (*agyWorke
 		stale = cur
 		delete(a.workers, sessionID)
 	}
-	// 常驻热进程最多保留 4 个空闲进程，淘汰最久未用的空闲进程（不驱逐正在运行中的并发子任务）
+	// 常驻热进程最多保留 2 个空闲进程，兼顾常用窗口秒热与 4G 云主机内存余量（不驱逐正在运行中的并发子任务）
 	idleCount := 0
 	for _, wk := range a.workers {
 		if !wk.busy {
 			idleCount++
 		}
 	}
-	if idleCount >= 4 {
+	if idleCount >= 2 {
 		var oldestID string
 		var oldestTime time.Time
 		for sid, wk := range a.workers {

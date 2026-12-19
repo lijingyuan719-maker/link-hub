@@ -359,7 +359,7 @@ func (v *VoiceHub) saveVoiceprintLocked() error {
 }
 
 func (v *VoiceHub) voiceEngineHTTPClient() *http.Client {
-	return &http.Client{Timeout: 25 * time.Second}
+	return &http.Client{Timeout: 40 * time.Second}
 }
 
 func (v *VoiceHub) CheckVoiceEngineHealth(ctx context.Context) VoiceEngineHealth {
@@ -397,13 +397,16 @@ func (v *VoiceHub) analyzeAudioWithEngine(ctx context.Context, audioBytes []byte
 		return voiceEngineAnalyzeResult{}, err
 	}
 	req.Header.Set("Content-Type", contentType)
+	started := time.Now()
 	resp, err := v.voiceEngineHTTPClient().Do(req)
 	if err != nil {
+		log.Printf("语音引擎请求失败: mode=%s bytes=%d elapsed=%dms err=%v", mode, len(audioBytes), time.Since(started).Milliseconds(), err)
 		return voiceEngineAnalyzeResult{}, fmt.Errorf("本地声纹与语音识别引擎不可用: %w", err)
 	}
 	defer resp.Body.Close()
 	var out voiceEngineAnalyzeResult
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&out); err != nil {
+		log.Printf("语音引擎响应解析失败: mode=%s status=%d elapsed=%dms err=%v", mode, resp.StatusCode, time.Since(started).Milliseconds(), err)
 		return voiceEngineAnalyzeResult{}, fmt.Errorf("解析语音引擎返回失败: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK || !out.OK {
@@ -411,7 +414,11 @@ func (v *VoiceHub) analyzeAudioWithEngine(ctx context.Context, audioBytes []byte
 		if msg == "" {
 			msg = fmt.Sprintf("语音引擎返回异常 HTTP %d", resp.StatusCode)
 		}
+		log.Printf("语音引擎返回异常: mode=%s status=%d elapsed=%dms msg=%s", mode, resp.StatusCode, time.Since(started).Milliseconds(), msg)
 		return out, errors.New(msg)
+	}
+	if elapsed := time.Since(started).Milliseconds(); elapsed >= 3000 {
+		log.Printf("语音引擎耗时偏高: mode=%s bytes=%d speech=%.2fs elapsed=%dms", mode, len(audioBytes), out.SpeechDurationSec, elapsed)
 	}
 	return out, nil
 }
