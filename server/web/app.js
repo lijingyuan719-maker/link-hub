@@ -858,12 +858,16 @@
     }
   }
 
+  function hasActiveParallelTasks() {
+    return (Array.isArray(state.activeTasks) ? state.activeTasks : []).some((t) => t && t.parallel);
+  }
+
   function startLiveTimer() {
-    if (!state.streamStartedAt) state.streamStartedAt = Date.now();
+    if ((state.streaming || state.sending) && !state.streamStartedAt) state.streamStartedAt = Date.now();
     syncTopbarStreamingUI();
     if (state.liveTimerHandle) return;
     state.liveTimerHandle = setInterval(() => {
-      if (!state.streaming && !state.sending) {
+      if (!state.streaming && !state.sending && !hasActiveParallelTasks()) {
         stopLiveTimer();
         return;
       }
@@ -872,12 +876,18 @@
   }
 
   function stopLiveTimer() {
+    if (!state.streaming && !state.sending) {
+      state.livePhase = "";
+    }
+    syncTopbarStreamingUI();
+    if (hasActiveParallelTasks()) {
+      startLiveTimer();
+      return;
+    }
     if (state.liveTimerHandle) {
       clearInterval(state.liveTimerHandle);
       state.liveTimerHandle = null;
     }
-    state.livePhase = "";
-    syncTopbarStreamingUI();
   }
 
   let rxPulseTimer = 0;
@@ -3493,6 +3503,19 @@
     return true;
   }
 
+  function formatBgTaskStepLabel(t) {
+    const ls = t && t.liveState;
+    if (ls && ls.kind && ls.kind !== "thinking") {
+      if (ls.kind === "subagent") {
+        if ((ls.subagentCount || 1) > 1) return `${ls.subagentCount} 个子代理`;
+        const role = ls.subagentRole || "子代理";
+        return ls.subagentSteps > 0 ? `${role}·第${ls.subagentSteps}步` : role;
+      }
+      if (ls.detail) return ls.detail;
+    }
+    return t && t.currentStep ? t.currentStep : "";
+  }
+
   function renderConcurrentTaskBar() {
     const bar = $("concurrent-task-bar");
     if (!bar) return;
@@ -3507,19 +3530,23 @@
     const bgChips = bgTasks.map((t) => {
       const dur = t.startedAt ? formatDurationSec(Math.max(0, now - t.startedAt)) : "0.0s";
       const label = t.label || "后台任务";
-      const step = t.currentStep ? ` · ${t.currentStep}` : "";
+      const stepText = formatBgTaskStepLabel(t);
+      const stepHtml = stepText ? `<span class="ctb-step">${esc(stepText)}</span>` : "";
+      const tip = stepText ? `${label} · ${stepText}` : label;
       return `
-        <div class="ctb-chip is-parallel" title="${esc(label + step)}">
+        <div class="ctb-chip is-parallel" title="${esc(tip)}">
           <span class="ctb-dot" aria-hidden="true">●</span>
           <span class="ctb-label">${esc(label)}</span>
+          ${stepHtml}
           <span class="ctb-timer" data-started-at="${Number(t.startedAt || 0)}">${esc(dur)}</span>
           <button type="button" class="ctb-chip-x" data-cancel-task="${esc(t.taskId)}" title="取消此后台任务" aria-label="取消后台任务">✕</button>
         </div>
       `;
     }).join("");
 
-    bar.innerHTML = `<span class="ctb-head-tag">后台进行中</span><div class="ctb-list">${bgChips}</div>`;
+    bar.innerHTML = `<span class="ctb-head-tag">后台并行 ${bgTasks.length}</span><div class="ctb-list">${bgChips}</div>`;
     bar.classList.remove("hidden");
+    startLiveTimer();
   }
 
   function updateSendButton() {
@@ -4555,7 +4582,16 @@
           showToast(`「${bgSess.title}${tag}」已回复 · 点击查看`, "success", 3600, () => selectSession(sid));
         }
         scheduleLoadSessions();
-      } else if (ev.type === "session.queue.changed" || ev.type === "session.task.finished") {
+      } else if (ev.type === "session.task.finished") {
+        state.sessionCache.delete(sid);
+        if (d.status === "succeeded") {
+          state.unreadDoneSessions.add(sid);
+          const lbl = d.taskLabel ? `「${d.taskLabel}」` : "后台任务";
+          showToast(`${lbl}已完成 · 点击查看`, "success", 4200, () => selectSession(sid));
+        }
+        renderSessions();
+        scheduleLoadSessions();
+      } else if (ev.type === "session.queue.changed") {
         scheduleLoadSessions();
       }
       return;
@@ -4572,6 +4608,8 @@
       } else if (ev.type === "session.queue.changed") {
         scheduleRenderMessages("none", null);
       }
+      if (hasActiveParallelTasks()) startLiveTimer();
+      else if (!state.streaming && !state.sending) stopLiveTimer();
       updateSendButton();
       return;
     }

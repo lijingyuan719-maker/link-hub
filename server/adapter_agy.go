@@ -491,7 +491,8 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	tracker := newAGYLiveTracker(time.Now().UnixMilli())
 	var lastSubProbeMs int64
 	publishLiveState := func() {
-		t.hub.setTurnLiveState(sessionID, assistantMsgID, tracker.snapshot(), !t.silentStream)
+		// 后台静默任务也推送轻量状态变更（仅在状态变化时广播 activeTasks，不向主聊天流刷工具细节）
+		t.hub.setTurnLiveState(sessionID, assistantMsgID, tracker.snapshot(), true)
 	}
 	publishLiveState()
 

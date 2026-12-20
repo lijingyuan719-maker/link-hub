@@ -180,7 +180,16 @@ def cmd_tasks(args, cli: HubClient):
         print("当前没有正在运行的后台任务。")
         return
     for t in tasks:
-        step = f" · 当前步骤: {t.get('currentStep')}" if t.get("currentStep") else ""
+        ls = t.get("liveState") or {}
+        if isinstance(ls, dict) and ls.get("detail") and ls.get("kind") != "thinking":
+            extra = ls.get("detail")
+            if ls.get("kind") == "subagent" and ls.get("subagentSteps"):
+                extra = f"{extra}（第 {ls.get('subagentSteps')} 步）"
+            step = f" · 状态: {extra}"
+        elif t.get("currentStep"):
+            step = f" · 当前步骤: {t.get('currentStep')}"
+        else:
+            step = ""
         print(f"- {t.get('taskId')} | {t.get('label')} (始于 {fmt_ts(t.get('startedAt') or 0)}{step})")
 
 

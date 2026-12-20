@@ -7771,7 +7771,7 @@ body.diagram-modal-open { overflow: hidden; }
 .ctb-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   padding: 2px 6px 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -7780,7 +7780,14 @@ body.diagram-modal-open { overflow: hidden; }
   color: var(--text);
   white-space: nowrap;
   flex-shrink: 0;
-  max-width: 240px;
+  max-width: 360px;
+}
+.ctb-step {
+  font-size: 11px;
+  color: var(--text-sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
 }
 .ctb-chip.is-parallel {
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);

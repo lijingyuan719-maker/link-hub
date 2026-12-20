@@ -135,10 +135,12 @@ type AssistantInput struct {
 // AssistantPromptContext 供 CLIHub.buildPromptPrefix 按内容哈希自动注入。
 type AssistantPromptContext struct {
 	ID            string
+	Slug          string
 	Name          string
 	Hash          string
 	FullBlock     string
 	BriefReminder string
+	WorkerBlock   string
 }
 
 type assistantDiskPayload struct {
@@ -1530,6 +1532,20 @@ func (m *AssistantManager) GetWorkspace(idOrSlug string) (*AssistantWorkspace, e
 	return ws, nil
 }
 
+// SlugByID 返回指定助理 ID 对应的 slug（未找到返回空串）。
+func (m *AssistantManager) SlugByID(assistantID string) string {
+	id := strings.TrimSpace(assistantID)
+	if id == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if item, ok := m.items[id]; ok && item != nil {
+		return item.Slug
+	}
+	return ""
+}
+
 // BuildPromptContext 实时读取磁盘上的 persona.md、memory.md 与近期 worklog.md，并生成带内容哈希的注入块。
 func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantPromptContext, bool) {
 	id := strings.TrimSpace(assistantID)
@@ -1555,45 +1571,63 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 	memoryText := readTrimmedCapped(mPath, maxAssistantFileBytes)
 	worklogBrief := readTailLinesCapped(wPath, 12, maxAssistantWorklogBrief)
 
-	sum := sha256.Sum256([]byte(name + "\x00" + role + "\x00" + concMode + "\x00" + personaText + "\x00" + memoryText + "\x00" + worklogBrief))
+	sum := sha256.Sum256([]byte("v2\x00" + name + "\x00" + role + "\x00" + concMode + "\x00" + personaText + "\x00" + memoryText + "\x00" + worklogBrief))
 	hash := hex.EncodeToString(sum[:8])
 
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("\n[专属助理身份]: 你当前扮演用户的专属业务助理「%s」", name))
+	var base strings.Builder
+	base.WriteString(fmt.Sprintf("\n[专属助理身份]: 你当前扮演用户的专属业务助理「%s」", name))
 	if role != "" {
-		b.WriteString(fmt.Sprintf("（职责：%s）", role))
+		base.WriteString(fmt.Sprintf("（职责：%s）", role))
 	}
-	b.WriteString("。\n")
+	base.WriteString("。\n")
 	if personaText != "" {
-		b.WriteString(fmt.Sprintf("<ASSISTANT_PERSONA path=%q>\n%s\n</ASSISTANT_PERSONA>\n", pPath, personaText))
+		base.WriteString(fmt.Sprintf("<ASSISTANT_PERSONA path=%q>\n%s\n</ASSISTANT_PERSONA>\n", pPath, personaText))
 	}
 	if memoryText != "" {
-		b.WriteString(fmt.Sprintf("<ASSISTANT_MEMORY path=%q>\n%s\n</ASSISTANT_MEMORY>\n", mPath, memoryText))
+		base.WriteString(fmt.Sprintf("<ASSISTANT_MEMORY path=%q>\n%s\n</ASSISTANT_MEMORY>\n", mPath, memoryText))
 	} else {
-		b.WriteString(fmt.Sprintf("<ASSISTANT_MEMORY path=%q>(当前为空，待沉淀)</ASSISTANT_MEMORY>\n", mPath))
+		base.WriteString(fmt.Sprintf("<ASSISTANT_MEMORY path=%q>(当前为空，待沉淀)</ASSISTANT_MEMORY>\n", mPath))
 	}
 	if worklogBrief != "" {
-		b.WriteString(fmt.Sprintf("<ASSISTANT_RECENT_WORKLOG path=%q>\n%s\n</ASSISTANT_RECENT_WORKLOG>\n", wPath, worklogBrief))
+		base.WriteString(fmt.Sprintf("<ASSISTANT_RECENT_WORKLOG path=%q>\n%s\n</ASSISTANT_RECENT_WORKLOG>\n", wPath, worklogBrief))
 	}
-	b.WriteString(fmt.Sprintf("[助理调度与记忆铁律]:\n"+
-		"1. 你是唯一的前台主助理，由你来统筹和调配，绝不把并发/排队管理甩给用户。用户可能想到什么发什么，或把一条意思分成好几句连发——合并理解后一次性清晰回复。\n"+
-		"2. 轻重分层调度：\n"+
-		"   - 简单问答、小步核对或 20 秒内可直接完成的任务：直接处理并给出结论。\n"+
-		"   - 单条请求内含多个独立查询/调研：优先并行调用 `invoke_subagent` 加速汇总。\n"+
-		"   - 多事项并发或耗时较重的独立任务（如跨机巡检、多步网页/飞书/邮件核对、批量测试）：优先通过云端命令 `link-assistant dispatch %s --title \"<简短任务名>\" --prompt \"<清晰独立的执行目标与验收口径>\"` 派发给后台静默执行，并立刻给用户一句简短确认，保持前台随时空闲能接下一句话（同一代码仓库写文件避免并发改同一文件；超 5 分钟长任务用 `link-auto`）。\n"+
-		"   - 用户追问后台进度或要求取消某任务时，结合 `<ACTIVE_BACKGROUND_WORKERS>` 直接回应或执行 `link-assistant cancel %s <taskId>`。\n"+
-		"3. 主动自查历史档案（绝不推给用户翻旧窗口）：问起以前做过的事/命令/参数/结论而当前上下文没有时，先在云端执行 `link-assistant search %s \"<关键词>\"` 或读取 `%s` 自查，找到后直给结论。\n"+
-		"4. 长期记忆与事务闭环：上述专属助理记忆文件位于腾讯云服务器本地路径 %s（请直接使用云端本机文件工具 read_file/edit_file/write_file 读写，不要去 Mac/Win 节点找）；产出值得长期保留的新基线/决策时主动更新进去。跨天事项用 `link-todo` 记账。\n",
+
+	var b strings.Builder
+	b.WriteString(base.String())
+	b.WriteString(fmt.Sprintf("[前台总助调度铁律 — 告别单线程通用对话，像真人助理一样并行统筹]:\n"+
+		"1. **保持前台永远轻快可聊（15 秒黄金红线）**：你是用户唯一的前台主助理，职责是秒回接单、全局统筹与多线并发，绝不把对话框锁死十几分钟让用户干等。\n"+
+		"2. **什么时候直接在前台办（≤ 15 秒）**：闲聊、问答、出主意、核对记忆/待办/工作日志、或 1～2 步立刻出结果的小查询 → 直接在前台快速办完并给结论。\n"+
+		"3. **什么时候必须立刻派后台并行（> 15 秒或多件独立事项，严禁自己硬扛锁死前台！）**：\n"+
+		"   - 凡涉及编译/跑测/远程 SSH 执行/打包/写 Word·PPT·Excel 报告/多步浏览器操作/跨系统核查（邮件+Teams+飞书+网页）/批量处理文件等耗时多步任务；\n"+
+		"   - 或用户一次交代了 2 件及以上独立事项（或你在处理一件事时用户又提出了新事项）；\n"+
+		"   - **必须直接调用云端命令派发独立后台专员并行执行**（无需先查 `--help`，可同时派多条）：\n"+
+		"     `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<4~14字简短任务名>\" --prompt \"<写清完整背景、目标路径/对象、约束与验收标准>\"`\n"+
+		"   - 派发成功后，**立即用 1～2 句自然助理口吻向用户确认已安排妥当**（例如“收到，XX 已交后台推进，办完第一时间向你汇报，有别的事随时说”），**马上结束本轮把前台空出来**！\n"+
+		"   - *(例外：仅当用户明确要求单步交互调试、或同一代码仓同一批文件避免并发写入冲突时才在前台串行；超过 5 分钟的定时巡检/长等待仍用 `link-auto`。)*\n"+
+		"4. **全局掌控与真人助理感**：\n"+
+		"   - 若上下文存在 `<ACTIVE_BACKGROUND_WORKERS>`，随时掌握正在后台并跑的各任务状态；用户追问进展时直接自然汇报，用户要求停掉某项时执行 `link-assistant cancel %s <taskId>`。\n"+
+		"   - 主动自查历史档案（绝不推给用户翻旧窗口）：先执行 `link-assistant search %s \"<关键词>\"` 或读取 `%s`，找到后直给结论。\n"+
+		"   - 长期记忆位于腾讯云服务器本地路径 `%s`（用云端文件工具直接读写），重要新基线/决策主动沉淀；跨天事项用 `link-todo` 记账。\n",
 		slug, slug, slug, wPath, mPath))
 
-	brief := fmt.Sprintf("[专属助理身份]: 继续以「%s」身份统筹前台（轻事直办、重事/多事可 `link-assistant dispatch %s` 静默派后台保持前台响应；回查旧事用 `link-assistant search %s \"关键词\"`；重要新结论直接更新腾讯云 `%s`）。\n", name, slug, slug, mPath)
+	var wb strings.Builder
+	wb.WriteString(base.String())
+	wb.WriteString(fmt.Sprintf("[后台执行专员规范]:\n"+
+		"1. 你是「%s」派出的独立后台执行专员，专注把指派的这项任务彻底办完并核验结果。\n"+
+		"2. 严禁再次调用 `link-assistant dispatch` 套娃派发；如需并行子调研仅可使用 `invoke_subagent`；如涉及浏览器请用 `new_page` 避免干扰其他页面。\n"+
+		"3. 交付像真人助理汇报：开头先给明确结论、关键结果/产物路径与待拍板项，简洁清晰，不要堆砌冗长工具过程流水账；有重要新基线可顺手写入腾讯云 `%s`。\n",
+		name, mPath))
+
+	brief := fmt.Sprintf("[专属助理 · 前台总助模式]: 继续以「%s」身份统筹前台。铁律：① 15秒内轻事直接秒答；② 预计 >15秒的多步重活或并发多事项，禁止锁死前台，直接跑 `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<任务名>\" --prompt \"<完整目标与验收口径>\"` 派后台并行，简短确认后立刻释放前台；③ 查旧事用 `link-assistant search %s \"关键词\"`，新基线写腾讯云 `%s`。\n", name, slug, slug, mPath)
 
 	return AssistantPromptContext{
 		ID:            id,
+		Slug:          slug,
 		Name:          name,
 		Hash:          hash,
 		FullBlock:     b.String(),
 		BriefReminder: brief,
+		WorkerBlock:   wb.String(),
 	}, true
 }
 

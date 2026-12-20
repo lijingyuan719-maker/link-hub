@@ -861,6 +861,7 @@ func (a *CLIHub) ActiveBackgroundWorkersPrompt(sessionID string) string {
 			continue
 		}
 		cp := st.meta
+		cp.LiveState = cloneHubLiveState(st.meta.LiveState)
 		if st.msg != nil {
 			cp.CurrentStep = latestToolHintFromParts(st.msg.Parts)
 		}
@@ -877,7 +878,12 @@ func (a *CLIHub) ActiveBackgroundWorkersPrompt(sessionID string) string {
 			sec = 0
 		}
 		step := ""
-		if t.CurrentStep != "" {
+		if t.LiveState != nil && strings.TrimSpace(t.LiveState.Detail) != "" && t.LiveState.Kind != "thinking" {
+			step = "，当前状态: " + t.LiveState.Detail
+			if t.LiveState.Kind == "subagent" && t.LiveState.SubagentSteps > 0 {
+				step += fmt.Sprintf("（第 %d 步）", t.LiveState.SubagentSteps)
+			}
+		} else if t.CurrentStep != "" {
 			step = "，当前步骤: " + t.CurrentStep
 		}
 		b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 已运行 %ds%s\n", t.TaskID, t.Label, sec, step))

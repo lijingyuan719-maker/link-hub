@@ -178,6 +178,10 @@ func formatDeviceRosterPrompt(allNodes []NodeStatus) string {
 }
 
 func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool) (string, promptInjectState) {
+	return a.buildPromptPrefixWithRole(ctx, sessionID, assistantID, nodeID, projectDir, userText, prev, forceFullRefresh, false)
+}
+
+func (a *CLIHub) buildPromptPrefixWithRole(ctx context.Context, sessionID, assistantID, nodeID, projectDir, userText string, prev promptInjectState, forceFullRefresh bool, isBackgroundWorker bool) (string, promptInjectState) {
 	allNodes := a.nodes.ProbeAll(ctx)
 	var nodeInfo NodeStatus
 	foundNode := false
@@ -213,7 +217,11 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, 
 	}
 
 	var b strings.Builder
-	b.WriteString("[个人助手]: 以用户的目标和明确约束为准，在已授权范围内自主选择 Skill、接口、浏览器或本机工具；简单任务直接做，复杂任务拆成可验证的步骤，根据实际结果推进。用回执或状态核验结果，不把尝试当作完成。只有缺少关键信息、需要本人验证或将超出授权范围时才请用户介入。\n")
+	if strings.TrimSpace(assistantID) != "" && !isBackgroundWorker {
+		b.WriteString("[专属前台总助]: 你是用户常驻的私人业务助理，不是单线程通用对话工具。前台必须保持轻快随时可聊：15 秒内能办完的轻问题直接给结论；凡涉及编译、远程跑脚本、多步网页、写文档或多项独立任务的耗时活，立即通过 `link-assistant dispatch` 派发后台专员并行执行，先自然确认接单再迅速释放前台，绝不锁死聊天框让用户干等。只有缺少关键信息、需要本人验证或超出授权范围时才请用户介入。\n")
+	} else {
+		b.WriteString("[个人助手]: 以用户的目标和明确约束为准，在已授权范围内自主选择 Skill、接口、浏览器或本机工具；简单任务直接做，复杂任务拆成可验证的步骤，根据实际结果推进。用回执或状态核验结果，不把尝试当作完成。只有缺少关键信息、需要本人验证或将超出授权范围时才请用户介入。\n")
+	}
 	if roster := formatDeviceRosterPrompt(allNodes); roster != "" {
 		b.WriteString(roster)
 	}
@@ -353,15 +361,21 @@ func (a *CLIHub) buildPromptPrefix(ctx context.Context, sessionID, assistantID, 
 	// 若当前会话绑定了专属 AI 助理，按内容哈希自动注入其人设（persona.md）与长期记忆（memory.md）
 	if a.assistants != nil && strings.TrimSpace(assistantID) != "" {
 		if promptInfo, ok := a.assistants.BuildPromptContext(assistantID); ok {
-			curAstKey := fmt.Sprintf("%s|%s", promptInfo.ID, promptInfo.Hash)
-			if forceFullRefresh || curAstKey != prev.assistantKey || prev.assistantTurns >= 8 {
-				b.WriteString(promptInfo.FullBlock)
-				next.assistantKey = curAstKey
+			if isBackgroundWorker {
+				b.WriteString(promptInfo.WorkerBlock)
+				next.assistantKey = fmt.Sprintf("%s|%s", promptInfo.ID, promptInfo.Hash)
 				next.assistantTurns = 0
 			} else {
-				b.WriteString(promptInfo.BriefReminder)
-				next.assistantKey = prev.assistantKey
-				next.assistantTurns = prev.assistantTurns + 1
+				curAstKey := fmt.Sprintf("%s|%s", promptInfo.ID, promptInfo.Hash)
+				if forceFullRefresh || curAstKey != prev.assistantKey || prev.assistantTurns >= 8 {
+					b.WriteString(promptInfo.FullBlock)
+					next.assistantKey = curAstKey
+					next.assistantTurns = 0
+				} else {
+					b.WriteString(promptInfo.BriefReminder)
+					next.assistantKey = prev.assistantKey
+					next.assistantTurns = prev.assistantTurns + 1
+				}
 			}
 		} else {
 			next.assistantKey = ""

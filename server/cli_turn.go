@@ -352,7 +352,13 @@ func (a *CLIHub) startCoalescedBatchLocked(rec *cliSessionRecord, batch []*queue
 		combinedText = batch[0].text
 	} else {
 		var sb strings.Builder
-		if steered {
+		astSlug := ""
+		if rec.AssistantID != "" && a.assistants != nil {
+			astSlug = a.assistants.SlugByID(rec.AssistantID)
+		}
+		if steered && astSlug != "" {
+			sb.WriteString("[用户在你刚才这一轮执行中途发来了新消息（你刚才已经产生的上下文与磁盘修改均已保留）]:\n")
+		} else if steered {
 			sb.WriteString("[用户在你刚才这一轮执行中途插话补充了以下要求（你刚才已经产生的上下文与磁盘修改均已保留，请立即采纳这些补充调整方向并接着完成，不要重复已完成的工作）]:\n")
 		} else {
 			sb.WriteString(fmt.Sprintf("[用户在你上一轮回复期间连续发来了 %d 条消息（均已按顺序展示在对话里），请作为一个统一的主助理综合理解、一次性完整回应并自主安排执行，不要拆成重复回复]:\n", len(batch)))
@@ -364,6 +370,13 @@ func (a *CLIHub) startCoalescedBatchLocked(rec *cliSessionRecord, batch []*queue
 				line = fmt.Sprintf("[附带 %d 个附件]", len(it.images))
 			}
 			sb.WriteString(fmt.Sprintf("%d. (%s) %s\n", i+1, tStr, line))
+		}
+		if steered && astSlug != "" {
+			sb.WriteString(fmt.Sprintf("\n[插话分流铁律 — 先判断属于哪种情况再行动]:\n"+
+				"- 情况 A（新独立问题或第二件无关任务，例如原任务在跑重活，用户顺口问了别的问题或又派了新活）：\n"+
+				"  1) 立刻执行 `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<原任务名>\" --prompt \"<写清原任务目标、刚才已做到哪一步、还剩什么与验收标准>\"` 把未完成的原任务无缝交棒给后台专员继续跑完；\n"+
+				"  2) 前台立刻优先专注回复用户这条新消息（若新消息本身也是重活则再派第二个后台专员并简短确认），绝不把两件事搅在同一轮让用户苦等！\n"+
+				"- 情况 B（明确是对刚才那件事的补充、调整方向或取消）：直接采纳调整（若后续仍耗时 >15 秒同样可顺手转后台继续）。\n", astSlug))
 		}
 		combinedText = sb.String()
 	}
@@ -753,12 +766,12 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 	}
 	go func() {
 		defer cancel()
-		prefix, _ := a.buildPromptPrefix(subCtx, sessionID, boundAssistantID, nodeID, projectDir, prompt, promptInjectState{}, true)
+		prefix, _ := a.buildPromptPrefixWithRole(subCtx, sessionID, boundAssistantID, nodeID, projectDir, prompt, promptInjectState{}, true, true)
 		var promptBody strings.Builder
 		if recentBridge := handoff(recentCopy, ""); recentBridge != "" {
 			promptBody.WriteString(recentBridge)
 		}
-		promptBody.WriteString(fmt.Sprintf("[后台委派任务：%s]\n你是主助理派出的后台执行专员，请独立完成下面这项任务，完成后直接输出精炼、结构化、可直接向用户交付的结论（先给结论和关键数据/结果，避免冗长过程流水账；如涉及浏览器操作请用 new_page 避免抢占当前标签页，严禁自行再次调用 link-assistant dispatch 套娃派发）。\n\n%s", meta.Label, prompt))
+		promptBody.WriteString(fmt.Sprintf("[后台委派任务：%s]\n请立即独立完成下面这项任务，完成后直接输出精炼、结构化、可直接向用户交付的结论（先给结论与关键数据/产物路径，避免冗长流水账）。\n\n%s", meta.Label, prompt))
 
 		t.prompt = prefix + promptBody.String()
 		var result cliResult
