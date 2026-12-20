@@ -19,6 +19,7 @@ const (
 )
 
 type turnRequest struct {
+	onStart      func(HubActiveTask) // 已成功落盘、引擎启动前绑定本轮回调
 	text         string
 	displayText  string // 可选：仅用于聊天界面展示的用户文案（为空时直接展示 text）
 	images       []PromptImage
@@ -43,6 +44,7 @@ type turnStarter interface {
 }
 
 type cliTurn struct {
+	unsubmitted            *queuedPromptItem // 仅在调用引擎前被插话打断时，保留尚未送出的原始要求和附件。
 	hub                    *CLIHub
 	sessionID, assistantID string
 	workerKey              string
@@ -248,13 +250,6 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, st
 	oldUpdated := rec.UpdatedAt
 	rec.Messages = append(rec.Messages, userMsg)
 	rec.UpdatedAt = now
-	if err := a.saveLocked(rec); err != nil {
-		rec.Messages = oldMsgs
-		rec.UpdatedAt = oldUpdated
-		a.mu.Unlock()
-		return receipt, err
-	}
-
 	qItem := &queuedPromptItem{
 		id:            newShortTaskID("q"),
 		userMessageID: userMsg.ID,
@@ -264,6 +259,14 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, st
 		enqueuedAt:    now,
 	}
 	a.queuedTurns[id] = append(a.queuedTurns[id], qItem)
+	if err := a.saveLocked(rec); err != nil {
+		a.queuedTurns[id] = a.queuedTurns[id][:len(a.queuedTurns[id])-1]
+		rec.Messages = oldMsgs
+		rec.UpdatedAt = oldUpdated
+		a.mu.Unlock()
+		return receipt, err
+	}
+
 	var cancelFn context.CancelFunc
 	if steerNow {
 		a.steering[id] = true
@@ -323,12 +326,9 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, st
 	}, nil
 }
 
-// startCoalescedBatch 将主线忙碌期间积压的多条用户消息合并为一个完整上下文轮次交由主助理统一处理。
-// steered=true 表示用户点击「立即插话」主动打断了上一轮长任务，提示模型保留已落盘进展并立刻采纳补充意见。
-func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem, steered bool) {
-	if len(batch) == 0 {
-		return
-	}
+// 在同一把会话锁内完成交接；直到下一轮注册完毕，新消息都不会抢占这一批补充。
+// 与 startMainTurnLocked 一致，返回前释放会话锁。
+func (a *CLIHub) startCoalescedBatchLocked(rec *cliSessionRecord, batch []*queuedPromptItem, steered bool) error {
 	var lastModel *ModelRef
 	var allImages []PromptImage
 	var lastUserMsgID string
@@ -368,21 +368,14 @@ func (a *CLIHub) startCoalescedBatch(id string, batch []*queuedPromptItem, steer
 		combinedText = sb.String()
 	}
 
-	a.mu.Lock()
-	rec, ok := a.sessions[id]
-	if !ok || rec.Archived || a.turnDone[id] != nil {
-		if ok && a.turnDone[id] == nil && rec.Busy {
-			rec.Busy = false
-			rec.BusyStartedAt = 0
-		}
-		a.mu.Unlock()
-		return
-	}
-	_, _ = a.startMainTurnLocked(rec, turnRequest{
-		text:   combinedText,
-		images: allImages,
-		model:  lastModel,
+	id := rec.ID
+	_, err := a.startMainTurnLocked(rec, turnRequest{
+		text: combinedText, images: allImages, model: lastModel,
 	}, lastUserMsgID, true)
+	if err != nil {
+		a.publishSSE("session.execution.failed", map[string]any{"sessionID": id, "error": "补充未启动：" + err.Error()})
+	}
+	return err
 }
 
 func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, existingUserMsgID string, skipAppendUserMsg bool) (turnReceipt, error) {
@@ -396,6 +389,10 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	}
 	useModel, engine, err := a.resolveModel(ref)
 	if err != nil {
+		if skipAppendUserMsg {
+			rec.Busy = false
+			rec.BusyStartedAt = 0
+		}
 		a.mu.Unlock()
 		return receipt, err
 	}
@@ -406,6 +403,7 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 		rec.Model = useModel
 	}
 	pendingFork := rec.PendingForkContext
+	digestCursor := rec.digestSerial
 	pendingDigests := append([]string(nil), rec.PendingParallelDigest...)
 	var bridge string
 	if pendingFork == "" && (thread.ID == "" || rec.LastEngine != provider) {
@@ -473,14 +471,6 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 		assistantTurns: rec.InjectedAssistantTurns,
 	}
 
-	if err := a.saveLocked(rec); err != nil {
-		*rec = old
-		a.mu.Unlock()
-		return receipt, err
-	}
-	turnCtx, cancel := context.WithCancel(context.Background())
-	a.cancels[id] = cancel
-	a.turnDone[id] = doneCh
 	a.mainTurnMeta[id] = &HubActiveTask{
 		TaskID:             "main",
 		AssistantMessageID: assistantMsgID,
@@ -489,6 +479,19 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 		StartedAt:          now,
 		Parallel:           false,
 	}
+	if err := a.saveLocked(rec); err != nil {
+		delete(a.mainTurnMeta, id)
+		*rec = old
+		if skipAppendUserMsg {
+			rec.Busy = false
+			rec.BusyStartedAt = 0
+		}
+		a.mu.Unlock()
+		return receipt, err
+	}
+	turnCtx, cancel := context.WithCancel(context.Background())
+	a.cancels[id] = cancel
+	a.turnDone[id] = doneCh
 	a.activeTurns[id] = &HubMessage{
 		ID:           assistantMsgID,
 		Role:         "assistant",
@@ -503,6 +506,9 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	queuedItems := a.queuedItemsLocked(id)
 	a.mu.Unlock()
 
+	if req.onStart != nil {
+		req.onStart(HubActiveTask{TaskID: "main", AssistantMessageID: assistantMsgID, Label: taskLabel})
+	}
 	if unhid {
 		a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "unhidden"})
 	}
@@ -557,7 +563,7 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 			promptBody.WriteByte('\n')
 		}
 		if len(pendingDigests) > 0 && bridge == "" {
-			promptBody.WriteString("[期间你派发的后台子任务已完成交付（结论已呈现在对话里，供你知悉并承接用户后续追问，切勿重复执行）]:\n")
+			promptBody.WriteString("[期间你派发的后台子任务状态更新（结果已呈现在对话里，供你知悉并承接用户后续追问，切勿重复执行）]:\n")
 			for _, d := range pendingDigests {
 				promptBody.WriteString("- ")
 				promptBody.WriteString(d)
@@ -571,11 +577,13 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 		var result cliResult
 		if turnCtx.Err() == nil {
 			result = engine.run(turnCtx, t)
+		} else {
+			t.unsubmitted = &queuedPromptItem{userMessageID: userMsgID, text: text, images: images, model: useModel, enqueuedAt: now}
 		}
 		if turnCtx.Err() != nil {
 			result.err = context.Canceled
 		}
-		err := a.finishTurn(t, result, nextInject, len(pendingDigests))
+		err := a.finishTurn(t, result, nextInject, digestCursor)
 		if err == nil && a.uploads != nil {
 			var paths []string
 			for _, img := range images {
@@ -598,6 +606,10 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 // DispatchBackgroundTask 由主助理自主调用，派发一个独立后台子任务静默执行（不阻塞前台主助理继续和用户对话），
 // 完成后将精炼交付卡片写入主对话并把摘要回灌主助理上下文。
 func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, prompt, overrideNode, overrideDir string, model *ModelRef) (HubActiveTask, <-chan error, error) {
+	return a.dispatchBackgroundTask(ctx, sessionID, title, prompt, overrideNode, overrideDir, model, nil)
+}
+
+func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, prompt, overrideNode, overrideDir string, model *ModelRef, onStart func(HubActiveTask)) (HubActiveTask, <-chan error, error) {
 	title = strings.TrimSpace(title)
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
@@ -615,8 +627,18 @@ func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, p
 	}
 	sessionLimit := maxSessionBackgroundTasks
 	if a.assistants != nil && rec.AssistantID != "" {
-		if _, mc := a.assistants.DispatchPolicy(rec.AssistantID); mc > sessionLimit {
-			sessionLimit = mc
+		// 助理列表持有助理锁时也会读取会话，不能反向嵌套两把锁。
+		assistantID, manager := rec.AssistantID, a.assistants
+		a.mu.Unlock()
+		mode, limit := manager.DispatchPolicy(assistantID)
+		a.mu.Lock()
+		if current := a.sessions[sessionID]; current != rec || current.AssistantID != assistantID {
+			a.mu.Unlock()
+			return HubActiveTask{}, nil, errors.New("会话或绑定助理已变化，未派发任务")
+		}
+		sessionLimit = limit
+		if mode == "queue" {
+			sessionLimit = 1
 		}
 	}
 	if sessionLimit > maxGlobalParallelSubTurns {
@@ -696,10 +718,19 @@ func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, p
 		cancel: cancel,
 		done:   doneCh,
 	}
+	if err := a.saveLocked(rec); err != nil {
+		delete(a.subTurns[sessionID], taskID)
+		cancel()
+		a.mu.Unlock()
+		return HubActiveTask{}, nil, fmt.Errorf("后台任务启动记录落盘失败: %w", err)
+	}
 	activeTasks := a.activeTasksLocked(sessionID)
 	queuedItems := a.queuedItemsLocked(sessionID)
 	a.mu.Unlock()
 
+	if onStart != nil {
+		onStart(meta)
+	}
 	a.publishSSE("session.task.started", map[string]any{
 		"sessionID":   sessionID,
 		"task":        meta,
@@ -800,7 +831,9 @@ func (a *CLIHub) setTurnLiveState(sessionID, assistantMsgID string, st *HubLiveS
 		}
 	}
 	if target != nil && !hubLiveStateEqual(target.LiveState, st) {
+		prev := target.LiveState
 		target.LiveState = cloneHubLiveState(st)
+		a.checkpointLocked(sessionID, assistantMsgID, prev, st)
 		if broadcast {
 			shouldBroadcast = true
 			hasMain = a.turnDone[sessionID] != nil || a.activeTurns[sessionID] != nil
@@ -822,11 +855,12 @@ func (a *CLIHub) setTurnLiveState(sessionID, assistantMsgID string, st *HubLiveS
 	}
 }
 
-func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState, consumedDigests int) error {
+func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState, digestCursor uint64) error {
 	id := t.sessionID
 	a.mu.Lock()
 	rec := a.sessions[id]
 	err := result.err
+	delete(a.lastCheckpoint, t.assistantID)
 	wasSteered := a.steering[id]
 	if wasSteered {
 		delete(a.steering, id)
@@ -874,13 +908,7 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 			}
 		} else {
 			rec.PendingForkContext = ""
-			if consumedDigests > 0 {
-				if consumedDigests >= len(rec.PendingParallelDigest) {
-					rec.PendingParallelDigest = nil
-				} else {
-					rec.PendingParallelDigest = rec.PendingParallelDigest[consumedDigests:]
-				}
-			}
+			rec.consumeDigests(digestCursor)
 			rec.LastEngine = t.model.ProviderID
 			rec.InjectedAgentKey, rec.InjectedAgentTurns = next.agentKey, next.agentTurns
 			rec.InjectedSkillsKey, rec.InjectedSkillsTurns = next.skillsKey, next.skillsTurns
@@ -929,14 +957,20 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		// 若主线忙碌期间收到默认插话或队列补充消息，提前取出并在落盘前保持 Busy=true，避免中间出现 1ms 的虚假空闲窗口
 		if !rec.Archived && (!errors.Is(err, context.Canceled) || wasSteered) && len(a.queuedTurns[id]) > 0 {
 			coalescedBatch = a.queuedTurns[id]
+			if wasSteered && t.unsubmitted != nil {
+				coalescedBatch = append([]*queuedPromptItem{t.unsubmitted}, coalescedBatch...)
+			}
 			delete(a.queuedTurns, id)
 			rec.Busy = true
 			if rec.BusyStartedAt == 0 {
 				rec.BusyStartedAt = time.Now().UnixMilli()
 			}
 		}
-		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
-			err = fmt.Errorf("本轮会话落盘失败: %w", saveErr)
+		// 合批时由下一轮启动一次性落盘，消除中间「无任务、无队列」的空快照。
+		if len(coalescedBatch) == 0 {
+			if saveErr := a.saveLocked(rec); saveErr != nil {
+				err = errors.Join(err, fmt.Errorf("本轮会话落盘失败: %w", saveErr))
+			}
 		}
 	}
 	activeTasks := a.activeTasksLocked(id)
@@ -970,16 +1004,19 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		close(done)
 		delete(a.turnDone, id)
 	}
-	a.mu.Unlock()
+	if len(coalescedBatch) > 0 {
+		if nextErr := a.startCoalescedBatchLocked(rec, coalescedBatch, wasSteered); nextErr != nil {
+			err = nextErr
+		}
+	} else {
+		a.mu.Unlock()
+	}
 
 	if worklogAssistantID != "" && a.assistants != nil && strings.TrimSpace(worklogAnswer) != "" {
 		go a.assistants.AppendWorklog(worklogAssistantID, id, t.userText, worklogAnswer, false)
 	}
 	if obs != nil {
 		go obs.OnVoiceTurnFinished(id, boundAstID, "main", t.taskLabel, t.assistantID, t.replyToID, voiceRawAnswer, err, wasSteered)
-	}
-	if len(coalescedBatch) > 0 {
-		go a.startCoalescedBatch(id, coalescedBatch, wasSteered)
 	}
 	return err
 }
@@ -989,6 +1026,7 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	taskID := t.taskID
 	a.mu.Lock()
 	obs := a.voiceObs
+	delete(a.lastCheckpoint, t.assistantID)
 	rec := a.sessions[id]
 	var st *activeSubTurn
 	if subs := a.subTurns[id]; subs != nil {
@@ -1009,6 +1047,9 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 		boundAstID = rec.AssistantID
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
+		if err == nil && len(result.parts) == 0 {
+			err = errors.New("后台没有返回交付内容")
+		}
 		if len(result.parts) > 0 && !errors.Is(err, context.Canceled) {
 			voiceRawAnswer = extractPartsPlainText(result.parts)
 			cleanedParts := cleanVoiceTagsForDisplay(result.parts)
@@ -1039,6 +1080,7 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 				TaskLabel: t.taskLabel,
 			}
 			rec.Messages = append(rec.Messages, errMsg)
+			rec.addDigest(truncateRunes(note, 360))
 			cp := errMsg
 			deliveredMsg = &cp
 		} else {
@@ -1049,10 +1091,7 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 					t.taskLabel,
 					truncateRunes(strings.Join(strings.Fields(ansText), " "), 360),
 				)
-				rec.PendingParallelDigest = append(rec.PendingParallelDigest, digest)
-				if len(rec.PendingParallelDigest) > maxPendingParallelDigests {
-					rec.PendingParallelDigest = rec.PendingParallelDigest[len(rec.PendingParallelDigest)-maxPendingParallelDigests:]
-				}
+				rec.addDigest(digest)
 				if rec.AssistantID != "" {
 					worklogAssistantID = rec.AssistantID
 					worklogAnswer = ansText
@@ -1101,20 +1140,27 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 
 // CancelTask 中止指定会话中的单条任务（taskID="main" 中止主线，其他值仅中止对应的后台派发任务，互不影响）。
 func (a *CLIHub) CancelTask(ctx context.Context, id, taskID string) error {
+	return a.cancelTaskIfCurrent(id, taskID, "")
+}
+
+func (a *CLIHub) cancelTaskIfCurrent(id, taskID, expectedMessageID string) error {
 	taskID = strings.TrimSpace(taskID)
 	a.mu.Lock()
 	var cancelFn context.CancelFunc
 	if taskID == "" || taskID == "main" {
-		cancelFn = a.cancels[id]
+		if meta := a.mainTurnMeta[id]; expectedMessageID == "" || meta != nil && meta.AssistantMessageID == expectedMessageID {
+			cancelFn = a.cancels[id]
+		}
 	} else if subs := a.subTurns[id]; subs != nil {
-		if st := subs[taskID]; st != nil {
+		if st := subs[taskID]; st != nil && (expectedMessageID == "" || st.meta.AssistantMessageID == expectedMessageID) {
 			cancelFn = st.cancel
 		}
 	}
 	a.mu.Unlock()
-	if cancelFn != nil {
-		cancelFn()
+	if cancelFn == nil {
+		return errors.New("任务已结束或不存在，未取消")
 	}
+	cancelFn()
 	return nil
 }
 
@@ -1135,11 +1181,18 @@ func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 		return fmt.Errorf("未找到待处理项: %s", queueID)
 	}
 	removed := q[idx]
-	nextQ := append(q[:idx], q[idx+1:]...)
+	nextQ := append(q[:idx:idx], q[idx+1:]...)
 	if len(nextQ) == 0 {
 		delete(a.queuedTurns, id)
 	} else {
 		a.queuedTurns[id] = nextQ
+	}
+	if rec := a.sessions[id]; rec != nil {
+		if err := a.saveLocked(rec); err != nil {
+			a.queuedTurns[id] = q
+			a.mu.Unlock()
+			return err
+		}
 	}
 	queuedItems := a.queuedItemsLocked(id)
 	activeTasks := a.activeTasksLocked(id)
@@ -1160,7 +1213,6 @@ func (a *CLIHub) CancelQueuedPrompt(id, queueID string) error {
 	return nil
 }
 
-// Interrupt 仅中止当前前台主线回复并清空待合批缓冲，不影响已委派到后台独立运行的子任务。
 // SteerQueued 立即插话：优雅结束当前主线轮次（保留已落盘进展与上下文），并把排队中的补充消息立刻合并喂给同一个会话续跑。
 func (a *CLIHub) SteerQueued(ctx context.Context, id string) error {
 	a.mu.Lock()
@@ -1177,19 +1229,12 @@ func (a *CLIHub) SteerQueued(ctx context.Context, id string) error {
 	done := a.turnDone[id]
 	cancelFn := a.cancels[id]
 	if done == nil {
-		// 主线已空闲，直接立刻启动合并轮次
-		delete(a.queuedTurns, id)
-		activeTasks := a.activeTasksLocked(id)
-		a.mu.Unlock()
-		a.publishSSE("session.queue.changed", map[string]any{
-			"sessionID":   id,
-			"queuedItems": []HubQueuedPrompt{},
-			"activeTasks": activeTasks,
-		})
-		if !rec.Archived {
-			go a.startCoalescedBatch(id, queued, true)
+		if rec.Archived {
+			a.mu.Unlock()
+			return errors.New("对话已归档")
 		}
-		return nil
+		delete(a.queuedTurns, id)
+		return a.startCoalescedBatchLocked(rec, queued, true)
 	}
 	a.steering[id] = true
 	a.mu.Unlock()
@@ -1207,12 +1252,21 @@ func (a *CLIHub) SteerQueued(ctx context.Context, id string) error {
 	}
 }
 
+// Interrupt 仅中止当前主线并清空待合批缓冲，不影响独立后台任务。
 func (a *CLIHub) Interrupt(ctx context.Context, id string) error {
 	a.mu.Lock()
 	cancelFn := a.cancels[id]
 	hadQueue := len(a.queuedTurns[id]) > 0
 	if hadQueue {
+		q := a.queuedTurns[id]
 		delete(a.queuedTurns, id)
+		if rec := a.sessions[id]; rec != nil {
+			if err := a.saveLocked(rec); err != nil {
+				a.queuedTurns[id] = q
+				a.mu.Unlock()
+				return err
+			}
+		}
 	}
 	activeTasks := a.activeTasksLocked(id)
 	a.mu.Unlock()
@@ -1227,4 +1281,19 @@ func (a *CLIHub) Interrupt(ctx context.Context, id string) error {
 		})
 	}
 	return nil
+}
+
+func (r *cliSessionRecord) addDigest(note string) {
+	r.digestSerial++
+	r.PendingParallelDigest = append(r.PendingParallelDigest, note)
+	if n := len(r.PendingParallelDigest); n > maxPendingParallelDigests {
+		r.PendingParallelDigest = r.PendingParallelDigest[n-maxPendingParallelDigests:]
+	}
+}
+
+func (r *cliSessionRecord) consumeDigests(cursor uint64) {
+	n := len(r.PendingParallelDigest)
+	if delta := r.digestSerial - cursor; delta < uint64(n) {
+		r.PendingParallelDigest = r.PendingParallelDigest[n-int(delta):]
+	}
 }

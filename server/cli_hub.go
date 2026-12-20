@@ -27,16 +27,17 @@ type CLIHub struct {
 	assistants   *AssistantManager
 	voiceObs     voiceTurnObserver
 
-	mu           sync.Mutex
-	sessions     map[string]*cliSessionRecord
-	paths        map[string]string // sessionID -> .json 文件路径
-	cancels      map[string]context.CancelFunc
-	activeTurns  map[string]*HubMessage
-	mainTurnMeta map[string]*HubActiveTask
-	turnDone     map[string]chan struct{}
-	steering     map[string]bool
-	subTurns     map[string]map[string]*activeSubTurn
-	queuedTurns  map[string][]*queuedPromptItem
+	mu             sync.Mutex
+	sessions       map[string]*cliSessionRecord
+	paths          map[string]string // sessionID -> .json 文件路径
+	cancels        map[string]context.CancelFunc
+	activeTurns    map[string]*HubMessage
+	mainTurnMeta   map[string]*HubActiveTask
+	lastCheckpoint map[string]time.Time
+	turnDone       map[string]chan struct{}
+	steering       map[string]bool
+	subTurns       map[string]map[string]*activeSubTurn
+	queuedTurns    map[string][]*queuedPromptItem
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
@@ -84,6 +85,7 @@ type cliSessionRecord struct {
 	InjectedAssistantKey   string                  `json:"injectedAssistantKey,omitempty"`
 	InjectedAssistantTurns int                     `json:"injectedAssistantTurns,omitempty"`
 	PendingForkContext     string                  `json:"pendingForkContext,omitempty"`
+	digestSerial           uint64                  // 仅比较同一进程内主线启动前后的交付次数，避免滚动窗口错删新结果。
 	PendingParallelDigest  []string                `json:"pendingParallelDigest,omitempty"`
 	Messages               []HubMessage            `json:"messages"`
 }
@@ -270,6 +272,7 @@ func (a *CLIHub) loadFromDisk() {
 		}
 		a.sessions[rec.ID] = &rec
 		a.paths[rec.ID] = p
+		a.recoverInterrupted(&rec)
 		return nil
 	})
 }
@@ -307,7 +310,11 @@ func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(rec, "", "  ")
+	snapshot := *rec
+	snapshot.ActiveTasks = a.activeTasksLocked(rec.ID)
+	snapshot.QueuedItems = a.queuedItemsLocked(rec.ID)
+	snapshot.QueuedCount = len(snapshot.QueuedItems)
+	b, err := json.MarshalIndent(&snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1238,11 +1245,14 @@ func (a *CLIHub) FlushActiveTurnsOnShutdown() {
 				flushMsg(st.msg)
 			}
 		}
+		snapshot := *rec
+		snapshot.ActiveTasks = a.activeTasksLocked(sid)
+		snapshot.QueuedItems = a.queuedItemsLocked(sid)
 		rec.Messages = append(rec.Messages, HubMessage{
 			ID:        newSessionID(),
 			Role:      "error",
 			CreatedAt: now,
-			Text:      "服务已热更新重启，本轮执行已中断（已自动保留中断前进度，可继续追问）",
+			Text:      a.interruptionNote(&snapshot),
 		})
 		rec.UpdatedAt = now
 		rec.Busy = false

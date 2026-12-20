@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -113,5 +114,39 @@ func TestNodeManager_EvictStaleTunnelAndRecover(t *testing.T) {
 	}
 	if res2.Evicted || res2.Reason != "tunnel_not_connected" {
 		t.Fatalf("期望返回 tunnel_not_connected，实际: %+v", res2)
+	}
+}
+
+func TestRecoverPreservesSharedTunnel(t *testing.T) {
+	for _, slow := range []string{"/_readyz", "/_health"} {
+		t.Run(slow, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == slow {
+					<-r.Context().Done()
+					return
+				}
+				fmt.Fprint(w, `{"status":"ok"}`)
+			}))
+			defer srv.Close()
+			cfg := NodeConfig{ID: "dual", BaseURL: srv.URL, RDPURL: srv.URL, HasLocalMCP: true, SupportsRDP: true, Token: "token"}
+			m := &NodeManager{nodes: []NodeConfig{cfg}, httpCli: &http.Client{Timeout: 100 * time.Millisecond}, evictPortFn: func(p int) ([]int, error) { t.Errorf("不应中断共享隧道 %d", p); return nil, nil }}
+			for i := 0; i < 2; i++ {
+				m.ProbeAll(context.Background())
+			}
+			m.staleMu.Lock()
+			if m.staleTimeouts[cfg.ID] != 0 || m.staleRDPTimeouts[cfg.ID] != 0 {
+				t.Error("单通道超时不能累计为隧道故障")
+			}
+			m.staleMu.Unlock()
+			res, err := m.RecoverNode(context.Background(), cfg.ID)
+			if err != nil || res.Evicted || res.Reason != "partial_online" || res.Node.Online == res.Node.RDPOnline {
+				t.Fatalf("单通道应保留: %+v %v", res, err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err = m.RecoverNode(ctx, cfg.ID); err == nil {
+				t.Fatal("请求取消不应触发隧道操作")
+			}
+		})
 	}
 }

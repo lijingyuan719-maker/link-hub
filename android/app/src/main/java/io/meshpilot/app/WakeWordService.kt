@@ -30,8 +30,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
@@ -41,10 +42,14 @@ import kotlin.math.sqrt
 //    - 手机麦常驻（默认）：不占用蓝牙 HFP，Bose 耳机保持高音质 A2DP 听歌 + 播报；
 //    - 耳机麦常驻（兜里模式）：保持 Bose 蓝牙通话麦常开，0 秒开麦延迟随喊随听。
 // 3. 命中唤醒词后响清脆「叮」声，在同一条录音流里无缝录制后续指令并上传云端验声纹 + 执行，
-//    播报期间暂停唤醒避免自触发，播报完毕自动恢复常驻待命。
+//    网络请求和播报不阻塞唤醒；只有录音线程可以读取和释放麦克风与识别器。
 class WakeWordService : Service() {
 
     private val running = AtomicBoolean(false)
+    private val turnNumber = AtomicLong(0)
+    private val followUp = AtomicLong(-1)
+    private val pendingAudio = Semaphore(3)
+    private val uploads = Executors.newFixedThreadPool(3)
     @Volatile
     private var workerThread: Thread? = null
     private var audioManager: AudioManager? = null
@@ -98,7 +103,7 @@ class WakeWordService : Service() {
 
         isRunning.set(true)
         if (running.compareAndSet(false, true)) {
-            workerThread = Thread({ runWakeLoop() }, "LinkWakeWord").apply {
+            workerThread = Thread({ try { runWakeLoop() } finally { releaseRecognition() } }, "LinkWakeWord").apply {
                 isDaemon = true
                 start()
             }
@@ -117,23 +122,20 @@ class WakeWordService : Service() {
         reloadRequested.set(false)
         workerThread?.interrupt()
         workerThread = null
-        releaseBluetoothMic()
-        try {
-            spotter?.release()
-        } catch (_: Exception) {
-        }
-        spotter = null
-        try {
-            speechGate?.release()
-        } catch (_: Exception) {
-        }
-        speechGate = null
-        try {
-            announcer?.shutdown()
-        } catch (_: Exception) {
-        }
+        uploads.shutdownNow()
+        announcer?.shutdown()
         announcer = null
         super.onDestroy()
+    }
+
+    private fun releaseRecognition() {
+        try {
+            spotter?.release()
+        } finally {
+            spotter = null
+            speechGate?.release()
+            speechGate = null
+        }
     }
 
     private fun buildWakeNotification(statusText: String): Notification {
@@ -358,6 +360,16 @@ class WakeWordService : Service() {
             val floatBuf = FloatArray(chunk.size)
 
             while (running.get() && !pausedForUi.get() && !reloadRequested.get() && !Thread.currentThread().isInterrupted) {
+                val follow = followUp.getAndSet(-1)
+                if (follow >= 0 && follow == turnNumber.get()) {
+                    playCue(isStart = true, viaVoiceCall = useBt)
+                    val next = captureCommandWav(recorder, ByteArray(0), followOnly = true)
+                    if (next != null && next.hasSpeech) submitTurn(next, useBt, follow, false)
+                    kws.reset(stream)
+                    preRollPos = 0
+                    preRollFilled = false
+                    continue
+                }
                 val read = recorder.read(chunk, 0, chunk.size)
                 if (read <= 0) continue
 
@@ -437,42 +449,51 @@ class WakeWordService : Service() {
     }
 
     private fun handleWakeTrigger(recorder: AudioRecord, preRollPcm: ByteArray, keyword: String, useBt: Boolean) {
+        val turn = turnNumber.incrementAndGet()
+        announcer?.interruptPlayback()
         updateNotification("已唤醒（$keyword），正在听你的指令…")
-        // 无阻塞轻提示：绝不丢弃命中后紧接着说出的任何一毫秒音频，支持“你好小灵，请帮我…”一口气顺畅连说
         playCue(isStart = true, viaVoiceCall = useBt)
-
         val captured = captureCommandWav(recorder, preRollPcm, followOnly = false) ?: return
         playCue(isStart = false, viaVoiceCall = useBt)
-        updateNotification("正在验声纹并交给随身总管…")
+        submitTurn(captured, useBt, turn, true)
+    }
 
-        val resp = uploadAudioTurn(captured.wavBytes, if (useBt) "wakeword-bose" else "wakeword-phone")
-        if (resp == null) {
-            speakBlocking("连接随身总管失败，请检查网络。", 1.25)
+    private fun submitTurn(captured: CapturedAudio, useBt: Boolean, turn: Long, allowFollow: Boolean) {
+        if (!running.get() || pausedForUi.get() || reloadRequested.get()) return
+        if (!pendingAudio.tryAcquire()) {
+            announcer?.speakDirect("还有三条语音在处理，这条没有发送。")
             return
         }
-
-        val action = resp.optString("action", "")
-        val spoken = resp.optString("spokenText", "").trim()
-        val rate = resp.optDouble("speechRate", 1.25)
-        if (spoken.isNotEmpty()) {
-            speakBlocking(spoken, rate)
-        }
-
-        // 若刚才用户只喊了「你好小灵」停顿了，播完「在呢，请讲。」立刻无缝再听一句完整指令！
-        if (action == "wake_ack" && running.get() && !pausedForUi.get()) {
-            updateNotification("在呢，请讲你的指令…")
-            playCue(isStart = true, viaVoiceCall = useBt)
-            val follow = captureCommandWav(recorder, ByteArray(0), followOnly = true)
-            playCue(isStart = false, viaVoiceCall = useBt)
-            if (follow == null || !follow.hasSpeech) {
-                Log.i(TAG, "在呢请讲后未检测到真实人声，本地直接退回待命，不上传云端")
-                return
+        try {
+            uploads.execute {
+                try {
+                    val resp = uploadAudioTurn(captured.wavBytes, if (useBt) "wakeword-bose" else "wakeword-phone")
+                    if (!running.get()) return@execute
+                    if (resp == null) {
+                        announcer?.speakDirect("没收到回执，请先查看对话确认是否已执行。")
+                        return@execute
+                    }
+                    if (!resp.optBoolean("ok", false)) {
+                        announcer?.speakDirect("语音请求失败，" + resp.optString("error", "服务端未返回原因").take(50))
+                        return@execute
+                    }
+                    val action = resp.optString("action")
+                    val spoken = resp.optString("spokenText").trim()
+                    // 新一轮已开始就不再播放过期的“在呢”，但任务结果不可丢。
+                    if (action == "wake_ack" && turn != turnNumber.get()) return@execute
+                    if (spoken.isNotEmpty()) {
+                        announcer?.speakDirect(spoken, resp.optDouble("speechRate", 1.25)) {
+                            if (allowFollow && action == "wake_ack" && turn == turnNumber.get() &&
+                                running.get() && !pausedForUi.get() && !reloadRequested.get()) followUp.set(turn)
+                        }
+                    }
+                } finally {
+                    pendingAudio.release()
+                }
             }
-            val resp2 = uploadAudioTurn(follow.wavBytes, if (useBt) "wakeword-bose" else "wakeword-phone")
-            val spoken2 = resp2?.optString("spokenText", "")?.trim().orEmpty()
-            if (spoken2.isNotEmpty()) {
-                speakBlocking(spoken2, resp2?.optDouble("speechRate", 1.25) ?: 1.25)
-            }
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            pendingAudio.release()
+            Log.w(TAG, "唤醒服务已停止，本次请求未发送")
         }
     }
 
@@ -538,16 +559,6 @@ class WakeWordService : Service() {
         )
     }
 
-    private fun speakBlocking(text: String, rate: Double) {
-        val latch = CountDownLatch(1)
-        announcer?.speakDirect(text, rate) { latch.countDown() } ?: latch.countDown()
-        try {
-            latch.await(25, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-        }
-        sleepSafely(320L)
-    }
-
     private fun playCue(isStart: Boolean, viaVoiceCall: Boolean) {
         try {
             val stream = if (viaVoiceCall) AudioManager.STREAM_VOICE_CALL else AudioManager.STREAM_MUSIC
@@ -590,10 +601,10 @@ class WakeWordService : Service() {
         if (hubUrl.isEmpty()) return null
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL("${hubUrl}hub/api/voice/audio-turn?source=$source&ackWaitMs=25000").openConnection() as HttpURLConnection).apply {
+            conn = (URL("${hubUrl}hub/api/voice/audio-turn?source=$source&ackWaitMs=5000").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
-                readTimeout = 35000
+                readTimeout = 75000
                 doOutput = true
                 setRequestProperty("Content-Type", "audio/wav")
                 val pw = readAutoPassword()
@@ -611,7 +622,8 @@ class WakeWordService : Service() {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-            if (body.isNotBlank()) JSONObject(body) else null
+            if (code !in 200..299) JSONObject().put("ok", false).put("error", "服务返回 HTTP $code")
+            else if (body.isNotBlank()) JSONObject(body) else null
         } catch (e: Exception) {
             Log.w(TAG, "常驻唤醒上传语音指令失败: ${e.message}")
             null

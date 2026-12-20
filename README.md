@@ -53,6 +53,8 @@ If you use AI coding agents (**Antigravity CLI**, **OpenCode**, **Claude Code / 
 
 ---
 
+[自迭代检查、语音资源与三端发布](deploy/自迭代发布.md)
+
 ## Architecture
 
 ```mermaid

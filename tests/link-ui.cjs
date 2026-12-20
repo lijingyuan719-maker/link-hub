@@ -1146,7 +1146,7 @@ test("当前浏览器不等于本机，只有节点签名匹配才隐藏本机",
   });
   t.after(() => p.close());
   await select(p, "s1");
-  assert.equal(await p.innerText("#rdp-target-label"), "远控 Win");
+  assert.equal(await p.innerText("#rdp-target-label"), "远控 Windows");
   assert.equal(
     await p.evaluate(() => MeshPilotBridge.getLocalClientNodeId()),
     null,
@@ -1760,16 +1760,17 @@ test("KaTeX 数学公式支持行内与块级渲染且不误伤货币和代码",
 
   const mathHandler = async (r, key) => {
     if (key.endsWith("/messages")) {
-      return r.fulfill({
+      await r.fulfill({
         json: {
           session: sessions[0],
           messages: [
             { role: "user", id: "u1", text: "算一下并发与内存公式", createdAt: Date.now() - 1000 },
-            { role: "assistant", id: "a1", text: sampleMd, createdAt: Date.now() },
+            { role: "assistant", id: "a1", parts: [{type:"text",text:sampleMd}], createdAt: Date.now() },
           ],
           total: 2,
         },
       });
+      return true;
     }
     return false;
   };
@@ -1780,7 +1781,7 @@ test("KaTeX 数学公式支持行内与块级渲染且不误伤货币和代码",
   await p.waitForSelector(".md-math-block .katex-display");
 
   const info = await p.evaluate(() => {
-    const body = document.querySelector(".msg.assistant .md-body");
+    const body = document.querySelector(".md-body:has(.md-math-block)");
     const blocks = body.querySelectorAll(".md-math-block .katex-display").length;
     const inlines = body.querySelectorAll(".md-math-inline .katex").length;
     const codes = Array.from(body.querySelectorAll("code")).map((el) => el.textContent);
@@ -1819,16 +1820,17 @@ test("手机端表格顶栏不遮挡正文且支持全屏一览、横屏、纯�
 
   const tableHandler = async (r, key) => {
     if (key.endsWith("/messages")) {
-      return r.fulfill({
+      await r.fulfill({
         json: {
           session: sessions[0],
           messages: [
             { role: "user", id: "u1", text: "对比表格", createdAt: Date.now() - 1000 },
-            { role: "assistant", id: "a1", text: sampleMd, createdAt: Date.now() },
+            { role: "assistant", id: "a1", parts: [{type:"text",text:sampleMd}], createdAt: Date.now() },
           ],
           total: 2,
         },
       });
+      return true;
     }
     return false;
   };
@@ -1851,6 +1853,10 @@ test("手机端表格顶栏不遮挡正文且支持全屏一览、横屏、纯�
   // 2. 点击全屏一览打开铺满视口的表格灯箱
   await p.click(".md-table-bar .view-table-btn");
   await p.waitForSelector("#table-lightbox:not(.hidden)");
+  await p.waitForFunction(() => {
+    const box = document.querySelector("#table-lb-sheet").getBoundingClientRect();
+    return box.width > 0 && box.left >= -1 && box.right <= window.innerWidth + 1;
+  });
   const fitRect = await p.evaluate(() => {
     const sheet = document.querySelector("#table-lb-sheet").getBoundingClientRect();
     return {
@@ -1867,7 +1873,7 @@ test("手机端表格顶栏不遮挡正文且支持全屏一览、横屏、纯�
 
   // 3. 横屏旋转 90° 后仍完整落入屏幕且按钮切换为“竖屏”
   await p.click("#table-lb-rotate");
-  await p.waitForTimeout(80);
+  await p.waitForSelector('#table-lb-sheet[style*="rotate(90deg)"]');
   const rotState = await p.evaluate(() => ({
     label: document.getElementById("table-lb-rotate").textContent,
     transform: document.getElementById("table-lb-sheet").style.transform,
@@ -1877,10 +1883,10 @@ test("手机端表格顶栏不遮挡正文且支持全屏一览、横屏、纯�
 
   // 4. 纯净模式隐藏顶栏，轻点屏幕恢复顶栏
   await p.click("#table-lb-clean");
-  await p.waitForTimeout(80);
+  await p.waitForSelector("#table-lightbox.is-clean");
   assert(await p.evaluate(() => document.getElementById("table-lightbox").classList.contains("is-clean")));
   await p.click("#table-lb-stage");
-  await p.waitForTimeout(80);
+  await p.waitForSelector("#table-lightbox:not(.is-clean)");
   assert(!(await p.evaluate(() => document.getElementById("table-lightbox").classList.contains("is-clean"))));
 
   // 5. 支持系统返回手势一键关闭返回对话

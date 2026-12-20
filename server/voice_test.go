@@ -39,7 +39,37 @@ func (e *voiceMockEngine) run(ctx context.Context, t *cliTurn) cliResult {
 	}
 }
 
-func (e *voiceMockEngine) title(context.Context, string, *ModelRef) (string, error) { return "语音测试", nil }
+func TestVoiceCancelIsScoped(t *testing.T) {
+	tr := defaultVoiceConfig().Triggers
+	for _, text := range []string{"取消明天的会议", "取消订单", "停掉定时下载", "算了我换个话题"} {
+		if action, body := classifyVoiceIntent(text, "", tr); action != "auto" || body != text {
+			t.Fatalf("业务请求被拦截: %s %s", action, body)
+		}
+	}
+	one := HubActiveTask{TaskID: "main", Label: "编译客户端", AssistantMessageID: "a1"}
+	two := HubActiveTask{TaskID: "bg_2", Label: "编译客户端", AssistantMessageID: "a2"}
+	for _, q := range []string{"", "编译客户端", "另一个任务", "明天的会议"} {
+		if _, ok := voiceCancelTarget([]HubActiveTask{one, two}, q); ok {
+			t.Fatalf("错误命中: %q", q)
+		}
+	}
+	if _, ok := voiceCancelTarget([]HubActiveTask{one}, "明天的会议"); ok {
+		t.Fatal("误取消编译")
+	}
+	if m, ok := voiceCancelTarget([]HubActiveTask{one}, "当前任务"); !ok || m.TaskID != "main" {
+		t.Fatal("无法明确取消")
+	}
+	h := testHub(t, t.TempDir(), recordEngine(), recordEngine())
+	h.mainTurnMeta["s"] = &one
+	h.cancels["s"] = func() { t.Fatal("误取消新一轮") }
+	if h.cancelTaskIfCurrent("s", "main", "old") == nil {
+		t.Fatal("旧请求伪装成功")
+	}
+}
+
+func (e *voiceMockEngine) title(context.Context, string, *ModelRef) (string, error) {
+	return "语音测试", nil
+}
 func (e *voiceMockEngine) ListModels(context.Context) ([]HubModel, error) {
 	return []HubModel{{ProviderID: "agy", ID: "gemini-4-neon-xhigh", Name: "Neon"}}, nil
 }
@@ -500,7 +530,7 @@ func TestVoiceprint_AntiDriftAdaptiveAndNoSpeechGate(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok": true, "durationSec": 1.6, "speechDurationSec": 1.6, "rms": 0.08, "speakerDim": 8,
 				"speakerModel": "3dspeaker_eres2netv2_zh_16k",
-				"embedding": []float32{0.96, 0.28, 0, 0, 0, 0, 0, 0}, "text": "你好小灵", "elapsedMs": 50,
+				"embedding":    []float32{0.96, 0.28, 0, 0, 0, 0, 0, 0}, "text": "你好小灵", "elapsedMs": 50,
 			})
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "tooQuiet": true, "noSpeech": true})

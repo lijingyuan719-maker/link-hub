@@ -445,7 +445,7 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 			if m.staleRDPTimeouts == nil {
 				m.staleRDPTimeouts = make(map[string]int)
 			}
-			if rdpTimedOut {
+			if rdpTimedOut && ctx.Err() == nil {
 				m.staleRDPTimeouts[cfg.ID]++
 				if m.staleRDPTimeouts[cfg.ID] >= 2 {
 					evictRDP = true
@@ -472,7 +472,7 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 		st.Online = false
 		if isProbeTimeout(err) {
 			mcpTimedOut = true
-			st.StatusText = "离线（隧道无响应，正在释放旧连接）"
+			st.StatusText = "离线（工具隧道无响应）"
 		} else {
 			st.StatusText = "离线（隧道未连接）"
 		}
@@ -509,7 +509,10 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 		if m.staleRDPTimeouts == nil {
 			m.staleRDPTimeouts = make(map[string]int)
 		}
-		if mcpTimedOut {
+		// 同一条 SSH 同时承载工具和远控；单边超时不能证明整条连接已失效。
+		shared := cfg.SupportsRDP && cfg.RDPURL != ""
+		stale := ctx.Err() == nil && mcpTimedOut && (!shared || rdpTimedOut)
+		if stale {
 			m.staleTimeouts[cfg.ID]++
 			if m.staleTimeouts[cfg.ID] >= 2 {
 				evictMCP = true
@@ -518,7 +521,7 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 		} else {
 			m.staleTimeouts[cfg.ID] = 0
 		}
-		if rdpTimedOut {
+		if stale && rdpTimedOut {
 			m.staleRDPTimeouts[cfg.ID]++
 			if m.staleRDPTimeouts[cfg.ID] >= 2 {
 				evictRDP = true
@@ -562,6 +565,13 @@ func (m *NodeManager) RecoverNode(ctx context.Context, nodeID string) (*NodeReco
 	out := &NodeRecoverResult{
 		Node:   st,
 		Online: st.Online,
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg.HasLocalMCP && cfg.SupportsRDP && cfg.RDPURL != "" && (st.Online != st.RDPOnline || mcpTimedOut != rdpTimedOut) {
+		out.Reason = "partial_online"
+		return out, nil
 	}
 	if st.Online && !rdpTimedOut {
 		out.Reason = "already_online"

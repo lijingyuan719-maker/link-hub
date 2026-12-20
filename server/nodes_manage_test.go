@@ -124,6 +124,43 @@ func TestNodeManagerDynamicCRUDAndAgyMCPSync(t *testing.T) {
 	}
 }
 
+func TestDesktopSetupRoundTrip(t *testing.T) {
+	nm := NewNodeManager("mac-test", "win-test", filepath.Join(t.TempDir(), "fav.json"))
+	for _, osName := range []string{"windows", "macos"} {
+		for _, useMCP := range []bool{true, false} {
+			cfg := NodeConfig{ID: "desk-2", Name: "第二台", OS: osName, Token: "test-token", HasLocalMCP: useMCP, SupportsRDP: true, MCPPort: 18103, RDPPort: 18203}
+			b := nm.BuildSetupBundle(cfg)
+			var node struct {
+				McpConfig, SshKey string
+				SshForwards       []string
+			}
+			var proxy struct {
+				McpProxy struct {
+					Options             struct{ AuthTokens []string }
+					Addr, BaseURL, Type string
+				}
+				McpServers map[string]any
+			}
+			if err := json.Unmarshal([]byte(b.NodeJSON), &node); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(b.MCPProxyJSON), &proxy); err != nil {
+				t.Fatal(err)
+			}
+			tokens := proxy.McpProxy.Options.AuthTokens
+			if node.McpConfig == "" || node.SshKey == "" || len(tokens) != 1 || tokens[0] != cfg.Token {
+				t.Fatalf("%s 身份字段与客户端不一致", osName)
+			}
+			if useMCP != (len(proxy.McpServers) > 0) || proxy.McpProxy.BaseURL != "http://"+proxy.McpProxy.Addr || proxy.McpProxy.Type != "streamable-http" {
+				t.Fatal("代理配置与开关不一致")
+			}
+			if useMCP && (len(node.SshForwards) != 2 || !strings.HasSuffix(node.SshForwards[0], proxy.McpProxy.Addr)) {
+				t.Fatal("代理地址和隧道不符")
+			}
+		}
+	}
+}
+
 func TestPromptRosterAndPureRDPNodeProbe(t *testing.T) {
 	rdpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_health" {

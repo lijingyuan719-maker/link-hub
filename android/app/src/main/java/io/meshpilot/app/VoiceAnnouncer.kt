@@ -53,7 +53,22 @@ class VoiceAnnouncer(context: Context) {
     }
 
     @Volatile
-    private var activePlayer: MediaPlayer? = null
+    private var interruptPlayer: (() -> Unit)? = null
+    private val playbackEpoch = AtomicInteger(0)
+
+    // 麦克风线程只发出停止信号，播放器仍由原播放线程释放。
+    fun interruptPlayback() {
+        playbackEpoch.incrementAndGet()
+        interruptPlayer?.invoke()
+        synchronized(lock) {
+            if (tts?.isSpeaking == true) {
+                tts?.stop()
+                utteranceCallbacks.clear()
+                activeUtterances.set(0)
+                abandonAudioFocus()
+            }
+        }
+    }
     @Volatile
     private var tts: TextToSpeech? = null
     @Volatile
@@ -134,13 +149,16 @@ class VoiceAnnouncer(context: Context) {
     }
 
     private fun enqueueSpeech(item: QueuedSpeech) {
+        val epoch = playbackEpoch.get()
         try {
             playbackExecutor.execute {
                 if (released.get()) {
                     safeInvoke(item.onDone)
                     return@execute
                 }
-                val playedNeural = tryPlayNeuralTtsBlocking(item)
+                if (epoch != playbackEpoch.get()) return@execute
+                val playedNeural = tryPlayNeuralTtsBlocking(item, epoch)
+                if (epoch != playbackEpoch.get() || released.get()) return@execute
                 if (playedNeural) {
                     safeInvoke(item.onDone)
                 } else {
@@ -177,7 +195,7 @@ class VoiceAnnouncer(context: Context) {
     }
 
     // 优先请求云端 24kHz 真人神经语音 MP3 并经由 A2DP 立体声轻压音乐播报
-    private fun tryPlayNeuralTtsBlocking(item: QueuedSpeech): Boolean {
+    private fun tryPlayNeuralTtsBlocking(item: QueuedSpeech, epoch: Int): Boolean {
         val hubUrl = readHubUrl()
         if (hubUrl.isEmpty()) return false
         var conn: HttpURLConnection? = null
@@ -212,7 +230,7 @@ class VoiceAnnouncer(context: Context) {
             tmpFile = File.createTempFile("link_tts_", ".mp3", appContext.cacheDir)
             FileOutputStream(tmpFile).use { it.write(mp3Bytes) }
 
-            playMp3FileBlocking(tmpFile)
+            playMp3FileBlocking(tmpFile, epoch)
         } catch (e: Exception) {
             Log.w(TAG, "云端神经语音播放失败，回退本地 TTS: ${e.message}")
             false
@@ -225,7 +243,7 @@ class VoiceAnnouncer(context: Context) {
         }
     }
 
-    private fun playMp3FileBlocking(file: File): Boolean {
+    private fun playMp3FileBlocking(file: File, epoch: Int): Boolean {
         if (released.get()) return false
         val latch = CountDownLatch(1)
         val okFlag = AtomicBoolean(false)
@@ -248,16 +266,17 @@ class VoiceAnnouncer(context: Context) {
                     true
                 }
                 prepare()
-                start()
             }
-            activePlayer = mp
+            interruptPlayer = { latch.countDown() }
+            if (epoch != playbackEpoch.get() || released.get()) return true
+            mp.start()
             latch.await(25, TimeUnit.SECONDS)
             return okFlag.get()
         } catch (e: Exception) {
             Log.w(TAG, "MediaPlayer 播放异常: ${e.message}")
             return false
         } finally {
-            activePlayer = null
+            interruptPlayer = null
             try {
                 mp?.stop()
             } catch (_: Exception) {
@@ -472,12 +491,7 @@ class VoiceAnnouncer(context: Context) {
 
     fun shutdown() {
         if (!released.compareAndSet(false, true)) return
-        try {
-            activePlayer?.stop()
-            activePlayer?.release()
-        } catch (_: Exception) {
-        }
-        activePlayer = null
+        interruptPlayback()
         synchronized(lock) {
             pendingLocalQueue.clear()
             utteranceCallbacks.clear()

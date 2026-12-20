@@ -22,6 +22,11 @@ android/app/src/main/assets/vad/*.onnx
 *.jks
 *.keystore
 
+# 语音运行时缓存与独立模型包
+voice-engine/models/
+voice-engine/.venv/
+voice-engine/__pycache__/
+
 # Windows .NET local cache
 windows/bin/
 windows/obj/

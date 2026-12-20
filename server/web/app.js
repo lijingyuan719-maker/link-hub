@@ -1906,13 +1906,18 @@
         if (res && res.node) {
           applySingleNodeStatus(res.node);
         }
+        if (res?.reason === "partial_online") {
+          if (manual) showToast(res.node?.rdpOnline ? "远控可用，工具通道暂未恢复" : res.online ? "工具可用，远控暂未恢复" : "两个通道状态不一致，暂不重置连接", "info");
+          scheduleFastNodePoll(nodeId, 12000);
+          return res;
+        }
         if (res && res.online) {
           if (manual) showToast(`${res.node?.name || nodeId} 已恢复在线`, "success");
           return res;
         }
-        // 仅在云端实测节点离线（且已完成僵死隧道释放）时才通知本机桌面端重连 SSH 隧道，
-        // 避免短暂抖动无谓反复抖隧道或与云端释放端口竞态。
-        if (isNativeLocalClientNode(nodeId)) {
+        // 已释放的隧道交由桌面端守护进程重连，避免再次断开刚恢复的连接。
+        const reconnectLocal = res?.reason === "tunnel_not_connected" && !res?.node?.rdpOnline && isNativeLocalClientNode(nodeId);
+        if (reconnectLocal) {
           notifyDesktopReconnectNode();
         }
         if (waitAfterEvictMs > 0) {
@@ -1927,7 +1932,7 @@
         if (manual) {
           if (res && res.evicted) {
             showToast("已释放旧的僵死隧道，正在等待新隧道自动重连…", "info");
-          } else if (nodeId === LOCAL_CLIENT_NODE_ID) {
+          } else if (reconnectLocal) {
             showToast("已通知本机桌面端仅重连 SSH 隧道（不中断 Chrome），请稍候…", "info");
           } else {
             showToast(`${res?.node?.name || nodeId} 隧道仍未连接（${res?.node?.statusText || "离线"}）`, "error");
@@ -1935,9 +1940,6 @@
         }
         return res;
       } catch (err) {
-        if (isNativeLocalClientNode(nodeId)) {
-          notifyDesktopReconnectNode();
-        }
         if (manual) showToast(err.message || "触发节点重连失败", "error");
         return null;
       } finally {
@@ -5833,7 +5835,9 @@
     if (tableLightboxState.actualSize) tableLightboxState.rotated = false;
     requestAnimationFrame(layoutTableLightbox);
   });
-  $("table-lb-clean").addEventListener("click", () => {
+  $("table-lb-clean").addEventListener("click", (e) => {
+    // 开启纯净模式的点击不应再被外层识别为恢复工具栏。
+    e.stopPropagation();
     tableLightboxState.clean = !tableLightboxState.clean;
     const hint = $("table-lb-clean-hint");
     clearTimeout(tableLightboxState.hintTimer);

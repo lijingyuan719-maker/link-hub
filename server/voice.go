@@ -115,7 +115,7 @@ type VoiceTurnResponse struct {
 type voiceAckWaiter struct {
 	sessionID      string
 	taskID         string // "main" | "bg_..."
-	assistantMsgID string // 为空表示捕获该 session 下即将启动的下一轮 main
+	assistantMsgID string // 绑定唯一消息，不能从会话或任务名猜测归属
 	hasNativeAudio bool   // true 表示本轮启用了原声音频直听，首个 read_file 尚未到达参数时也不得误触默认提示语
 	once           sync.Once
 	ch             chan voiceWaitResult
@@ -146,7 +146,7 @@ type VoiceHub struct {
 	seq           int64
 	announcements []VoiceAnnouncement
 	tasks         []*VoiceTaskRecord
-	trackedTurns  map[string]*VoiceTaskRecord // key: assistantMsgID 或 sessionID+"|"+taskID
+	trackedTurns  map[string]*VoiceTaskRecord // key: assistantMsgID
 	spokenDirect  map[string]bool             // 已在同步响应里完整播报过、无需重复推 voice.announcement 的 assistantMsgID
 	waiters       []*voiceAckWaiter
 	vpPath        string
@@ -366,7 +366,12 @@ func classifyVoiceIntent(rawText, explicitTrigger string, triggers VoiceTriggerC
 		return "replay", rest
 	}
 	if ok, rest := matchGroup(triggers.Cancel); ok {
-		return "cancel", rest
+		// “取消会议/预订”等业务要求不是停止 Link 的指令，保留完整原声交给主模型。
+		target := strings.Trim(rest, " ，。！？!?")
+		if target == "" || strings.HasSuffix(target, "任务") || strings.HasSuffix(target, "那个") && strings.Contains(trimmed, "刚才") {
+			return "cancel", target
+		}
+		return "auto", text
 	}
 	if ok, rest := matchGroup(triggers.Todo); ok {
 		return "todo", firstNonEmptyString(rest, trimmed)
@@ -496,16 +501,12 @@ func (v *VoiceHub) HandleTurn(ctx context.Context, req VoiceTurnRequest) (VoiceT
 	}
 	brainPrompt := buildVoiceBrainPrompt(rawText, intent, audioFile, cfg.MaxAckChars, cfg.MaxDoneChars)
 
-	// 1. 显式「补充」触发词：优先定位匹配的运行中后台任务重派，否则对主线直接 Auto-Steer 插话
+	// 补充不靠字面重合度取消、重建后台任务。主线忙时也保留现有工作和关联信息，由同一模型判断语义。
 	if intent == "append" {
-		if matched := v.findTaskForAppend(sess.ID, body); matched != nil && matched.TaskID != "main" {
-			return v.handleAppendBackgroundTask(ctx, astID, sess.ID, matched, displayUser, rawText, body, audioFile, targetNode, cfg, waitMs)
+		brainPrompt += "\n用户补充不等于取消。结合上下文和运行任务识别目标；多项可能时先问清，不得盲目停止或重做已有工作。"
+		if !mainBusy {
+			return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "append", cfg, waitMs)
 		}
-		if mainBusy {
-			return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "append", true, cfg, waitMs)
-		}
-		// 主线空闲且最近无特定后台任务：带着补充语境直接走主线续聊
-		return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "append", false, cfg, waitMs)
 	}
 
 	// 2. 显式「另外/同时」并行触发词，或主线正忙时来了新杂活：用同一个满血模型开独立并行后台任务，绝不打断原任务
@@ -514,7 +515,7 @@ func (v *VoiceHub) HandleTurn(ctx context.Context, req VoiceTurnRequest) (VoiceT
 	}
 
 	// 3. 主线空闲的常规语音对话/杂活：直接走主线（拥有完整连贯对话上下文与长期记忆）
-	return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "auto", false, cfg, waitMs)
+	return v.runMainTurnAndWaitAck(ctx, astID, sess.ID, displayUser, brainPrompt, rawText, audioFile, "auto", cfg, waitMs)
 }
 
 func (v *VoiceHub) isSessionMainBusy(sessionID string) bool {
@@ -667,8 +668,15 @@ func (v *VoiceHub) handleCancel(ctx context.Context, astID, sessionID, rawText, 
 		}, nil
 	}
 
-	target := pickBestMatchingActiveTask(active, body)
-	if err := v.hub.CancelTask(ctx, sessionID, target.TaskID); err != nil {
+	target, ok := voiceCancelTarget(active, body)
+	if !ok {
+		spoken := "没有唯一匹配的任务，没停任何工作。请说要停止的任务名。"
+		if _, _, err := v.hub.RecordVoiceExchange(sessionID, "🎙️ "+rawText, spoken, "voice-cancel", "确认目标"); err != nil {
+			return VoiceTurnResponse{}, err
+		}
+		return VoiceTurnResponse{OK: true, Action: "clarify", Done: true, SpokenText: spoken, SpeechRate: cfg.SpeechRate, AssistantID: astID, SessionID: sessionID, ActiveCount: len(active), LatestSeq: v.latestSeq()}, nil
+	}
+	if err := v.hub.cancelTaskIfCurrent(sessionID, target.TaskID, target.AssistantMessageID); err != nil {
 		return VoiceTurnResponse{}, err
 	}
 	lbl := strings.TrimSpace(strings.TrimPrefix(target.Label, "🎙️ "))
@@ -692,72 +700,43 @@ func (v *VoiceHub) handleCancel(ctx context.Context, astID, sessionID, rawText, 
 	}, nil
 }
 
-func (v *VoiceHub) handleAppendBackgroundTask(
-	ctx context.Context,
-	astID, sessionID string,
-	prev *VoiceTaskRecord,
-	displayUser, rawText, supplement, audioFile, targetNode string,
-	cfg VoiceConfig,
-	waitMs int,
-) (VoiceTurnResponse, error) {
-	if prev.Status == "running" {
-		_ = v.hub.CancelTask(ctx, sessionID, prev.TaskID)
+// 只有无歧义的单任务控制词、任务标识或完整名称才可停任务。
+func voiceCancelTarget(active []HubActiveTask, query string) (HubActiveTask, bool) {
+	q := strings.TrimSpace(strings.Trim(query, " ，。！？!?"))
+	switch q {
+	case "", "任务", "的任务", "当前任务", "当前的任务", "这个任务", "刚才的任务", "正在运行的任务":
+		if len(active) == 1 {
+			return active[0], true
+		}
+		return HubActiveTask{}, false
 	}
-	combinedPrompt := fmt.Sprintf(
-		"[语音补充原任务「%s」]\n原任务要求：%s\n用户最新语音补充：%s\n\n%s",
-		prev.Label,
-		prev.Prompt,
-		supplement,
-		buildVoiceBrainPrompt(rawText, "append", audioFile, cfg.MaxAckChars, cfg.MaxDoneChars),
-	)
-	node := firstNonEmptyString(targetNode, prev.NodeID)
-	return v.runBackgroundTurnAndWaitAck(ctx, astID, sessionID, displayUser, combinedPrompt, prev.Label+"·补充", audioFile, node, cfg, waitMs)
+	name := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(q, "那个"), "任务"))
+	var result HubActiveTask
+	n := 0
+	for _, item := range active {
+		label := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(item.Label, "🎙️ ")), "（原声直听）")
+		if q == item.TaskID || label != "" && (strings.EqualFold(label, q) || strings.EqualFold(label, name)) {
+			result = item
+			n++
+		}
+	}
+	return result, n == 1
 }
 
 func (v *VoiceHub) runMainTurnAndWaitAck(
 	ctx context.Context,
 	astID, sessionID, displayUser, brainPrompt, rawText, audioFile, actionHint string,
-	isSteer bool,
 	cfg VoiceConfig,
 	waitMs int,
 ) (VoiceTurnResponse, error) {
-	waiter := &voiceAckWaiter{
-		sessionID:      sessionID,
-		taskID:         "main",
-		hasNativeAudio: audioFile != "",
-		ch:             make(chan voiceWaitResult, 1),
-	}
-	// 先注册 waiter 再启动 turn，彻底避免极快 mock/模型在注册前就完成导致的竞态
-	v.addWaiter(waiter)
-	defer v.removeWaiter(waiter)
-
-	receipt, err := v.hub.startTurn(ctx, sessionID, turnRequest{
-		text:         brainPrompt,
-		displayText:  displayUser,
-		dispatchMode: "auto",
-	})
+	taskLabel := buildPromptPreview(firstNonEmptyString(rawText, "原声语音指令"), nil, 18)
+	waiter, rec, bind := v.voiceBinding(astID, sessionID, taskLabel, rawText, audioFile, "")
+	// 在判断空闲到启动之间若有别的请求先占用主线，不得自动取消它。
+	receipt, err := v.hub.startTurn(ctx, sessionID, turnRequest{text: brainPrompt, displayText: displayUser, onStart: bind})
 	if err != nil {
 		return VoiceTurnResponse{}, err
 	}
-
-	taskLabel := buildPromptPreview(firstNonEmptyString(rawText, "原声语音指令"), nil, 18)
-	v.mu.Lock()
-	if !isSteer && receipt.assistantMessageID != "" {
-		waiter.assistantMsgID = receipt.assistantMessageID
-	}
-	rec := &VoiceTaskRecord{
-		TaskID:         "main",
-		AssistantMsgID: receipt.assistantMessageID,
-		SessionID:      sessionID,
-		AssistantID:    astID,
-		Label:          taskLabel,
-		Prompt:         rawText,
-		AudioFilePath:  audioFile,
-		Status:         "running",
-		CreatedAt:      time.Now().UnixMilli(),
-	}
-	v.registerTaskLocked(rec)
-	v.mu.Unlock()
+	defer v.removeWaiter(waiter)
 
 	res, timedOut := v.awaitAckOrDone(ctx, waiter, time.Duration(waitMs)*time.Millisecond)
 	if res.err != nil {
@@ -808,41 +787,16 @@ func (v *VoiceHub) runBackgroundTurnAndWaitAck(
 ) (VoiceTurnResponse, error) {
 	taskLabel := buildPromptPreview(firstNonEmptyString(rawText, "原声语音指令"), nil, 18)
 	// 先把用户说的语音指令实时同步到主对话气泡（与主线并行互不打断）
-	_, _, _ = v.hub.RecordVoiceExchange(sessionID, displayUser, "", "", "")
-
-	waiter := &voiceAckWaiter{
-		sessionID:      sessionID,
-		hasNativeAudio: audioFile != "",
-		ch:             make(chan voiceWaitResult, 1),
-	}
-	v.addWaiter(waiter)
-	defer v.removeWaiter(waiter)
-
-	meta, _, err := v.hub.DispatchBackgroundTask(ctx, sessionID, taskLabel, brainPrompt, targetNode, "", nil)
-	if err != nil {
+	if _, _, err := v.hub.RecordVoiceExchange(sessionID, displayUser, "", "", ""); err != nil {
 		return VoiceTurnResponse{}, err
 	}
 
-	v.mu.Lock()
-	waiter.taskID = meta.TaskID
-	waiter.assistantMsgID = meta.AssistantMessageID
-	rec := &VoiceTaskRecord{
-		TaskID:         meta.TaskID,
-		AssistantMsgID: meta.AssistantMessageID,
-		SessionID:      sessionID,
-		AssistantID:    astID,
-		Label:          meta.Label,
-		Prompt:         rawText,
-		AudioFilePath:  audioFile,
-		NodeID:         targetNode,
-		Status:         "running",
-		CreatedAt:      time.Now().UnixMilli(),
+	waiter, rec, bind := v.voiceBinding(astID, sessionID, taskLabel, rawText, audioFile, targetNode)
+	meta, _, err := v.hub.dispatchBackgroundTask(ctx, sessionID, taskLabel, brainPrompt, targetNode, "", nil, bind)
+	if err != nil {
+		return VoiceTurnResponse{}, err
 	}
-	v.registerTaskLocked(rec)
-	v.mu.Unlock()
-
-	// 若在锁外期间已有进度/完成事件提前到达，立刻检查一次避免漏收
-	v.tryFlushActiveSnapshot(sessionID, meta.TaskID, meta.AssistantMessageID)
+	defer v.removeWaiter(waiter)
 
 	res, timedOut := v.awaitAckOrDone(ctx, waiter, time.Duration(waitMs)*time.Millisecond)
 	if res.err != nil {
@@ -881,15 +835,17 @@ func (v *VoiceHub) runBackgroundTurnAndWaitAck(
 	}, nil
 }
 
-func (v *VoiceHub) tryFlushActiveSnapshot(sessionID, taskID, assistantMsgID string) {
-	v.hub.mu.Lock()
-	var parts []HubPart
-	if st := v.hub.subTurns[sessionID][taskID]; st != nil && st.msg != nil && st.msg.ID == assistantMsgID {
-		parts = append([]HubPart(nil), st.msg.Parts...)
-	}
-	v.hub.mu.Unlock()
-	if len(parts) > 0 {
-		v.OnVoiceTurnProgress(sessionID, taskID, assistantMsgID, parts)
+// 先拿到本轮唯一消息 ID，再在引擎启动前一次性登记。并发指令不共享通配等待者。
+func (v *VoiceHub) voiceBinding(astID, sessionID, label, rawText, audioFile, nodeID string) (*voiceAckWaiter, *VoiceTaskRecord, func(HubActiveTask)) {
+	w := &voiceAckWaiter{sessionID: sessionID, hasNativeAudio: audioFile != "", ch: make(chan voiceWaitResult, 1)}
+	rec := &VoiceTaskRecord{SessionID: sessionID, AssistantID: astID, Label: label, Prompt: rawText, AudioFilePath: audioFile, NodeID: nodeID, Status: "running", CreatedAt: time.Now().UnixMilli()}
+	return w, rec, func(meta HubActiveTask) {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		w.taskID, w.assistantMsgID = meta.TaskID, meta.AssistantMessageID
+		rec.TaskID, rec.AssistantMsgID = meta.TaskID, meta.AssistantMessageID
+		v.registerTaskLocked(rec)
+		v.waiters = append(v.waiters, w)
 	}
 }
 
@@ -900,16 +856,19 @@ func (v *VoiceHub) awaitAckOrDone(ctx context.Context, w *voiceAckWaiter, timeou
 	case res := <-w.ch:
 		return res, false
 	case <-timer.C:
-		return voiceWaitResult{}, true
 	case <-ctx.Done():
-		return voiceWaitResult{err: ctx.Err()}, false
 	}
-}
-
-func (v *VoiceHub) addWaiter(w *voiceAckWaiter) {
-	v.mu.Lock()
-	v.waiters = append(v.waiters, w)
-	v.mu.Unlock()
+	// 超时与同步回执竞争同一个交付权；超时先到则后续完成事件必须改走异步播报。
+	w.once.Do(func() {})
+	select {
+	case res := <-w.ch:
+		return res, false
+	default:
+		if err := ctx.Err(); err != nil {
+			return voiceWaitResult{err: err}, false
+		}
+		return voiceWaitResult{}, true
+	}
 }
 
 func (v *VoiceHub) removeWaiter(w *voiceAckWaiter) {
@@ -944,72 +903,6 @@ func (v *VoiceHub) registerTaskLocked(rec *VoiceTaskRecord) {
 	if rec.AssistantMsgID != "" {
 		v.trackedTurns[rec.AssistantMsgID] = rec
 	}
-	v.trackedTurns[rec.SessionID+"|"+rec.TaskID] = rec
-}
-
-func (v *VoiceHub) findTaskForAppend(sessionID, query string) *VoiceTaskRecord {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	cutoff := time.Now().Add(-10 * time.Minute).UnixMilli()
-	var best *VoiceTaskRecord
-	bestScore := -1
-	q := strings.ToLower(strings.TrimSpace(query))
-	for i := len(v.tasks) - 1; i >= 0; i-- {
-		t := v.tasks[i]
-		if t.SessionID != sessionID {
-			continue
-		}
-		if t.Status != "running" && t.FinishedAt < cutoff {
-			continue
-		}
-		score := 0
-		if t.Status == "running" {
-			score += 5
-		}
-		if q != "" {
-			score += runeOverlapScore(q, strings.ToLower(t.Label+" "+t.Prompt))
-		}
-		if best == nil || score > bestScore {
-			best = t
-			bestScore = score
-		}
-	}
-	return best
-}
-
-func pickBestMatchingActiveTask(active []HubActiveTask, query string) HubActiveTask {
-	q := strings.ToLower(strings.TrimSpace(query))
-	best := active[len(active)-1]
-	if q == "" {
-		return best
-	}
-	bestScore := -1
-	for _, t := range active {
-		s := runeOverlapScore(q, strings.ToLower(t.Label))
-		if s > bestScore {
-			bestScore = s
-			best = t
-		}
-	}
-	return best
-}
-
-func runeOverlapScore(a, b string) int {
-	if a == "" || b == "" {
-		return 0
-	}
-	seen := make(map[rune]bool)
-	score := 0
-	for _, r := range a {
-		if r <= 0x20 || strings.ContainsRune("，。！？、：；,.!?:;的了在是把给我再还就都也", r) || seen[r] {
-			continue
-		}
-		seen[r] = true
-		if strings.ContainsRune(b, r) {
-			score++
-		}
-	}
-	return score
 }
 
 // OnVoiceTurnProgress 在满血大脑流式吐字或开始调用首个工具时触发，第一时间把首句计划送回语音接口。
@@ -1021,11 +914,7 @@ func (v *VoiceHub) OnVoiceTurnProgress(sessionID, taskID, assistantMsgID string,
 		if w.sessionID != sessionID {
 			continue
 		}
-		if w.assistantMsgID != "" {
-			if w.assistantMsgID != assistantMsgID {
-				continue
-			}
-		} else if w.taskID != "" && w.taskID != taskID {
+		if w.assistantMsgID == "" || w.assistantMsgID != assistantMsgID || w.taskID != taskID {
 			continue
 		}
 		matched = append(matched, w)
@@ -1059,24 +948,19 @@ func (v *VoiceHub) OnVoiceTurnFinished(sessionID, assistantID, taskID, taskLabel
 		if w.sessionID != sessionID {
 			continue
 		}
-		if w.assistantMsgID != "" {
-			if w.assistantMsgID != assistantMsgID {
-				continue
-			}
-		} else if w.taskID != "" && w.taskID != taskID {
+		if w.assistantMsgID == "" || w.assistantMsgID != assistantMsgID || w.taskID != taskID {
 			continue
 		}
 		matchedWaiters = append(matchedWaiters, w)
 	}
 	tracked := v.trackedTurns[assistantMsgID]
-	if tracked == nil {
-		tracked = v.trackedTurns[sessionID+"|"+taskID]
-	}
+	delete(v.trackedTurns, assistantMsgID)
 	isVoiceAssistant := assistantID != "" && strings.EqualFold(assistantID, cfg.AssistantID)
 	v.mu.Unlock()
 
 	// 若是因为插话被主动优雅切换的旧轮次，不发错误也不误唤醒新轮次 waiter
 	if steered && errors.Is(err, context.Canceled) {
+		v.updateTaskFinalState(tracked, err, rawAnswer, "")
 		return
 	}
 

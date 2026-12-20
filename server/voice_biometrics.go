@@ -777,8 +777,8 @@ func (v *VoiceHub) VerifyVoiceprintAudio(ctx context.Context, audioBytes []byte,
 	res := v.EvaluateVoiceprintWithModel(analyzed.Embedding, analyzed.SpeakerModel)
 	res.Transcript = analyzed.Text
 	res.ElapsedMs = analyzed.ElapsedMs
-	log.Printf("语音声纹自测: verified=%v mismatch=%v score=%.3f anchor=%.3f centroid=%.3f best=%.3f threshold=%.2f dur=%.2fs text=%q",
-		res.Verified, res.ModelMismatch, res.Score, res.AnchorScore, res.CentroidScore, res.BestSampleScore, res.Threshold, analyzed.DurationSec, analyzed.Text)
+	log.Printf("语音声纹自测: verified=%v mismatch=%v score=%.3f anchor=%.3f centroid=%.3f best=%.3f threshold=%.2f dur=%.2fs",
+		res.Verified, res.ModelMismatch, res.Score, res.AnchorScore, res.CentroidScore, res.BestSampleScore, res.Threshold, analyzed.DurationSec)
 
 	v.mu.Lock()
 	wakeWords := append([]string(nil), v.vp.WakeWords...)
@@ -833,8 +833,8 @@ func (v *VoiceHub) HandleAudioTurn(ctx context.Context, audioBytes []byte, conte
 	}
 
 	vpRes := v.EvaluateVoiceprintWithModel(analyzed.Embedding, analyzed.SpeakerModel)
-	log.Printf("语音指令声纹校验: verified=%v mismatch=%v score=%.3f anchor=%.3f centroid=%.3f best=%.3f threshold=%.2f speech=%.2fs text=%q",
-		vpRes.Verified, vpRes.ModelMismatch, vpRes.Score, vpRes.AnchorScore, vpRes.CentroidScore, vpRes.BestSampleScore, vpRes.Threshold, speechDur, analyzed.Text)
+	log.Printf("语音指令声纹校验: verified=%v mismatch=%v score=%.3f anchor=%.3f centroid=%.3f best=%.3f threshold=%.2f speech=%.2fs",
+		vpRes.Verified, vpRes.ModelMismatch, vpRes.Score, vpRes.AnchorScore, vpRes.CentroidScore, vpRes.BestSampleScore, vpRes.Threshold, speechDur)
 	if vpRes.Enabled && vpRes.ModelMismatch {
 		return map[string]any{
 			"ok":            true,

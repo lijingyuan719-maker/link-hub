@@ -812,18 +812,19 @@ func (m *NodeManager) BuildSetupBundle(cfg NodeConfig) *NodeSetupBundle {
 	}
 	if cfg.OS == "windows" {
 		nodeDoc["workingDir"] = "C:\\remote-agent-hub"
-		nodeDoc["mcpConfigPath"] = "C:\\remote-agent-hub\\mcp-proxy.json"
-		nodeDoc["sshKeyPath"] = "C:\\remote-agent-hub\\id_ed25519"
+		nodeDoc["mcpConfig"] = "C:\\remote-agent-hub\\mcp-proxy.json"
+		nodeDoc["sshKey"] = "C:\\remote-agent-hub\\id_ed25519"
 	} else if cfg.OS == "macos" {
 		nodeDoc["workingDir"] = "~/remote-agent-hub"
-		nodeDoc["mcpConfigPath"] = "~/remote-agent-hub/mcp-proxy.json"
-		nodeDoc["sshKeyPath"] = "~/.ssh/id_ed25519"
+		nodeDoc["mcpConfig"] = "~/remote-agent-hub/mcp-proxy.json"
+		nodeDoc["sshKey"] = "~/.ssh/id_ed25519"
 	}
 	if rawNode, err := json.MarshalIndent(nodeDoc, "", "  "); err == nil {
 		b.NodeJSON = string(rawNode)
 	}
 
-	if cfg.HasLocalMCP {
+	if cfg.HasLocalMCP || cfg.SupportsRDP {
+		// 纯远控设备同样从代理配置读取身份令牌，但不注册任何工具。
 		servers := map[string]any{
 			"desktop-commander": map[string]any{
 				"command": "npx",
@@ -845,12 +846,18 @@ func (m *NodeManager) BuildSetupBundle(cfg NodeConfig) *NodeSetupBundle {
 				"args":    []string{"-y", "@steipete/peekaboo@latest", "mcp"},
 			}
 		}
+		if !cfg.HasLocalMCP {
+			servers = map[string]any{}
+		}
+		addr := fmt.Sprintf("127.0.0.1:%d", localMCPPort)
 		proxyDoc := map[string]any{
 			"mcpProxy": map[string]any{
-				"addr": fmt.Sprintf("127.0.0.1:%d", localMCPPort),
-				"auth": map[string]any{
-					"type":  "bearer",
-					"token": cfg.Token,
+				"addr": addr, "baseURL": "http://" + addr,
+				"name": cfg.ID + "-local-node", "version": "1.0.0", "type": "streamable-http",
+				"startupGracePeriod": "20s",
+				"options": map[string]any{
+					"autoReconnect": true,
+					"authTokens":    []string{cfg.Token},
 				},
 			},
 			"mcpServers": servers,

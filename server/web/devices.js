@@ -292,7 +292,7 @@
         ${b.mcpProxyJson ? `
           <div class="dev-code-block">
             <div class="dev-code-head">
-              <span>3. 客户端 mcp-proxy.json（开启 AI 远控时配置）</span>
+              <span>3. 客户端 mcp-proxy.json（远程桌面也需要，保存到 node.json 的 mcpConfig 路径）</span>
               <button type="button" class="btn-ghost dev-copy-btn" data-copy-field="mcpProxyJson">复制 JSON</button>
             </div>
             <pre class="dev-code-pre">${esc(b.mcpProxyJson)}</pre>

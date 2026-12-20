@@ -959,7 +959,7 @@ class VoiceAssistActivity : Activity() {
         val endpoint = when (currentMode) {
             MODE_ENROLL -> "${hubUrl}hub/api/voice/voiceprint/enroll?phrase=$encPhrase&source=$encSource"
             MODE_VERIFY -> "${hubUrl}hub/api/voice/voiceprint/verify"
-            else -> "${hubUrl}hub/api/voice/audio-turn?source=$encSource&ackWaitMs=25000"
+            else -> "${hubUrl}hub/api/voice/audio-turn?source=$encSource&ackWaitMs=5000"
         }
 
         var conn: HttpURLConnection? = null
@@ -967,7 +967,7 @@ class VoiceAssistActivity : Activity() {
             conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
-                readTimeout = 35000
+                readTimeout = 75000
                 doOutput = true
                 setRequestProperty("Content-Type", "audio/wav")
                 applyAuth(this, hubUrl)
