@@ -17,6 +17,7 @@ link-input: 经已授权的 LinkRDP 本地反向隧道向 Mac / Windows 发送�
   link-input mac key enter                             # 按下单个功能键
   link-input mac clipboard --paste "多行中文消息"      # 写入剪贴板并自动 Cmd+V / Ctrl+V 粘贴
   link-input mac clipboard                             # 读取目标电脑当前剪贴板文本
+  link-input mac batch --steps '[{"action":"click","x":240,"y":567},{"action":"type","text":"你好","enter":true}]' --snap
 """
 
 import argparse
@@ -387,7 +388,326 @@ def build_parser() -> argparse.ArgumentParser:
     p_clip.add_argument("--paste", dest="paste_text", default=None, help="写入剪贴板并自动执行 Cmd+V / Ctrl+V")
 
     sub.add_parser("release", parents=[common], help="安全释放所有按下的鼠标键与修饰键")
+
+    p_batch = sub.add_parser("batch", parents=[common], help="单次按顺序执行多步键鼠/剪贴板/等待动作序列（遇错即停）")
+    p_batch.add_argument("--steps", default="", help="JSON 数组格式的动作序列；省略时从 stdin 读取")
+    p_batch.add_argument("--file", dest="steps_file", default="", help="从指定 JSON 文件读取动作序列")
+    p_batch.add_argument("--step-delay", default="120", help="相邻步骤默认间隔毫秒数（默认 120ms，也支持如 0.2s / 150ms）")
+    p_batch.add_argument("--json", action="store_true", help="以结构化 JSON 输出各步执行结果")
     return parser
+
+
+def parse_delay_ms(raw) -> float:
+    """将步骤间隔解析为毫秒数，兼容 120 / '120' / '120ms' / '0.2s'。"""
+    if raw is None or raw == "":
+        return 120.0
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v < 0:
+            raise ValueError(f"延迟不能为负数: {raw!r}")
+        return v
+    s = str(raw).strip().lower()
+    if s.endswith("ms"):
+        v = float(s[:-2].strip())
+    elif s.endswith("s"):
+        v = float(s[:-1].strip()) * 1000.0
+    else:
+        v = float(s)
+    if v < 0:
+        raise ValueError(f"延迟不能为负数: {raw!r}")
+    return v
+
+
+def extract_step_xy(step: dict, required: bool = True):
+    """从单步字典中提取 (x, y) 坐标，支持 x/y 或 coords:[x,y] 或 coords:'x,y'。"""
+    if "x" in step and "y" in step and step["x"] is not None and step["y"] is not None:
+        return float(step["x"]), float(step["y"])
+    coords = step.get("coords")
+    if isinstance(coords, (list, tuple)) and len(coords) == 2:
+        return float(coords[0]), float(coords[1])
+    if isinstance(coords, str) and coords.strip():
+        parts = re.split(r"[\s,]+", coords.strip())
+        return parse_xy_pair(parts)
+    if required:
+        raise ValueError("缺少坐标参数（请提供 x/y 或 coords:[x,y]）")
+    return None
+
+
+def extract_step_drag_xy(step: dict) -> tuple:
+    if all(k in step and step[k] is not None for k in ("x1", "y1", "x2", "y2")):
+        return float(step["x1"]), float(step["y1"]), float(step["x2"]), float(step["y2"])
+    frm = step.get("from")
+    to = step.get("to")
+    if isinstance(frm, (list, tuple)) and len(frm) == 2 and isinstance(to, (list, tuple)) and len(to) == 2:
+        return float(frm[0]), float(frm[1]), float(to[0]), float(to[1])
+    coords = step.get("coords")
+    if isinstance(coords, (list, tuple)) and len(coords) == 4:
+        return float(coords[0]), float(coords[1]), float(coords[2]), float(coords[3])
+    raise ValueError("drag 缺少起点/终点坐标（请提供 x1/y1/x2/y2 或 from/to）")
+
+
+def normalize_batch_action(step: dict) -> str:
+    raw = str(step.get("action") or step.get("op") or step.get("type") or "").strip().lower()
+    aliases = {
+        "right_click": "right-click",
+        "rclick": "right-click",
+        "double_click": "dblclick",
+        "double-click": "dblclick",
+        "wait": "sleep",
+    }
+    return aliases.get(raw, raw)
+
+
+SUPPORTED_BATCH_ACTIONS = {
+    "click", "dblclick", "right-click", "move", "scroll", "drag",
+    "type", "key", "combo", "clipboard", "sleep", "release",
+}
+
+
+def load_and_validate_batch_steps(steps_arg: str, steps_file: str) -> list:
+    if steps_file:
+        with open(steps_file, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+    elif steps_arg:
+        raw_text = steps_arg
+    else:
+        if sys.stdin.isatty():
+            raise ValueError("batch 需要通过 --steps '<JSON>'、--file <路径> 或 stdin 传入动作 JSON 数组")
+        raw_text = sys.stdin.read()
+
+    if not raw_text.strip():
+        raise ValueError("batch 动作序列为空")
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"batch JSON 解析失败: {exc}") from None
+
+    if not isinstance(parsed, list) or len(parsed) == 0:
+        raise ValueError("batch 输入必须是非空 JSON 数组")
+
+    # 预先完成全量结构校验，避免执行到后半段才发现语法错误导致远端桌面临时半完成
+    for idx, item in enumerate(parsed, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {idx} 步必须是 JSON 对象")
+        act = normalize_batch_action(item)
+        if act not in SUPPORTED_BATCH_ACTIONS:
+            raise ValueError(f"第 {idx} 步包含不支持的动作 {act!r}（支持: {', '.join(sorted(SUPPORTED_BATCH_ACTIONS))}）")
+        if act in ("click", "dblclick", "right-click", "move"):
+            extract_step_xy(item, required=True)
+            if item.get("mods"):
+                parse_mods(str(item["mods"]))
+        elif act == "drag":
+            extract_step_drag_xy(item)
+        elif act == "scroll":
+            extract_step_xy(item, required=False)
+            direction = str(item.get("direction") or item.get("dir") or "").strip().lower()
+            if direction not in ("up", "down", "left", "right"):
+                raise ValueError(f"第 {idx} 步 scroll 缺少有效 direction（up/down/left/right）")
+        elif act == "type":
+            if "text" not in item or item["text"] is None:
+                raise ValueError(f"第 {idx} 步 type 缺少 text 字段")
+        elif act == "key":
+            kname = str(item.get("key") or item.get("key_name") or item.get("name") or "").strip()
+            map_single_key(kname)
+            if item.get("mods"):
+                parse_mods(str(item["mods"]))
+        elif act == "combo":
+            raw_keys = item.get("keys")
+            if isinstance(raw_keys, str):
+                ks = [s.strip() for s in re.split(r"[+\s]+", raw_keys) if s.strip()]
+            elif isinstance(raw_keys, list):
+                ks = [str(s).strip() for s in raw_keys if str(s).strip()]
+            else:
+                ks = []
+            if not ks:
+                raise ValueError(f"第 {idx} 步 combo 缺少有效 keys")
+        elif act == "sleep":
+            if "ms" in item and item["ms"] is not None:
+                val = parse_delay_ms(item["ms"])
+            elif "seconds" in item and item["seconds"] is not None:
+                val = float(item["seconds"]) * 1000.0
+            elif "sec" in item and item["sec"] is not None:
+                val = float(item["sec"]) * 1000.0
+            elif "duration" in item and item["duration"] is not None:
+                val = parse_delay_ms(item["duration"])
+            else:
+                raise ValueError(f"第 {idx} 步 sleep 缺少 ms 或 seconds 参数")
+            if val < 0 or val > 60000:
+                raise ValueError(f"第 {idx} 步 sleep 时长超出范围 (0~60000ms): {val}")
+        elif act == "clipboard":
+            pass
+        if item.get("ref"):
+            parse_ref_size(str(item["ref"]))
+    return parsed
+
+
+def execute_single_batch_step(
+    step: dict,
+    *,
+    rdp_url: str,
+    token: str,
+    info: dict,
+    target_os: str,
+    default_display: int,
+    default_px: bool,
+    default_ref_wh,
+) -> dict:
+    """执行 batch 中的单步动作并返回可读摘要与可选附加数据。"""
+    act = normalize_batch_action(step)
+    display = int(step.get("display", default_display))
+    force_px = bool(step.get("px", default_px))
+    ref_wh = parse_ref_size(str(step["ref"])) if step.get("ref") else default_ref_wh
+    disp_w, disp_h = get_display_wh(info, display)
+
+    if act in ("click", "dblclick", "right-click"):
+        x, y = extract_step_xy(step, required=True)
+        nx, ny, px_x, px_y = to_normalized(x, y, disp_w, disp_h, force_px, ref_wh)
+        mods = parse_mods(str(step.get("mods") or ""))
+        button = str(step.get("button") or "left").lower()
+        if button not in ("left", "right", "middle"):
+            raise ValueError(f"不支持的鼠标按键: {button!r}")
+        mouse_act = "click"
+        if act == "dblclick" or bool(step.get("double")):
+            mouse_act = "dblclick"
+        elif act == "right-click" or bool(step.get("right")):
+            button = "right"
+        payload = {"type": "mouse", "action": mouse_act, "display": display, "button": button, "x": nx, "y": ny}
+        payload.update(mods)
+        send_input(rdp_url, token, payload)
+        return {"action": act, "summary": f"{mouse_act}({button}) at {px_x:g},{px_y:g} (norm={nx:.3f},{ny:.3f})"}
+
+    if act == "move":
+        x, y = extract_step_xy(step, required=True)
+        nx, ny, px_x, px_y = to_normalized(x, y, disp_w, disp_h, force_px, ref_wh)
+        send_input(rdp_url, token, {"type": "mouse", "action": "move", "display": display, "x": nx, "y": ny})
+        return {"action": act, "summary": f"move to {px_x:g},{px_y:g} (norm={nx:.3f},{ny:.3f})"}
+
+    if act == "drag":
+        x1, y1, x2, y2 = extract_step_drag_xy(step)
+        button = str(step.get("button") or "left").lower()
+        if button not in ("left", "right", "middle"):
+            raise ValueError(f"不支持的鼠标按键: {button!r}")
+        nx1, ny1, px1, py1 = to_normalized(x1, y1, disp_w, disp_h, force_px, ref_wh)
+        nx2, ny2, px2, py2 = to_normalized(x2, y2, disp_w, disp_h, force_px, ref_wh)
+        steps_cnt = max(2, min(60, int(step.get("steps") or 12)))
+        send_input(rdp_url, token, {"type": "mouse", "action": "move", "display": display, "x": nx1, "y": ny1})
+        time.sleep(0.02)
+        send_input(rdp_url, token, {"type": "mouse", "action": "down", "display": display, "button": button, "x": nx1, "y": ny1})
+        btn_mask = 2 if button == "right" else (4 if button == "middle" else 1)
+        for s in range(1, steps_cnt + 1):
+            ratio = s / float(steps_cnt)
+            mx = nx1 + (nx2 - nx1) * ratio
+            my = ny1 + (ny2 - ny1) * ratio
+            time.sleep(0.015)
+            send_input(rdp_url, token, {"type": "mouse", "action": "move", "display": display, "buttons": btn_mask, "x": mx, "y": my})
+        time.sleep(0.02)
+        send_input(rdp_url, token, {"type": "mouse", "action": "up", "display": display, "button": button, "x": nx2, "y": ny2})
+        return {"action": act, "summary": f"drag({button}) {px1:g},{py1:g} -> {px2:g},{py2:g}"}
+
+    if act == "scroll":
+        direction = str(step.get("direction") or step.get("dir") or "").strip().lower()
+        xy = extract_step_xy(step, required=False)
+        if xy is None:
+            nx, ny, px_x, px_y = 0.5, 0.5, disp_w // 2, disp_h // 2
+        else:
+            nx, ny, px_x, px_y = to_normalized(xy[0], xy[1], disp_w, disp_h, force_px, ref_wh)
+        amount = max(1, min(100, int(step.get("amount") or 5)))
+        step_delta = max(20.0, min(600.0, float(step.get("step_delta", step.get("stepDelta", 180.0)))))
+        delay_ms = int(step.get("delay_ms", step.get("delayMs", 35)))
+        dx, dy = 0.0, 0.0
+        if direction == "up":
+            dy = -step_delta
+        elif direction == "down":
+            dy = step_delta
+        elif direction == "left":
+            dx = -step_delta
+        elif direction == "right":
+            dx = step_delta
+        delay_s = max(0.0, min(1.0, delay_ms / 1000.0))
+        for idx in range(amount):
+            send_input(rdp_url, token, {
+                "type": "mouse", "action": "wheel", "display": display,
+                "x": nx, "y": ny, "deltaX": dx, "deltaY": dy,
+            })
+            if idx + 1 < amount and delay_s > 0:
+                time.sleep(delay_s)
+        return {"action": act, "summary": f"scroll {direction} x{amount} at {px_x:g},{px_y:g}"}
+
+    if act == "type":
+        text = str(step.get("text") or "")
+        via_clip = bool(step.get("via_clipboard", step.get("viaClipboard", False)))
+        enter = bool(step.get("enter", False))
+        if via_clip:
+            rdp_request(f"{rdp_url}/rdp/clipboard", token, method="POST", payload={"text": text})
+            time.sleep(0.05)
+            paste_keys = ["cmd", "v"] if target_os == "macos" else ["ctrl", "v"]
+            send_input(rdp_url, token, {"type": "combo", "keys": paste_keys})
+        else:
+            send_input(rdp_url, token, {"type": "text", "text": text})
+        if enter:
+            time.sleep(0.04)
+            send_input(rdp_url, token, {"type": "key", "action": "tap", "key": "Enter", "code": "Enter"})
+        return {"action": act, "summary": f"type {len(text)} chars" + (" + Enter" if enter else "")}
+
+    if act == "key":
+        kname = str(step.get("key") or step.get("key_name") or step.get("name") or "").strip()
+        k_val, c_val = map_single_key(kname)
+        mods_raw = str(step.get("mods") or "")
+        mods = parse_mods(mods_raw)
+        payload = {"type": "key", "action": "tap", "key": k_val, "code": c_val}
+        payload.update(mods)
+        send_input(rdp_url, token, payload)
+        return {"action": act, "summary": f"key {kname}" + (f" (mods={mods_raw})" if mods_raw else "")}
+
+    if act == "combo":
+        raw_keys = step.get("keys")
+        flat_keys = []
+        if isinstance(raw_keys, str):
+            flat_keys = [s.strip() for s in re.split(r"[+\s]+", raw_keys) if s.strip()]
+        elif isinstance(raw_keys, list):
+            for tok in raw_keys:
+                for subtok in str(tok).split("+"):
+                    s = subtok.strip()
+                    if s:
+                        flat_keys.append(s)
+        send_input(rdp_url, token, {"type": "combo", "keys": flat_keys})
+        return {"action": act, "summary": f"combo {'+'.join(flat_keys)}"}
+
+    if act == "clipboard":
+        if step.get("paste") is not None:
+            txt = str(step["paste"])
+            rdp_request(f"{rdp_url}/rdp/clipboard", token, method="POST", payload={"text": txt})
+            time.sleep(0.05)
+            paste_keys = ["cmd", "v"] if target_os == "macos" else ["ctrl", "v"]
+            send_input(rdp_url, token, {"type": "combo", "keys": paste_keys})
+            return {"action": act, "summary": f"clipboard set+paste ({len(txt)} chars)"}
+        if step.get("set") is not None:
+            txt = str(step["set"])
+            rdp_request(f"{rdp_url}/rdp/clipboard", token, method="POST", payload={"text": txt})
+            return {"action": act, "summary": f"clipboard set ({len(txt)} chars)"}
+        _, raw = rdp_request(f"{rdp_url}/rdp/clipboard", token, method="GET")
+        obj = json.loads(raw.decode("utf-8"))
+        txt = str(obj.get("text", ""))
+        return {"action": act, "summary": f"clipboard get ({len(txt)} chars)", "text": txt}
+
+    if act == "sleep":
+        if "ms" in step and step["ms"] is not None:
+            ms = parse_delay_ms(step["ms"])
+        elif "seconds" in step and step["seconds"] is not None:
+            ms = float(step["seconds"]) * 1000.0
+        elif "sec" in step and step["sec"] is not None:
+            ms = float(step["sec"]) * 1000.0
+        else:
+            ms = parse_delay_ms(step.get("duration"))
+        if ms > 0:
+            time.sleep(ms / 1000.0)
+        return {"action": act, "summary": f"sleep {ms:g}ms"}
+
+    if act == "release":
+        send_input(rdp_url, token, {"type": "mouse", "action": "release_all"})
+        return {"action": act, "summary": "release_all"}
+
+    raise ValueError(f"不支持的批量动作: {act!r}")
 
 
 def main() -> int:
@@ -395,7 +715,7 @@ def main() -> int:
     # 兼容 --list / -h / --help 放在最前面
     if not argv or argv[0] in ("-h", "--help"):
         build_parser().print_help()
-        print("\n调用格式：link-input <设备ID或名称> <click|dblclick|right-click|move|drag|scroll|type|key|combo|clipboard|release> [参数...]")
+        print("\n调用格式：link-input <设备ID或名称> <click|dblclick|right-click|move|drag|scroll|type|key|combo|clipboard|release|batch> [参数...]")
         return 0
 
     if argv[0] == "--list":
@@ -594,6 +914,85 @@ def main() -> int:
         elif args.action == "release":
             send_input(rdp_url, token, {"type": "mouse", "action": "release_all"})
             summary = "release_all"
+
+        elif args.action == "batch":
+            steps = load_and_validate_batch_steps(args.steps, args.steps_file)
+            step_delay_ms = parse_delay_ms(args.step_delay)
+            total = len(steps)
+            results = []
+            for idx, step in enumerate(steps, start=1):
+                act_name = normalize_batch_action(step)
+                try:
+                    res = execute_single_batch_step(
+                        step,
+                        rdp_url=rdp_url,
+                        token=token,
+                        info=info,
+                        target_os=target_os,
+                        default_display=args.display,
+                        default_px=args.px,
+                        default_ref_wh=ref_wh,
+                    )
+                    res["step"] = idx
+                    results.append(res)
+                except Exception as step_err:
+                    err_payload = {
+                        "ok": False,
+                        "node": target["id"],
+                        "display": args.display,
+                        "total": total,
+                        "completed": idx - 1,
+                        "failedStep": idx,
+                        "failedAction": act_name,
+                        "error": str(step_err),
+                        "results": results,
+                    }
+                    if args.json:
+                        print(json.dumps(err_payload, ensure_ascii=False))
+                    else:
+                        print(
+                            f"ERROR: batch 在第 {idx}/{total} 步 ({act_name}) 失败（已完成 {idx - 1}/{total} 步）: {step_err}",
+                            file=sys.stderr,
+                        )
+                    return 3
+                if idx < total:
+                    next_act = normalize_batch_action(steps[idx])
+                    custom_delay = step.get("delay_ms", step.get("after_ms"))
+                    wait_ms = parse_delay_ms(custom_delay) if custom_delay is not None else (
+                        0.0 if (act_name == "sleep" or next_act == "sleep") else step_delay_ms
+                    )
+                    if wait_ms > 0:
+                        time.sleep(wait_ms / 1000.0)
+
+            snap_info = None
+            if args.snap:
+                if args.snap_delay > 0:
+                    time.sleep(args.snap_delay)
+                out_path, sz = snap_display(rdp_url, token, target["id"], args.display)
+                snap_info = {"path": out_path, "bytes": sz, "width": disp_w, "height": disp_h}
+
+            if args.json:
+                out_obj = {
+                    "ok": True,
+                    "node": target["id"],
+                    "display": args.display,
+                    "total": total,
+                    "completed": total,
+                    "results": results,
+                }
+                if snap_info:
+                    out_obj["snap"] = snap_info
+                print(json.dumps(out_obj, ensure_ascii=False))
+            else:
+                print(f"OK: {target['id']}[d{args.display}] batch completed {total}/{total} steps")
+                for r in results:
+                    line = f"  [{r['step']}/{total}] {r['summary']}"
+                    if "text" in r:
+                        line += f" -> {r['text']}"
+                    print(line)
+                if snap_info:
+                    print(f"{snap_info['path']}  [{snap_info['bytes'] // 1024}KB] ({disp_w}x{disp_h})")
+            return 0
 
         print(f"OK: {target['id']}[d{args.display}] {summary}")
 
