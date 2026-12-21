@@ -84,22 +84,43 @@ type FavoriteProject struct {
 	Label      string `json:"label"`
 }
 
+const (
+	defaultMCPProbeTimeout      = 5 * time.Second
+	defaultRDPProbeTimeout      = 4 * time.Second
+	defaultStaleFailThreshold   = 3
+	defaultStaleFailMinInterval = 10 * time.Second
+	defaultEvictCooldown        = 45 * time.Second
+	defaultTunnelGracePeriod    = 30 * time.Second
+)
+
 // NodeManager 管理所有受控机器、目录浏览、项目规则/Skill 索引和常用项目收藏
 type NodeManager struct {
-	mu               sync.RWMutex
-	nodes            []NodeConfig
-	nodesPath        string
-	agyMCPConfigPath string
-	favPath          string
-	favMu            sync.Mutex
-	httpCli          *http.Client
-	skillCacheMu     sync.Mutex
-	skillCache       map[string]ProjectSkillIndex
-	staleMu          sync.Mutex
-	staleTimeouts    map[string]int
-	staleRDPTimeouts map[string]int
-	lastEvictAt      map[string]time.Time
-	evictPortFn      func(port int) ([]int, error)
+	mu                   sync.RWMutex
+	nodes                []NodeConfig
+	nodesPath            string
+	agyMCPConfigPath     string
+	favPath              string
+	favMu                sync.Mutex
+	httpCli              *http.Client
+	skillCacheMu         sync.Mutex
+	skillCache           map[string]ProjectSkillIndex
+	staleMu              sync.Mutex
+	staleTimeouts        map[string]int
+	staleRDPTimeouts     map[string]int
+	lastStaleFailAt      map[string]time.Time
+	lastStaleRDPFailAt   map[string]time.Time
+	lastEvictAt          map[string]time.Time
+	nodeWasOnline        map[string]bool
+	nodeDisconnected     map[string]bool
+	nodeTunnelOnlineAt   map[string]time.Time
+	nowFn                func() time.Time
+	mcpProbeTimeout      time.Duration
+	rdpProbeTimeout      time.Duration
+	staleFailThreshold   int
+	staleFailMinInterval time.Duration
+	evictCooldown        time.Duration
+	tunnelGracePeriod    time.Duration
+	evictPortFn          func(port int) ([]int, error)
 }
 
 // NodeRecoverResult 表示节点隧道自愈探测结果
@@ -166,13 +187,18 @@ func NewNodeManager(macToken, winToken, favPath string) *NodeManager {
 				BuiltIn:     true,
 			},
 		},
-		favPath:          favPath,
-		httpCli:          &http.Client{Timeout: 8 * time.Second},
-		skillCache:       make(map[string]ProjectSkillIndex),
-		staleTimeouts:    make(map[string]int),
-		staleRDPTimeouts: make(map[string]int),
-		lastEvictAt:      make(map[string]time.Time),
-		evictPortFn:      evictListeningSSHDOnLoopbackPort,
+		favPath:            favPath,
+		httpCli:            &http.Client{Timeout: 8 * time.Second},
+		skillCache:         make(map[string]ProjectSkillIndex),
+		staleTimeouts:      make(map[string]int),
+		staleRDPTimeouts:   make(map[string]int),
+		lastStaleFailAt:    make(map[string]time.Time),
+		lastStaleRDPFailAt: make(map[string]time.Time),
+		lastEvictAt:        make(map[string]time.Time),
+		nodeWasOnline:      make(map[string]bool),
+		nodeDisconnected:   make(map[string]bool),
+		nodeTunnelOnlineAt: make(map[string]time.Time),
+		evictPortFn:        evictListeningSSHDOnLoopbackPort,
 	}
 }
 
@@ -261,8 +287,124 @@ func isProbeTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+func (m *NodeManager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *NodeManager) mcpProbeTimeoutDur() time.Duration {
+	if m.mcpProbeTimeout > 0 {
+		return m.mcpProbeTimeout
+	}
+	return defaultMCPProbeTimeout
+}
+
+func (m *NodeManager) rdpProbeTimeoutDur() time.Duration {
+	if m.rdpProbeTimeout > 0 {
+		return m.rdpProbeTimeout
+	}
+	return defaultRDPProbeTimeout
+}
+
+func (m *NodeManager) staleFailThresholdCount() int {
+	if m.staleFailThreshold > 0 {
+		return m.staleFailThreshold
+	}
+	return defaultStaleFailThreshold
+}
+
+func (m *NodeManager) staleFailMinIntervalDur() time.Duration {
+	if m.staleFailMinInterval > 0 {
+		return m.staleFailMinInterval
+	}
+	return defaultStaleFailMinInterval
+}
+
+func (m *NodeManager) evictCooldownDur() time.Duration {
+	if m.evictCooldown > 0 {
+		return m.evictCooldown
+	}
+	return defaultEvictCooldown
+}
+
+func (m *NodeManager) tunnelGracePeriodDur() time.Duration {
+	if m.tunnelGracePeriod > 0 {
+		return m.tunnelGracePeriod
+	}
+	return defaultTunnelGracePeriod
+}
+
+func (m *NodeManager) ensureStaleMapsLocked() {
+	if m.staleTimeouts == nil {
+		m.staleTimeouts = make(map[string]int)
+	}
+	if m.staleRDPTimeouts == nil {
+		m.staleRDPTimeouts = make(map[string]int)
+	}
+	if m.lastStaleFailAt == nil {
+		m.lastStaleFailAt = make(map[string]time.Time)
+	}
+	if m.lastStaleRDPFailAt == nil {
+		m.lastStaleRDPFailAt = make(map[string]time.Time)
+	}
+	if m.lastEvictAt == nil {
+		m.lastEvictAt = make(map[string]time.Time)
+	}
+	if m.nodeWasOnline == nil {
+		m.nodeWasOnline = make(map[string]bool)
+	}
+	if m.nodeDisconnected == nil {
+		m.nodeDisconnected = make(map[string]bool)
+	}
+	if m.nodeTunnelOnlineAt == nil {
+		m.nodeTunnelOnlineAt = make(map[string]time.Time)
+	}
+}
+
+// recordTunnelObservationLocked 更新节点上下线与新隧道建立时间，并返回当前是否仍处于新隧道 30 秒豁免期内。
+func (m *NodeManager) recordTunnelObservationLocked(id string, isOnline, anyTimedOut bool, now time.Time) bool {
+	m.ensureStaleMapsLocked()
+	switch {
+	case isOnline:
+		if !m.nodeWasOnline[id] {
+			m.nodeTunnelOnlineAt[id] = now
+		}
+		m.nodeWasOnline[id] = true
+		m.nodeDisconnected[id] = false
+		m.staleTimeouts[id] = 0
+		m.staleRDPTimeouts[id] = 0
+		delete(m.lastStaleFailAt, id)
+		delete(m.lastStaleRDPFailAt, id)
+	case !anyTimedOut:
+		// 隧道明确未连接（如 connection refused / 非超时故障），标记断线以便后续重连立即获得 30 秒豁免期
+		m.nodeWasOnline[id] = false
+		m.nodeDisconnected[id] = true
+		m.staleTimeouts[id] = 0
+		m.staleRDPTimeouts[id] = 0
+		delete(m.lastStaleFailAt, id)
+		delete(m.lastStaleRDPFailAt, id)
+	default:
+		// 刚从无监听断线状态变为出现监听并首次超时（新隧道握手/预热期），立即给予 30 秒豁免期防 6 秒误杀
+		if m.nodeDisconnected[id] {
+			m.nodeDisconnected[id] = false
+			m.nodeTunnelOnlineAt[id] = now
+		}
+	}
+	if onlineAt, ok := m.nodeTunnelOnlineAt[id]; ok && !onlineAt.IsZero() && now.Sub(onlineAt) < m.tunnelGracePeriodDur() {
+		return true
+	}
+	return false
+}
+
 func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool) []int {
 	if !evictMCP && !evictRDP {
+		return nil
+	}
+	// 启用本地 MCP 的设备与 RDP 共享同一条 SSH 隧道；若 MCP 未超时仅 RDP 超时，绝不强杀 SSH 进程避免连坐干活中的 MCP
+	if cfg.HasLocalMCP && evictRDP && !evictMCP {
+		log.Printf("节点 %s 启用了 MCP 隧道，拒绝因仅 RDP 超时而强杀共享 SSH 端口", cfg.ID)
 		return nil
 	}
 	fn := m.evictPortFn
@@ -270,25 +412,33 @@ func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool
 		return nil
 	}
 	var ports []int
+	seenPort := make(map[int]struct{}, 2)
 	if evictMCP {
 		if p := loopbackPortFromURL(cfg.BaseURL); p > 0 {
+			seenPort[p] = struct{}{}
 			ports = append(ports, p)
 		}
 	}
 	if evictRDP {
 		if p := loopbackPortFromURL(cfg.RDPURL); p > 0 {
-			ports = append(ports, p)
+			if _, dup := seenPort[p]; !dup {
+				seenPort[p] = struct{}{}
+				ports = append(ports, p)
+			}
 		}
 	}
 	if len(ports) == 0 {
 		return nil
 	}
-	now := time.Now()
+	now := m.now()
 	m.staleMu.Lock()
-	if m.lastEvictAt == nil {
-		m.lastEvictAt = make(map[string]time.Time)
+	m.ensureStaleMapsLocked()
+	if onlineAt, ok := m.nodeTunnelOnlineAt[cfg.ID]; ok && !onlineAt.IsZero() && now.Sub(onlineAt) < m.tunnelGracePeriodDur() {
+		log.Printf("节点 %s 隧道刚建立/恢复不足 %v（已过 %v），豁免本次僵死端口强杀", cfg.ID, m.tunnelGracePeriodDur(), now.Sub(onlineAt).Round(time.Millisecond))
+		m.staleMu.Unlock()
+		return nil
 	}
-	if last, ok := m.lastEvictAt[cfg.ID]; ok && now.Sub(last) < 12*time.Second {
+	if last, ok := m.lastEvictAt[cfg.ID]; ok && now.Sub(last) < m.evictCooldownDur() {
 		m.staleMu.Unlock()
 		return nil
 	}
@@ -296,6 +446,7 @@ func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool
 	m.staleMu.Unlock()
 
 	var allKilled []int
+	seenPID := make(map[int]struct{})
 	for _, p := range ports {
 		pids, err := fn(p)
 		if err != nil {
@@ -304,8 +455,24 @@ func (m *NodeManager) tryEvictStalePorts(cfg NodeConfig, evictMCP, evictRDP bool
 		}
 		if len(pids) > 0 {
 			log.Printf("检测到节点 %s 隧道端口 %d 被半死 SSH 进程占坑 (pids=%v)，已发送 SIGTERM 释放端口供新隧道重连", cfg.ID, p, pids)
-			allKilled = append(allKilled, pids...)
+			for _, pid := range pids {
+				if _, dup := seenPID[pid]; !dup {
+					seenPID[pid] = struct{}{}
+					allKilled = append(allKilled, pid)
+				}
+			}
 		}
+	}
+	if len(allKilled) > 0 {
+		m.staleMu.Lock()
+		m.ensureStaleMapsLocked()
+		m.nodeWasOnline[cfg.ID] = false
+		m.nodeDisconnected[cfg.ID] = true
+		m.staleTimeouts[cfg.ID] = 0
+		m.staleRDPTimeouts[cfg.ID] = 0
+		delete(m.lastStaleFailAt, cfg.ID)
+		delete(m.lastStaleRDPFailAt, cfg.ID)
+		m.staleMu.Unlock()
 	}
 	return allKilled
 }
@@ -411,60 +578,85 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 		return st, false, false
 	}
 
-	rdpTimedOut := false
-	rdpStart := time.Now()
-	// 同步探测远程桌面隧道健康状态（不影响主 MCP 状态判断）
-	if cfg.SupportsRDP && cfg.RDPURL != "" {
-		rdpCtx, rdpCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	probeRDP := func() (online bool, timedOut bool, latencyMs int64) {
+		if !cfg.SupportsRDP || cfg.RDPURL == "" {
+			return false, false, 0
+		}
+		rdpStart := time.Now()
+		rdpCtx, rdpCancel := context.WithTimeout(ctx, m.rdpProbeTimeoutDur())
+		defer rdpCancel()
 		rreq, _ := http.NewRequestWithContext(rdpCtx, http.MethodGet, cfg.RDPURL+"/_health", nil)
 		rresp, rerr := m.httpCli.Do(rreq)
 		if rerr == nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(rresp.Body, 512))
 			rresp.Body.Close()
-			st.RDPOnline = (rresp.StatusCode == http.StatusOK)
-		} else if isProbeTimeout(rerr) {
-			rdpTimedOut = true
+			if rresp.StatusCode == http.StatusOK {
+				return true, false, time.Since(rdpStart).Milliseconds()
+			}
+			return false, false, time.Since(rdpStart).Milliseconds()
 		}
-		rdpCancel()
+		if isProbeTimeout(rerr) {
+			return false, true, 0
+		}
+		return false, false, 0
 	}
 
 	// 仅远程桌面/文件模式（不挂载本地 MCP 工具）
 	if !cfg.HasLocalMCP {
-		st.Online = st.RDPOnline
+		rdpOnline, rdpTimedOut, rdpLatency := probeRDP()
+		st.RDPOnline = rdpOnline
+		st.Online = rdpOnline
 		if st.RDPOnline {
-			st.LatencyMs = time.Since(rdpStart).Milliseconds()
+			st.LatencyMs = rdpLatency
 			st.StatusText = "在线 · 仅远程桌面"
 		} else if rdpTimedOut {
 			st.StatusText = "离线（远程桌面隧道无响应）"
 		} else {
 			st.StatusText = "离线（远程桌面隧道未连接）"
 		}
-		if autoEvict {
+		if ctx.Err() == nil {
+			now := m.now()
 			evictRDP := false
 			m.staleMu.Lock()
-			if m.staleRDPTimeouts == nil {
-				m.staleRDPTimeouts = make(map[string]int)
-			}
-			if rdpTimedOut && ctx.Err() == nil {
-				m.staleRDPTimeouts[cfg.ID]++
-				if m.staleRDPTimeouts[cfg.ID] >= 2 {
-					evictRDP = true
+			inGrace := m.recordTunnelObservationLocked(cfg.ID, st.RDPOnline, rdpTimedOut, now)
+			if autoEvict {
+				if !inGrace && rdpTimedOut {
+					last := m.lastStaleRDPFailAt[cfg.ID]
+					if last.IsZero() || now.Sub(last) >= m.staleFailMinIntervalDur() {
+						m.staleRDPTimeouts[cfg.ID]++
+						m.lastStaleRDPFailAt[cfg.ID] = now
+						if m.staleRDPTimeouts[cfg.ID] >= m.staleFailThresholdCount() {
+							evictRDP = true
+							m.staleRDPTimeouts[cfg.ID] = 0
+							delete(m.lastStaleRDPFailAt, cfg.ID)
+						}
+					}
+				} else {
 					m.staleRDPTimeouts[cfg.ID] = 0
+					delete(m.lastStaleRDPFailAt, cfg.ID)
 				}
-			} else {
-				m.staleRDPTimeouts[cfg.ID] = 0
 			}
 			m.staleMu.Unlock()
 			if evictRDP {
-				go m.tryEvictStalePorts(cfg, false, true)
+				m.tryEvictStalePorts(cfg, false, true)
 			}
 		}
 		return st, false, rdpTimedOut
 	}
 
+	// 双通道节点并行探测 MCP 与 RDP，防止两边串行等待叠加超时
+	var rdpOnline, rdpTimedOut bool
+	var rdpWG sync.WaitGroup
+	if cfg.SupportsRDP && cfg.RDPURL != "" {
+		rdpWG.Add(1)
+		go func() {
+			defer rdpWG.Done()
+			rdpOnline, rdpTimedOut, _ = probeRDP()
+		}()
+	}
+
 	start := time.Now()
-	reqCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
+	reqCtx, cancel := context.WithTimeout(ctx, m.mcpProbeTimeoutDur())
 	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, cfg.BaseURL+"/_readyz", nil)
 	resp, err := m.httpCli.Do(req)
 	mcpTimedOut := false
@@ -477,8 +669,8 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 			st.StatusText = "离线（隧道未连接）"
 		}
 	} else {
-		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
 		st.LatencyMs = time.Since(start).Milliseconds()
 		var r struct {
 			Status      string   `json:"status"`
@@ -498,41 +690,48 @@ func (m *NodeManager) probeNode(ctx context.Context, cfg NodeConfig, autoEvict b
 			st.StatusText = fmt.Sprintf("异常 HTTP %d", resp.StatusCode)
 		}
 	}
+	cancel()
+	rdpWG.Wait()
+	st.RDPOnline = rdpOnline
 
-	if autoEvict {
+	if ctx.Err() == nil {
+		now := m.now()
 		evictMCP := false
 		evictRDP := false
 		m.staleMu.Lock()
-		if m.staleTimeouts == nil {
-			m.staleTimeouts = make(map[string]int)
-		}
-		if m.staleRDPTimeouts == nil {
-			m.staleRDPTimeouts = make(map[string]int)
-		}
-		// 同一条 SSH 同时承载工具和远控；单边超时不能证明整条连接已失效。
-		shared := cfg.SupportsRDP && cfg.RDPURL != ""
-		stale := ctx.Err() == nil && mcpTimedOut && (!shared || rdpTimedOut)
-		if stale {
-			m.staleTimeouts[cfg.ID]++
-			if m.staleTimeouts[cfg.ID] >= 2 {
-				evictMCP = true
+		inGrace := m.recordTunnelObservationLocked(cfg.ID, st.Online || st.RDPOnline, mcpTimedOut || rdpTimedOut, now)
+		if autoEvict {
+			// 同一条 SSH 同时承载 MCP 和 RDP；若 MCP 正常而仅 RDP 超时，绝不累计故障或强杀共享隧道
+			shared := cfg.SupportsRDP && cfg.RDPURL != ""
+			stale := !inGrace && !st.Online && !st.RDPOnline && mcpTimedOut && (!shared || rdpTimedOut)
+			if stale {
+				last := m.lastStaleFailAt[cfg.ID]
+				if last.IsZero() || now.Sub(last) >= m.staleFailMinIntervalDur() {
+					m.staleTimeouts[cfg.ID]++
+					m.lastStaleFailAt[cfg.ID] = now
+					if shared && rdpTimedOut {
+						m.staleRDPTimeouts[cfg.ID] = m.staleTimeouts[cfg.ID]
+						m.lastStaleRDPFailAt[cfg.ID] = now
+					}
+					if m.staleTimeouts[cfg.ID] >= m.staleFailThresholdCount() {
+						evictMCP = true
+						evictRDP = shared && rdpTimedOut
+						m.staleTimeouts[cfg.ID] = 0
+						m.staleRDPTimeouts[cfg.ID] = 0
+						delete(m.lastStaleFailAt, cfg.ID)
+						delete(m.lastStaleRDPFailAt, cfg.ID)
+					}
+				}
+			} else {
 				m.staleTimeouts[cfg.ID] = 0
-			}
-		} else {
-			m.staleTimeouts[cfg.ID] = 0
-		}
-		if stale && rdpTimedOut {
-			m.staleRDPTimeouts[cfg.ID]++
-			if m.staleRDPTimeouts[cfg.ID] >= 2 {
-				evictRDP = true
 				m.staleRDPTimeouts[cfg.ID] = 0
+				delete(m.lastStaleFailAt, cfg.ID)
+				delete(m.lastStaleRDPFailAt, cfg.ID)
 			}
-		} else {
-			m.staleRDPTimeouts[cfg.ID] = 0
 		}
 		m.staleMu.Unlock()
 		if evictMCP || evictRDP {
-			go m.tryEvictStalePorts(cfg, evictMCP, evictRDP)
+			m.tryEvictStalePorts(cfg, evictMCP, evictRDP)
 		}
 	}
 	return st, mcpTimedOut, rdpTimedOut
