@@ -248,6 +248,10 @@ func (a *CLIHub) coalescePromptLocked(rec *cliSessionRecord, req turnRequest, st
 		a.mu.Unlock()
 		return receipt, err
 	}
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		a.mu.Unlock()
+		return receipt, err
+	}
 
 	now := time.Now().UnixMilli()
 	displayText := formatDisplayText(firstNonEmptyString(req.displayText, req.text), req.images)
@@ -414,6 +418,14 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	}
 	useModel, engine, err := a.resolveModel(ref)
 	if err != nil {
+		if skipAppendUserMsg {
+			rec.Busy = false
+			rec.BusyStartedAt = 0
+		}
+		a.mu.Unlock()
+		return receipt, err
+	}
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
 		if skipAppendUserMsg {
 			rec.Busy = false
 			rec.BusyStartedAt = 0
@@ -715,6 +727,10 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 	}
 	boundAssistantID := rec.AssistantID
 
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		a.mu.Unlock()
+		return HubActiveTask{}, nil, err
+	}
 	recentStart := len(rec.Messages) - 6
 	if recentStart < 0 {
 		recentStart = 0
@@ -888,6 +904,10 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 		}
 	}
 	if fin == nil {
+		if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+			a.mu.Unlock()
+			return res, nil, err
+		}
 		if astMsg, errMsg := findTaskMessagesLocked(rec, taskID, ""); astMsg != nil || errMsg != nil {
 			fin = &finishedSubTurn{
 				TaskID:      taskID,
@@ -1011,6 +1031,7 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 	}
 	priorParts := fin.LastParts
 	if len(priorParts) == 0 {
+		_ = a.ensureMessagesLoadedLocked(rec)
 		if astMsg, _ := findTaskMessagesLocked(rec, taskID, fin.MessageID); astMsg != nil && len(astMsg.Parts) > 0 {
 			priorParts = sanitizePartsForTaskDetail(astMsg.Parts)
 		}
@@ -1396,12 +1417,13 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 		err = context.Canceled
 	} else {
 		boundAstID = rec.AssistantID
+		_ = a.ensureMessagesLoadedLocked(rec)
 		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
 		var toInsert []HubMessage
 		if len(result.parts) > 0 {
 			voiceRawAnswer = extractPartsPlainText(result.parts)
-			cleanedParts := cleanVoiceTagsForDisplay(result.parts)
+			cleanedParts := capPartsForPersist(cleanVoiceTagsForDisplay(result.parts))
 			savedAssistant = HubMessage{
 				ID:           t.assistantID,
 				Role:         "assistant",
@@ -1571,13 +1593,14 @@ func (a *CLIHub) finishSubTurnLocked(t *cliTurn, result cliResult) error {
 		status = "interrupted"
 	} else {
 		boundAstID = rec.AssistantID
+		_ = a.ensureMessagesLoadedLocked(rec)
 		var savedAssistant HubMessage
 		if err == nil && len(result.parts) == 0 {
 			err = errors.New("后台没有返回交付内容")
 		}
 		if len(result.parts) > 0 && !errors.Is(err, context.Canceled) {
 			voiceRawAnswer = extractPartsPlainText(result.parts)
-			cleanedParts := cleanVoiceTagsForDisplay(result.parts)
+			cleanedParts := capPartsForPersist(cleanVoiceTagsForDisplay(result.parts))
 			savedAssistant = HubMessage{
 				ID:        t.assistantID,
 				Role:      "assistant",

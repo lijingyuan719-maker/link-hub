@@ -877,6 +877,27 @@ func (m *AssistantManager) buildViewLocked(item *Assistant) AssistantView {
 	return view
 }
 
+// ProtectedSessionIDs 仅持有助理读锁返回所有助理主窗口与历史窗口会话 ID，供后台隐藏会话清理保护使用（零反向锁嵌套）。
+func (m *AssistantManager) ProtectedSessionIDs() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]string, 0, len(m.items)*2)
+	for _, item := range m.items {
+		if item == nil {
+			continue
+		}
+		if sid := strings.TrimSpace(item.SessionID); sid != "" {
+			out = append(out, sid)
+		}
+		for _, h := range item.HistoryIDs {
+			if h = strings.TrimSpace(h); h != "" {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
 // List 返回所有专属助理的排序视图列表。
 func (m *AssistantManager) List() []AssistantView {
 	m.mu.RLock()

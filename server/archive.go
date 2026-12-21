@@ -265,7 +265,7 @@ func (a *ChatArchive) RemoveSession(sessionID string) {
 	}
 }
 
-// SyncAll 启动时全量对齐 OpenCode 现有会话，并清理已删除的残留归档
+// SyncAll 启动时全量对齐现有会话，跳过磁盘上已与最新更新时间一致的归档，并清理已删除的残留归档
 func (a *ChatArchive) SyncAll(ctx context.Context, brain AgentAdapter) {
 	sessions, err := brain.ListSessions(ctx)
 	if err != nil {
@@ -273,10 +273,29 @@ func (a *ChatArchive) SyncAll(ctx context.Context, brain AgentAdapter) {
 		return
 	}
 	active := make(map[string]struct{}, len(sessions))
+	synced, skipped := 0, 0
 	for _, s := range sessions {
 		active[s.ID] = struct{}{}
+		archNode := s.HomeNodeID
+		archDir := s.HomeProjectDir
+		if archNode == "" {
+			archNode = s.NodeID
+			archDir = s.ProjectDir
+		}
+		target := a.archivePath(archNode, archDir, s.ID)
+		a.mu.Lock()
+		prev := a.paths[s.ID]
+		a.mu.Unlock()
+		if prev == target {
+			if info, statErr := os.Stat(target); statErr == nil && info.Size() > 0 && s.UpdatedAt > 0 && info.ModTime().UnixMilli() >= s.UpdatedAt {
+				skipped++
+				continue
+			}
+		}
 		if err := a.SyncSession(ctx, brain, s.ID); err != nil {
 			log.Printf("同步会话归档 %s 失败: %v", s.ID, err)
+		} else {
+			synced++
 		}
 	}
 
@@ -292,7 +311,7 @@ func (a *ChatArchive) SyncAll(ctx context.Context, brain AgentAdapter) {
 	for _, sid := range stale {
 		a.RemoveSession(sid)
 	}
-	log.Printf("对话目录归档同步完成，共 %d 个会话（目录: %s）", len(sessions), a.rootDir)
+	log.Printf("对话目录归档同步完成，共 %d 个会话（更新 %d，跳过未变更 %d，清理残留 %d，目录: %s）", len(sessions), synced, skipped, len(stale), a.rootDir)
 }
 
 type sseWatchWriter struct {

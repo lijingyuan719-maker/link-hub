@@ -676,25 +676,27 @@ readLoop:
 							lastSubProbeMs = nowMs
 							tracker.probeSubagents()
 						}
+						// 在追踪器解析完原始输出后，对超大工具输出执行头尾截断护栏，避免单步大日志撑爆内存与落盘 JSON
+						cappedOut := truncateUTF8HeadTail(output, maxPersistToolOutputBytes)
 						if isFailed {
 							parts[idx].Status = "error"
-							parts[idx].Output = output
+							parts[idx].Output = cappedOut
 							pubSSE("session.tool.error", map[string]any{
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
 								"input":              parts[idx].Input,
-								"content":            []map[string]any{{"type": "text", "text": output}},
+								"content":            []map[string]any{{"type": "text", "text": cappedOut}},
 							})
 						} else {
 							parts[idx].Status = "completed"
-							parts[idx].Output = output
+							parts[idx].Output = cappedOut
 							pubSSE("session.tool.success", map[string]any{
 								"sessionID":          sessionID,
 								"assistantMessageID": assistantMsgID,
 								"id":                 toolID,
 								"input":              parts[idx].Input,
-								"content":            []map[string]any{{"type": "text", "text": output}},
+								"content":            []map[string]any{{"type": "text", "text": cappedOut}},
 							})
 						}
 					}

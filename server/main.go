@@ -412,6 +412,30 @@ func main() {
 	var voiceHub *VoiceHub
 	if hub, ok := brain.(*CLIHub); ok {
 		hub.SetAssistants(assistants)
+		hub.SetArchive(archive)
+		hub.SetPruneProtector(func() map[string]struct{} {
+			protected := make(map[string]struct{})
+			for _, sid := range assistants.ProtectedSessionIDs() {
+				protected[sid] = struct{}{}
+			}
+			for _, au := range automations.List() {
+				if au == nil {
+					continue
+				}
+				if sid := strings.TrimSpace(au.SessionID); sid != "" {
+					protected[sid] = struct{}{}
+				}
+				if sid := strings.TrimSpace(au.OriginSessionID); sid != "" {
+					protected[sid] = struct{}{}
+				}
+				if au.Enabled {
+					if sid := strings.TrimSpace(au.LastSessionID); sid != "" {
+						protected[sid] = struct{}{}
+					}
+				}
+			}
+			return protected
+		})
 		vh, verr := NewVoiceHub(
 			filepath.Join(filepath.Dir(favPath), "hub-voice.json"),
 			filepath.Join(filepath.Dir(favPath), "hub-voice-log.json"),
@@ -431,6 +455,10 @@ func main() {
 	}
 	autoCtx, autoCancel := context.WithCancel(context.Background())
 	defer autoCancel()
+	if hub, ok := brain.(*CLIHub); ok {
+		hub.PruneHiddenSessions(time.Now())
+		go hub.StartHiddenSessionCleaner(autoCtx)
+	}
 	go automations.Start(autoCtx)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

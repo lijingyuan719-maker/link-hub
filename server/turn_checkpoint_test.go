@@ -43,8 +43,12 @@ func TestRestartRecordsProgressWithoutReplay(t *testing.T) {
 		if rec == nil || rec.Busy || len(rec.ActiveTasks) != 0 || len(rec.QueuedItems) != 0 || len(cold.started) > 0 {
 			t.Fatal("不应自动重放或残留忙碌状态")
 		}
+		msgs, err := h2.GetMessages(ctx, s.ID)
+		if err != nil {
+			t.Fatalf("按需读取重启后会话消息失败: %v", err)
+		}
 		count := 0
-		for _, m := range rec.Messages {
+		for _, m := range msgs {
 			if m.Role == "error" {
 				count++
 				if !strings.Contains(m.Text, "第 9 步") || !strings.Contains(m.Text, "有 1 条补充") {

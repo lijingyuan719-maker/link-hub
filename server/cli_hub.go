@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -30,6 +32,13 @@ type CLIHub struct {
 	mu               sync.Mutex
 	sessions         map[string]*cliSessionRecord
 	paths            map[string]string // sessionID -> .json 文件路径
+	maxHotSessions   int
+	msgLRU           *list.List
+	msgLRUElems      map[string]*list.Element
+	hiddenMaxAge     time.Duration
+	hiddenMaxCount   int
+	pruneProtector   func() map[string]struct{}
+	archive          *ChatArchive
 	cancels          map[string]context.CancelFunc
 	activeTurns      map[string]*HubMessage
 	mainTurnMeta     map[string]*HubActiveTask
@@ -140,6 +149,12 @@ type cliSessionRecord struct {
 	PendingParallelDigest  []string                `json:"pendingParallelDigest,omitempty"`
 	RecentFinishedTasks    []finishedSubTurn       `json:"recentFinishedTasks,omitempty"`
 	Messages               []HubMessage            `json:"messages"`
+	messagesEvicted        bool                    `json:"-"` // 为 true 时表示 Messages 正文已释放回磁盘，仅保留轻量元数据
+	metaMessageCount       int                     `json:"-"`
+	metaOutcome            string                  `json:"-"`
+	metaResultID           string                  `json:"-"`
+	metaResultAt           int64                   `json:"-"`
+	metaLastPreview        string                  `json:"-"`
 }
 
 func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, nodes *NodeManager) *CLIHub {
@@ -150,6 +165,11 @@ func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, 
 		nodes:            nodes,
 		sessions:         make(map[string]*cliSessionRecord),
 		paths:            make(map[string]string),
+		maxHotSessions:   defaultMaxHotSessions,
+		msgLRU:           list.New(),
+		msgLRUElems:      make(map[string]*list.Element),
+		hiddenMaxAge:     defaultHiddenRetentionAge,
+		hiddenMaxCount:   defaultHiddenMaxCount,
 		cancels:          make(map[string]context.CancelFunc),
 		activeTurns:      make(map[string]*HubMessage),
 		mainTurnMeta:     make(map[string]*HubActiveTask),
@@ -189,6 +209,10 @@ func (a *CLIHub) RecordVoiceExchange(sessionID, userText, assistantText, taskID,
 	if !ok {
 		a.mu.Unlock()
 		return "", "", fmt.Errorf("会话不存在: %s", sessionID)
+	}
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		a.mu.Unlock()
+		return "", "", err
 	}
 	now := time.Now().UnixMilli()
 	var userMsg *HubMessage
@@ -311,6 +335,7 @@ func (a *CLIHub) discardWorker(workerKey string) {
 }
 
 func (a *CLIHub) loadFromDisk() {
+	loadedCount := 0
 	_ = filepath.WalkDir(a.chatsDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
 			return nil
@@ -325,6 +350,7 @@ func (a *CLIHub) loadFromDisk() {
 		}
 		rec.Busy = false
 		rec.BusyStartedAt = 0
+		rec.messagesEvicted = false
 		// 旧 AGY 会话在首次切到其他引擎前已读过原有记录；切回时只补新增对话。
 		if rec.AGYConversationID != "" && rec.Threads == nil {
 			legacy := engineThread{ID: rec.AGYConversationID}
@@ -357,10 +383,21 @@ func (a *CLIHub) loadFromDisk() {
 			if len(list) > 0 {
 				a.finishedSubTurns[rec.ID] = list
 			}
+			rec.RecentFinishedTasks = nil
 		}
 		a.recoverInterrupted(&rec)
+		// 启动扫描仅保留轻量元数据常驻内存，完整 Messages 立即释放并按需通过 LRU 懒加载
+		syncRecordMetaLocked(&rec)
+		rec.Messages = nil
+		rec.messagesEvicted = true
+		a.removeLRULocked(rec.ID)
+		loadedCount++
 		return nil
 	})
+	// 启动批量扫描历史 JSON 后归还一次性临时解析缓冲内存给操作系统
+	if loadedCount >= 16 {
+		debug.FreeOSMemory()
+	}
 }
 
 func newSessionID() string {
@@ -392,6 +429,11 @@ func (a *CLIHub) pruneEmptyDirs(dir string) {
 
 // saveLocked 要求调用方已持有 a.mu，把纯文本会话记录原子写入 <chatsDir>/<电脑>/<项目>/<sessionID>.json
 func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		return err
+	}
+	capMessagesForPersist(rec.Messages)
+	syncRecordMetaLocked(rec)
 	target := a.jsonPath(rec.NodeID, rec.ProjectDir, rec.ID)
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return err
@@ -435,6 +477,8 @@ func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
 		a.pruneEmptyDirs(filepath.Dir(prev))
 	}
 	a.paths[rec.ID] = target
+	a.touchLRULocked(rec.ID)
+	a.evictColdSessionsLocked(rec.ID)
 	return nil
 }
 
@@ -589,7 +633,18 @@ func (a *CLIHub) totalActiveParallelLocked() int {
 // 只有真正完成的末条回复代表新结果；改名、移目录不会制造未读。
 func sessionSummary(rec *cliSessionRecord) HubSession {
 	hs := rec.HubSession
-	if hs.Busy || len(rec.Messages) == 0 {
+	if hs.Busy {
+		return hs
+	}
+	if rec.messagesEvicted {
+		if rec.metaOutcome != "" {
+			hs.Outcome = rec.metaOutcome
+			hs.ResultID = rec.metaResultID
+			hs.ResultAt = rec.metaResultAt
+		}
+		return hs
+	}
+	if len(rec.Messages) == 0 {
 		return hs
 	}
 	m := rec.Messages[len(rec.Messages)-1]
@@ -673,7 +728,7 @@ func (a *CLIHub) GetSessionInfo(id string) (HubSession, int, bool) {
 	if !ok {
 		return HubSession{}, 0, false
 	}
-	return a.sessionSummaryLocked(rec), len(rec.Messages), true
+	return a.sessionSummaryLocked(rec), a.messageCountLocked(rec), true
 }
 
 func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, projectDir string, model *ModelRef, hidden bool, assistantID string) (*HubSession, error) {
@@ -715,6 +770,7 @@ func (a *CLIHub) createSessionInternal(ctx context.Context, title, nodeID, proje
 	a.sessions[rec.ID] = rec
 	if err := a.saveLocked(rec); err != nil {
 		delete(a.sessions, rec.ID)
+		a.removeLRULocked(rec.ID)
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -878,11 +934,13 @@ func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 	delete(a.queuedTurns, id)
 	delete(a.activeTurns, id)
 	delete(a.mainTurnMeta, id)
+	a.removeLRULocked(id)
 	if prev, ok := a.paths[id]; ok {
 		_ = os.Remove(prev)
 		a.pruneEmptyDirs(filepath.Dir(prev))
 		delete(a.paths, id)
 	}
+	_ = os.Remove(a.checkpointPath(id))
 	delete(a.sessions, id)
 	a.mu.Unlock()
 	for _, fn := range cancelFns {
@@ -940,6 +998,9 @@ func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, erro
 	rec, ok := a.sessions[id]
 	if !ok {
 		return nil, fmt.Errorf("会话不存在: %s", id)
+	}
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		return nil, err
 	}
 	// 仅在前台聊天流中呈现主线正在生成的回复；若用户忙时连发了新消息排队，
 	// 正在生成的上一轮回复必须插在排队新消息之前，避免新消息被顶到旧回复上方。
@@ -1424,6 +1485,11 @@ func (a *CLIHub) GetBackgroundTaskDetail(sessionID, taskID string) (*HubBackgrou
 			continue
 		}
 		status := normalizeBgDetailStatus(fin.Status)
+		if len(fin.LastParts) == 0 || fin.MessageID == "" || strings.TrimSpace(fin.LastDelivery) == "" || status != "completed" {
+			if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+				return nil, err
+			}
+		}
 		astMsg, errMsg := findTaskMessagesLocked(rec, taskID, fin.MessageID)
 
 		var rawParts []HubPart
@@ -1484,6 +1550,9 @@ func (a *CLIHub) GetBackgroundTaskDetail(sessionID, taskID string) (*HubBackgrou
 	}
 
 	// 3. 回退检索会话历史已落盘消息（兼容超过近期 20 条上限或重启后遗留历史任务）
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		return nil, err
+	}
 	astMsg, errMsg := findTaskMessagesLocked(rec, taskID, "")
 	if astMsg != nil || errMsg != nil {
 		status := "completed"
@@ -1613,6 +1682,10 @@ func (a *CLIHub) AutoTitleSession(ctx context.Context, id string) (string, error
 		a.mu.Unlock()
 		return "", fmt.Errorf("会话不存在: %s", id)
 	}
+	if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+		a.mu.Unlock()
+		return "", err
+	}
 	msgs := make([]HubMessage, len(rec.Messages))
 	copy(msgs, rec.Messages)
 	fallbackModel := rec.Model
@@ -1679,6 +1752,10 @@ func (a *CLIHub) ForkSession(ctx context.Context, srcID, upToMessageID string) (
 	if !ok {
 		a.mu.Unlock()
 		return nil, fmt.Errorf("源会话不存在: %s", srcID)
+	}
+	if err := a.ensureMessagesLoadedLocked(src); err != nil {
+		a.mu.Unlock()
+		return nil, err
 	}
 
 	cutIdx := len(src.Messages) - 1
@@ -1768,11 +1845,13 @@ func (a *CLIHub) ForkSession(ctx context.Context, srcID, upToMessageID string) (
 		PendingForkContext: forkCtx.String(),
 		Messages:           copied,
 	}
+	a.sessions[newRec.ID] = newRec
 	if err := a.saveLocked(newRec); err != nil {
+		delete(a.sessions, newRec.ID)
+		a.removeLRULocked(newRec.ID)
 		a.mu.Unlock()
 		return nil, err
 	}
-	a.sessions[newRec.ID] = newRec
 	cp := newRec.HubSession
 	a.mu.Unlock()
 
@@ -1855,11 +1934,15 @@ func (a *CLIHub) FlushActiveTurnsOnShutdown() {
 			delete(a.subTurns, sid)
 			continue
 		}
+		if err := a.ensureMessagesLoadedLocked(rec); err != nil {
+			continue
+		}
 		flushMsg := func(live *HubMessage) {
 			if live == nil || len(live.Parts) == 0 {
 				return
 			}
 			cp := cloneHubMessage(live)
+			cp.Parts = capPartsForPersist(cp.Parts)
 			for i := range cp.Parts {
 				if cp.Parts[i].Type == "tool" && cp.Parts[i].Status == "running" {
 					cp.Parts[i].Status = "error"
@@ -1921,23 +2004,61 @@ func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []s
 		}
 	}
 
+	type searchTarget struct {
+		id       string
+		title    string
+		archived bool
+		loaded   bool
+		messages []HubMessage
+		diskPath string
+	}
+
 	a.mu.Lock()
-	var targets []*cliSessionRecord
+	var targets []searchTarget
 	for _, rec := range a.sessions {
 		if rec == nil {
 			continue
 		}
-		if assistantID != "" && rec.AssistantID == assistantID {
-			targets = append(targets, rec)
+		matched := (assistantID != "" && rec.AssistantID == assistantID)
+		if !matched {
+			_, matched = idSet[rec.ID]
+		}
+		if !matched {
 			continue
 		}
-		if _, ok := idSet[rec.ID]; ok {
-			targets = append(targets, rec)
+		t := searchTarget{
+			id:       rec.ID,
+			title:    rec.Title,
+			archived: rec.Archived,
+			loaded:   !rec.messagesEvicted,
+			diskPath: a.paths[rec.ID],
 		}
+		if !rec.messagesEvicted && len(rec.Messages) > 0 {
+			t.messages = make([]HubMessage, len(rec.Messages))
+			copy(t.messages, rec.Messages)
+		}
+		targets = append(targets, t)
 	}
+	a.mu.Unlock()
+
 	var hits []AssistantSearchHit
-	for _, rec := range targets {
-		for _, m := range rec.Messages {
+	for _, t := range targets {
+		msgs := t.messages
+		if !t.loaded && t.diskPath != "" {
+			// 冷会话检索在无锁状态下临时读盘并即刻释放，既不阻塞主锁也不污染热会话 LRU 缓存
+			raw, err := os.ReadFile(t.diskPath)
+			if err != nil {
+				continue
+			}
+			var disk struct {
+				Messages []HubMessage `json:"messages"`
+			}
+			if json.Unmarshal(raw, &disk) != nil {
+				continue
+			}
+			msgs = disk.Messages
+		}
+		for _, m := range msgs {
 			if m.Role != "user" && m.Role != "assistant" {
 				continue
 			}
@@ -1969,9 +2090,9 @@ func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []s
 			snippet := buildSearchSnippet(body, terms[0], 180)
 			hits = append(hits, AssistantSearchHit{
 				Source:       "session",
-				SessionID:    rec.ID,
-				SessionTitle: rec.Title,
-				Archived:     rec.Archived,
+				SessionID:    t.id,
+				SessionTitle: t.title,
+				Archived:     t.archived,
 				MessageID:    m.ID,
 				Role:         m.Role,
 				Snippet:      snippet,
@@ -1980,7 +2101,6 @@ func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []s
 			})
 		}
 	}
-	a.mu.Unlock()
 
 	sort.Slice(hits, func(i, j int) bool {
 		if hits[i].Timestamp != hits[j].Timestamp {
