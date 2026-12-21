@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +26,7 @@ type AutomationRun struct {
 	Trigger    string `json:"trigger"` // schedule | manual
 	Status     string `json:"status"`  // running | ok | error | dispatched
 	SessionID  string `json:"sessionId,omitempty"`
+	Note       string `json:"note,omitempty"`
 	StartedAt  int64  `json:"startedAt"`
 	FinishedAt int64  `json:"finishedAt,omitempty"`
 	Error      string `json:"error,omitempty"`
@@ -32,61 +34,73 @@ type AutomationRun struct {
 
 // AutomationTask 表示一条托管在云端的定时自动化任务
 type AutomationTask struct {
-	ID            string          `json:"id"`
-	Name          string          `json:"name"`
-	Enabled       bool            `json:"enabled"`
-	NodeID        string          `json:"nodeId"`
-	ProjectDir    string          `json:"projectDir"`
-	Model         *ModelRef       `json:"model,omitempty"`
-	Prompt        string          `json:"prompt"`
-	ScheduleKind  string          `json:"scheduleKind"`           // daily | weekly | interval | once | cron
-	TimeOfDay     string          `json:"timeOfDay,omitempty"`    // HH:MM（北京时间）
-	Weekdays      []int           `json:"weekdays,omitempty"`     // 0=周日 .. 6=周六
-	IntervalMins  int             `json:"intervalMins,omitempty"` // >= 5 分钟
-	RunAt         int64           `json:"runAt,omitempty"`        // 单次触发 Unix 毫秒
-	CronExpr      string          `json:"cronExpr,omitempty"`     // 标准 5 段 Cron：分 时 日 月 周
+	ID                      string          `json:"id"`
+	Name                    string          `json:"name"`
+	Enabled                 bool            `json:"enabled"`
+	NodeID                  string          `json:"nodeId"`
+	ProjectDir              string          `json:"projectDir"`
+	Model                   *ModelRef       `json:"model,omitempty"`
+	Prompt                  string          `json:"prompt"`
+	ScheduleKind            string          `json:"scheduleKind"`           // daily | weekly | interval | once | cron
+	TimeOfDay               string          `json:"timeOfDay,omitempty"`    // HH:MM（北京时间）
+	Weekdays                []int           `json:"weekdays,omitempty"`     // 0=周日 .. 6=周六
+	IntervalMins            int             `json:"intervalMins,omitempty"` // >= 5 分钟
+	RunAt                   int64           `json:"runAt,omitempty"`        // 单次触发 Unix 毫秒
+	CronExpr                string          `json:"cronExpr,omitempty"`     // 标准 5 段 Cron：分 时 日 月 周
 	SessionMode             string          `json:"sessionMode"`                       // new_session | reuse_session
 	SessionID               string          `json:"sessionId,omitempty"`               // reuse_session 绑定的固定会话 ID
 	OriginSessionID         string          `json:"originSessionId,omitempty"`         // 派发/创建该自动化的来源会话 ID（用于待办与通知一键回到派发上下文）
 	PrecheckCmd             string          `json:"precheckCmd,omitempty"`             // 0-Token 前置探针命令（需显式输出 PRECHECK_OK_IDLE 才跳过唤醒 AI）
-	PrecheckTimeoutSec      int             `json:"precheckTimeoutSec,omitempty"`      // 探针超时秒数（默认 25s）
+	PrecheckTimeoutSec      int             `json:"precheckTimeoutSec,omitempty"`      // 探针/纯脚本超时秒数（默认 25s）
+	ScriptOnly              bool            `json:"scriptOnly,omitempty"`              // 纯脚本直投模式：0-Token 不拉起 agy，直接执行脚本并按规则投递通知
+	ScriptCmd               string          `json:"scriptCmd,omitempty"`               // 纯脚本执行命令（为空时自动回退使用 PrecheckCmd）
+	NotifyOn                string          `json:"notifyOn,omitempty"`                // 纯脚本通知策略：output（默认，非空闲或报错通知）| always | error | never
+	NotifyLevel             string          `json:"notifyLevel,omitempty"`             // 纯脚本正常通知级别：info（默认）| warn | urgent
+	JitterSec               int             `json:"jitterSec,omitempty"`               // 随机错峰抖动秒数（0..3600），避免整点多条任务同时触发
+	ConsecutiveFailures     int             `json:"consecutiveFailures,omitempty"`     // 连续失败次数（成功后自动清零）
+	CooldownUntil           int64           `json:"cooldownUntil,omitempty"`           // 连续失败退避冷却截止时间（Unix 毫秒）
 	LastPrecheckAt          int64           `json:"lastPrecheckAt,omitempty"`          // 最近一次探针执行时间戳
 	LastPrecheckStatus      string          `json:"lastPrecheckStatus,omitempty"`      // idle | triggered | error
 	LastPrecheckNote        string          `json:"lastPrecheckNote,omitempty"`        // 最近一次探针输出首行摘要
 	PrecheckSkipCount       int             `json:"precheckSkipCount,omitempty"`       // 累计 0-Token 跳过唤醒次数
 	LastPrecheckErrorWakeAt int64           `json:"lastPrecheckErrorWakeAt,omitempty"` // 上次探针报错唤醒 AI 的时间（同错 30m 防刷屏冷却）
 	LastSessionID           string          `json:"lastSessionId,omitempty"`
-	LastRunAt     int64           `json:"lastRunAt,omitempty"`
-	LastStatus    string          `json:"lastStatus,omitempty"` // running | ok | error
-	LastError     string          `json:"lastError,omitempty"`
-	NextRunAt     int64           `json:"nextRunAt,omitempty"`
-	RunCount      int             `json:"runCount"`
-	RecentRuns    []AutomationRun `json:"recentRuns,omitempty"`
-	CreatedAt     int64           `json:"createdAt"`
-	UpdatedAt     int64           `json:"updatedAt"`
+	LastRunAt               int64           `json:"lastRunAt,omitempty"`
+	LastStatus              string          `json:"lastStatus,omitempty"` // running | ok | error
+	LastError               string          `json:"lastError,omitempty"`
+	NextRunAt               int64           `json:"nextRunAt,omitempty"`
+	RunCount                int             `json:"runCount"`
+	RecentRuns              []AutomationRun `json:"recentRuns,omitempty"`
+	CreatedAt               int64           `json:"createdAt"`
+	UpdatedAt               int64           `json:"updatedAt"`
 }
 
 // AutomationInput 用于创建或更新自动化任务
 type AutomationInput struct {
-	Name         *string   `json:"name"`
-	Enabled      *bool     `json:"enabled"`
-	NodeID       *string   `json:"nodeId"`
-	ProjectDir   *string   `json:"projectDir"`
-	Model        *ModelRef `json:"model"`
-	ClearModel   bool      `json:"clearModel,omitempty"`
-	Prompt       *string   `json:"prompt"`
-	ScheduleKind *string   `json:"scheduleKind"`
-	TimeOfDay    *string   `json:"timeOfDay"`
-	Weekdays     []int     `json:"weekdays"`
-	HasWeekdays  bool      `json:"-"`
-	IntervalMins *int      `json:"intervalMins"`
-	RunAt        *int64    `json:"runAt"`
-	CronExpr     *string   `json:"cronExpr"`
+	Name               *string   `json:"name"`
+	Enabled            *bool     `json:"enabled"`
+	NodeID             *string   `json:"nodeId"`
+	ProjectDir         *string   `json:"projectDir"`
+	Model              *ModelRef `json:"model"`
+	ClearModel         bool      `json:"clearModel,omitempty"`
+	Prompt             *string   `json:"prompt"`
+	ScheduleKind       *string   `json:"scheduleKind"`
+	TimeOfDay          *string   `json:"timeOfDay"`
+	Weekdays           []int     `json:"weekdays"`
+	HasWeekdays        bool      `json:"-"`
+	IntervalMins       *int      `json:"intervalMins"`
+	RunAt              *int64    `json:"runAt"`
+	CronExpr           *string   `json:"cronExpr"`
 	SessionMode        *string   `json:"sessionMode"`
 	SessionID          *string   `json:"sessionId"`
 	OriginSessionID    *string   `json:"originSessionId"`
 	PrecheckCmd        *string   `json:"precheckCmd"`
 	PrecheckTimeoutSec *int      `json:"precheckTimeoutSec"`
+	ScriptOnly         *bool     `json:"scriptOnly"`
+	ScriptCmd          *string   `json:"scriptCmd"`
+	NotifyOn           *string   `json:"notifyOn"`
+	NotifyLevel        *string   `json:"notifyLevel"`
+	JitterSec          *int      `json:"jitterSec"`
 }
 
 type automationFileStore struct {
@@ -102,9 +116,12 @@ type AutomationManager struct {
 	brain          AgentAdapter
 	nodes          *NodeManager
 	archive        *ChatArchive
+	todos          *TodoManager
+	notepad        *AutomationNotepad
 	tasks          map[string]*AutomationTask
 	running        map[string]bool
 	nowFn          func() time.Time
+	jitterFn       func(maxSec int) int
 	precheckRunner func(ctx context.Context, cmd string) (stdout string, stderr string, exitCode int, err error)
 }
 
@@ -116,12 +133,18 @@ func loadBeijingLocation() *time.Location {
 }
 
 func NewAutomationManager(filePath string, brain AgentAdapter, nodes *NodeManager, archive *ChatArchive) (*AutomationManager, error) {
+	defaultNotepadPath := filepath.Join(filepath.Dir(filePath), "automation-notepad.json")
+	notepad, err := NewAutomationNotepad(defaultNotepadPath)
+	if err != nil {
+		return nil, err
+	}
 	m := &AutomationManager{
 		filePath: filePath,
 		loc:      loadBeijingLocation(),
 		brain:    brain,
 		nodes:    nodes,
 		archive:  archive,
+		notepad:  notepad,
 		tasks:    make(map[string]*AutomationTask),
 		running:  make(map[string]bool),
 		nowFn:    time.Now,
@@ -130,6 +153,33 @@ func NewAutomationManager(filePath string, brain AgentAdapter, nodes *NodeManage
 		return nil, err
 	}
 	return m, nil
+}
+
+// SetTodos 挂载待办与通知管理器，供纯脚本直投（ScriptOnly）任务零 Token 投递系统通知。
+func (m *AutomationManager) SetTodos(todos *TodoManager) {
+	m.mu.Lock()
+	m.todos = todos
+	m.mu.Unlock()
+}
+
+// SetNotepadPath 指定自动化任务游标 KV 文件路径并重新加载。
+func (m *AutomationManager) SetNotepadPath(path string) error {
+	np, err := NewAutomationNotepad(path)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.notepad = np
+	m.mu.Unlock()
+	return nil
+}
+
+// Notepad 返回自动化任务游标 KV 管理器。
+func (m *AutomationManager) Notepad() *AutomationNotepad {
+	m.mu.Lock()
+	np := m.notepad
+	m.mu.Unlock()
+	return np
 }
 
 func genAutoID(prefix string) string {
@@ -485,13 +535,138 @@ func ComputeNextRun(t *AutomationTask, from time.Time, loc *time.Location) (time
 	}
 }
 
+func normalizeJitterSec(sec int) int {
+	if sec <= 0 {
+		return 0
+	}
+	if sec > 3600 {
+		return 3600
+	}
+	return sec
+}
+
+func normalizeNotifyOn(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "output":
+		return "output", nil
+	case "always", "error", "never":
+		return strings.ToLower(strings.TrimSpace(raw)), nil
+	default:
+		return "", fmt.Errorf("不支持的纯脚本通知策略: %s（仅支持 output / always / error / never）", raw)
+	}
+}
+
+func normalizeNotifyLevel(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "info", "normal":
+		return "info", nil
+	case "warn", "warning":
+		return "warn", nil
+	case "urgent", "critical":
+		return "urgent", nil
+	default:
+		return "", fmt.Errorf("不支持的通知级别: %s（仅支持 info / warn / urgent）", raw)
+	}
+}
+
+// failureCooldownDuration 根据连续失败次数计算退避冷却时长（第 2 次起退避，防高频任务故障时告警轰炸）。
+func failureCooldownDuration(consecutiveFailures int) time.Duration {
+	switch {
+	case consecutiveFailures < 2:
+		return 0
+	case consecutiveFailures == 2:
+		return 15 * time.Minute
+	case consecutiveFailures == 3:
+		return 30 * time.Minute
+	case consecutiveFailures == 4:
+		return 60 * time.Minute
+	case consecutiveFailures == 5:
+		return 120 * time.Minute
+	default:
+		return 360 * time.Minute
+	}
+}
+
+// recordRunOutcomeLocked 更新任务的连续失败计数与退避冷却截止时间（调用方必须已持有 m.mu）。
+func recordRunOutcomeLocked(cur *AutomationTask, nowMs int64, succeeded bool) {
+	if cur == nil {
+		return
+	}
+	if succeeded {
+		cur.ConsecutiveFailures = 0
+		cur.CooldownUntil = 0
+		return
+	}
+	cur.ConsecutiveFailures++
+	if d := failureCooldownDuration(cur.ConsecutiveFailures); d > 0 {
+		cur.CooldownUntil = nowMs + d.Milliseconds()
+	}
+}
+
+func (m *AutomationManager) pickJitterSec(maxSec int) int {
+	maxSec = normalizeJitterSec(maxSec)
+	if maxSec <= 0 {
+		return 0
+	}
+	if m.jitterFn != nil {
+		v := m.jitterFn(maxSec)
+		if v < 0 {
+			return 0
+		}
+		if v > maxSec {
+			return maxSec
+		}
+		return v
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxSec+1)))
+	if err != nil {
+		return 0
+	}
+	return int(n.Int64())
+}
+
+// computeNextRunWithJitter 计算下一次触发时刻；若配置了 JitterSec（且非单次定时），叠加随机错峰秒数避免整点并发洪峰。
+func (m *AutomationManager) computeNextRunWithJitter(t *AutomationTask, from time.Time) (time.Time, error) {
+	next, err := ComputeNextRun(t, from, m.loc)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if t != nil && t.JitterSec > 0 && t.ScheduleKind != "once" {
+		if offset := m.pickJitterSec(t.JitterSec); offset > 0 {
+			next = next.Add(time.Duration(offset) * time.Second)
+		}
+	}
+	return next, nil
+}
+
 func (m *AutomationManager) validateAndNormalize(t *AutomationTask, now time.Time) error {
 	t.Name = strings.TrimSpace(t.Name)
 	if t.Name == "" {
 		return errors.New("任务名称不能为空")
 	}
 	t.Prompt = strings.TrimSpace(t.Prompt)
-	if t.Prompt == "" {
+	t.ScriptCmd = strings.TrimSpace(t.ScriptCmd)
+	t.PrecheckCmd = strings.TrimSpace(t.PrecheckCmd)
+	t.JitterSec = normalizeJitterSec(t.JitterSec)
+	if t.NotifyOn != "" {
+		normOn, err := normalizeNotifyOn(t.NotifyOn)
+		if err != nil {
+			return err
+		}
+		t.NotifyOn = normOn
+	}
+	if t.NotifyLevel != "" {
+		normLvl, err := normalizeNotifyLevel(t.NotifyLevel)
+		if err != nil {
+			return err
+		}
+		t.NotifyLevel = normLvl
+	}
+	if t.ScriptOnly {
+		if t.ScriptCmd == "" && t.PrecheckCmd == "" {
+			return errors.New("纯脚本直投模式（scriptOnly）必须配置 scriptCmd 或 precheckCmd")
+		}
+	} else if t.Prompt == "" {
 		return errors.New("执行指令（Prompt）不能为空")
 	}
 	t.NodeID = strings.TrimSpace(t.NodeID)
@@ -541,7 +716,7 @@ func (m *AutomationManager) validateAndNormalize(t *AutomationTask, now time.Tim
 		t.Weekdays = dedup
 	}
 	if t.Enabled {
-		next, err := ComputeNextRun(t, now, m.loc)
+		next, err := m.computeNextRunWithJitter(t, now)
 		if err != nil {
 			return err
 		}
@@ -642,6 +817,21 @@ func (m *AutomationManager) Create(in AutomationInput) (*AutomationTask, error) 
 	if in.PrecheckTimeoutSec != nil {
 		t.PrecheckTimeoutSec = normalizePrecheckTimeout(*in.PrecheckTimeoutSec)
 	}
+	if in.ScriptOnly != nil {
+		t.ScriptOnly = *in.ScriptOnly
+	}
+	if in.ScriptCmd != nil {
+		t.ScriptCmd = strings.TrimSpace(*in.ScriptCmd)
+	}
+	if in.NotifyOn != nil {
+		t.NotifyOn = strings.TrimSpace(*in.NotifyOn)
+	}
+	if in.NotifyLevel != nil {
+		t.NotifyLevel = strings.TrimSpace(*in.NotifyLevel)
+	}
+	if in.JitterSec != nil {
+		t.JitterSec = normalizeJitterSec(*in.JitterSec)
+	}
 	if t.SessionMode == "new_session" {
 		t.SessionID = ""
 	}
@@ -740,6 +930,26 @@ func (m *AutomationManager) Update(id string, in AutomationInput) (*AutomationTa
 	if in.PrecheckTimeoutSec != nil {
 		cand.PrecheckTimeoutSec = normalizePrecheckTimeout(*in.PrecheckTimeoutSec)
 	}
+	if in.ScriptOnly != nil {
+		cand.ScriptOnly = *in.ScriptOnly
+	}
+	if in.ScriptCmd != nil {
+		cand.ScriptCmd = strings.TrimSpace(*in.ScriptCmd)
+	}
+	if in.NotifyOn != nil {
+		cand.NotifyOn = strings.TrimSpace(*in.NotifyOn)
+	}
+	if in.NotifyLevel != nil {
+		cand.NotifyLevel = strings.TrimSpace(*in.NotifyLevel)
+	}
+	if in.JitterSec != nil {
+		cand.JitterSec = normalizeJitterSec(*in.JitterSec)
+	}
+	// 用户重新启用或修改了脚本/指令配置时，自动清零连续失败退避冷却以便立刻生效
+	if (!cur.Enabled && cand.Enabled) || in.ScriptCmd != nil || in.PrecheckCmd != nil || in.Prompt != nil {
+		cand.ConsecutiveFailures = 0
+		cand.CooldownUntil = 0
+	}
 	if cand.SessionMode == "new_session" {
 		cand.SessionID = ""
 	}
@@ -783,8 +993,12 @@ func (m *AutomationManager) Delete(id string) error {
 		return fmt.Errorf("删除自动化任务失败: %w", err)
 	}
 	clearSIDs := m.collectUnboundSessionIDsLocked(prev.SessionID, prev.LastSessionID)
+	np := m.notepad
 	m.mu.Unlock()
 
+	if np != nil {
+		_ = np.ClearJob(id)
+	}
 	for _, sid := range clearSIDs {
 		m.clearSessionAlarmPrefix(sid)
 	}
@@ -882,11 +1096,24 @@ func (m *AutomationManager) tickDueTasks() {
 		if m.running[id] {
 			continue
 		}
+		// 连续失败冷却期内跳过本次定时调度（防故障告警轰炸），并平滑推算冷却后的下一次计划时间
+		if t.CooldownUntil > 0 && nowMs < t.CooldownUntil {
+			if t.ScheduleKind != "once" {
+				cdTime := time.UnixMilli(t.CooldownUntil).In(m.loc)
+				if next, err := m.computeNextRunWithJitter(t, cdTime); err == nil {
+					t.NextRunAt = next.UnixMilli()
+				}
+			} else {
+				t.NextRunAt = t.CooldownUntil
+			}
+			dirty = true
+			continue
+		}
 		// 立即推进下一次触发时间，避免重复派发
 		if t.ScheduleKind == "once" {
 			t.Enabled = false
 			t.NextRunAt = 0
-		} else if next, err := ComputeNextRun(t, now.Add(time.Second), m.loc); err == nil {
+		} else if next, err := m.computeNextRunWithJitter(t, now.Add(time.Second)); err == nil {
 			t.NextRunAt = next.UnixMilli()
 		} else {
 			t.Enabled = false
@@ -911,6 +1138,222 @@ func (m *AutomationManager) tickDueTasks() {
 	}
 }
 
+type autoScriptEnvKey struct{}
+
+type autoScriptEnv struct {
+	TaskID      string
+	TaskName    string
+	NotepadPath string
+}
+
+func (m *AutomationManager) withScriptEnv(ctx context.Context, snap *AutomationTask) context.Context {
+	npPath := ""
+	if m.notepad != nil {
+		npPath = m.notepad.filePath
+	}
+	return context.WithValue(ctx, autoScriptEnvKey{}, autoScriptEnv{
+		TaskID:      snap.ID,
+		TaskName:    snap.Name,
+		NotepadPath: npPath,
+	})
+}
+
+// deliverScriptNotice 将纯脚本直投任务的有效输出或异常直接写入系统待办与通知（自动同步邮件），0-Token 不启动 AI。
+func (m *AutomationManager) deliverScriptNotice(snap *AutomationTask, title, detail, level string) {
+	m.mu.Lock()
+	todos := m.todos
+	m.mu.Unlock()
+	if todos == nil {
+		log.Printf("[automation:script-only] 任务 %s (%s) 触发通知 [%s]: %s | %s", snap.Name, snap.ID, level, title, detail)
+		return
+	}
+	kind := "notice"
+	src := fmt.Sprintf("自动化(纯脚本): %s", snap.Name)
+	safeTitle := truncatePrecheckRunes(strings.TrimSpace(title), 24)
+	safeDetail := truncatePrecheckRunes(strings.TrimSpace(detail), 150)
+	if safeTitle == "" {
+		safeTitle = truncatePrecheckRunes(snap.Name, 24)
+	}
+	in := TodoInput{
+		Kind:     &kind,
+		Title:    &safeTitle,
+		Detail:   &safeDetail,
+		Priority: &level,
+		Source:   &src,
+	}
+	if strings.TrimSpace(snap.OriginSessionID) != "" {
+		origin := strings.TrimSpace(snap.OriginSessionID)
+		in.OriginSessionID = &origin
+	}
+	if _, _, err := todos.Create(in); err != nil {
+		log.Printf("[automation:script-only] 投递系统通知失败 (%s): %v", snap.ID, err)
+	}
+}
+
+// runScriptOnly 执行 0-Token 纯脚本直投任务，全程不创建会话、不拉起 agy 进程。
+func (m *AutomationManager) runScriptOnly(ctx context.Context, snap *AutomationTask, runID, trigger string, startedAt time.Time) (string, *AutomationTask, error) {
+	cmdStr := strings.TrimSpace(snap.ScriptCmd)
+	if cmdStr == "" {
+		cmdStr = strings.TrimSpace(snap.PrecheckCmd)
+	}
+	if cmdStr == "" {
+		return "", nil, errors.New("纯脚本任务未配置可执行命令")
+	}
+
+	pTimeout := time.Duration(normalizePrecheckTimeout(snap.PrecheckTimeoutSec)) * time.Second
+	pctx, pcancel := context.WithTimeout(m.withScriptEnv(ctx, snap), pTimeout)
+	runner := m.precheckRunner
+	if runner == nil {
+		runner = runPrecheckShell
+	}
+	pOut, pErrStr, pCode, pErr := runner(pctx, cmdStr)
+	pcancel()
+
+	finishedAt := m.nowFn().In(m.loc).UnixMilli()
+	trimmedOut := strings.TrimSpace(pOut)
+	firstLine := firstNonEmptyLine(trimmedOut)
+	notifyOn, _ := normalizeNotifyOn(snap.NotifyOn)
+	notifyLevel, _ := normalizeNotifyLevel(snap.NotifyLevel)
+
+	if pErr == nil && pCode == 0 {
+		isIdle := trimmedOut == "" || strings.HasPrefix(firstLine, "PRECHECK_OK_IDLE") || strings.HasPrefix(firstLine, "SCRIPT_OK_SILENT")
+		note := firstLine
+		if strings.HasPrefix(firstLine, "PRECHECK_OK_IDLE") {
+			note = strings.TrimSpace(strings.TrimPrefix(firstLine, "PRECHECK_OK_IDLE"))
+			if note == "" {
+				note = "纯脚本核验空闲"
+			}
+		} else if strings.HasPrefix(firstLine, "SCRIPT_OK_SILENT") {
+			note = strings.TrimSpace(strings.TrimPrefix(firstLine, "SCRIPT_OK_SILENT"))
+			if note == "" {
+				note = "纯脚本执行完成（静默）"
+			}
+		} else if strings.HasPrefix(firstLine, "PRECHECK_TRIGGER") {
+			note = strings.TrimSpace(strings.TrimPrefix(firstLine, "PRECHECK_TRIGGER"))
+			if note == "" {
+				note = "纯脚本命中触发"
+			}
+		}
+		if note == "" {
+			note = "纯脚本执行完成（无输出）"
+		}
+		note = truncatePrecheckRunes(note, 180)
+
+		runRec := AutomationRun{
+			ID:         runID,
+			Trigger:    trigger,
+			Status:     "ok",
+			Note:       note,
+			StartedAt:  startedAt.UnixMilli(),
+			FinishedAt: finishedAt,
+		}
+		m.mu.Lock()
+		var outTask *AutomationTask
+		if cur, exists := m.tasks[snap.ID]; exists {
+			cur.LastRunAt = startedAt.UnixMilli()
+			cur.LastStatus = "ok"
+			cur.LastError = ""
+			cur.LastPrecheckAt = finishedAt
+			cur.LastPrecheckNote = note
+			if isIdle {
+				cur.LastPrecheckStatus = "idle"
+				cur.PrecheckSkipCount++
+			} else {
+				cur.LastPrecheckStatus = "triggered"
+			}
+			cur.LastPrecheckErrorWakeAt = 0
+			cur.RunCount++
+			recordRunOutcomeLocked(cur, finishedAt, true)
+			cur.RecentRuns = append([]AutomationRun{runRec}, cur.RecentRuns...)
+			if len(cur.RecentRuns) > 10 {
+				cur.RecentRuns = cur.RecentRuns[:10]
+			}
+			cur.UpdatedAt = finishedAt
+			_ = m.saveLocked()
+			outTask = cloneAutomationTask(cur)
+		}
+		m.mu.Unlock()
+
+		shouldNotify := notifyOn == "always" || (notifyOn == "output" && !isIdle)
+		if shouldNotify {
+			detail := trimmedOut
+			if strings.HasPrefix(firstLine, "PRECHECK_TRIGGER") {
+				lines := strings.SplitN(trimmedOut, "\n", 2)
+				head := strings.TrimSpace(strings.TrimPrefix(lines[0], "PRECHECK_TRIGGER"))
+				if len(lines) == 2 && strings.TrimSpace(lines[1]) != "" {
+					if head != "" {
+						detail = head + "\n" + strings.TrimSpace(lines[1])
+					} else {
+						detail = strings.TrimSpace(lines[1])
+					}
+				} else if head != "" {
+					detail = head
+				}
+			}
+			if detail == "" {
+				detail = note
+			}
+			m.deliverScriptNotice(snap, snap.Name, detail, notifyLevel)
+		}
+		m.notifyChanged("script_ok", snap.ID)
+		return "", outTask, nil
+	}
+
+	// 纯脚本执行失败：累进连续失败次数并启动指数退避冷却，按配置发送告警通知
+	errReason := firstNonEmptyLine(strings.TrimSpace(pErrStr))
+	if errReason == "" && firstLine != "" {
+		errReason = firstLine
+	}
+	if errReason == "" && pErr != nil {
+		errReason = pErr.Error()
+	}
+	if errReason == "" {
+		errReason = fmt.Sprintf("脚本非零退出 (exit=%d)", pCode)
+	}
+	errSummary := truncatePrecheckRunes(fmt.Sprintf("exit=%d: %s", pCode, errReason), 180)
+	runRec := AutomationRun{
+		ID:         runID,
+		Trigger:    trigger,
+		Status:     "error",
+		Error:      errSummary,
+		StartedAt:  startedAt.UnixMilli(),
+		FinishedAt: finishedAt,
+	}
+
+	var failures int
+	var outTask *AutomationTask
+	m.mu.Lock()
+	if cur, exists := m.tasks[snap.ID]; exists {
+		cur.LastRunAt = startedAt.UnixMilli()
+		cur.LastStatus = "error"
+		cur.LastError = errSummary
+		cur.LastPrecheckAt = finishedAt
+		cur.LastPrecheckStatus = "error"
+		cur.LastPrecheckNote = errSummary
+		recordRunOutcomeLocked(cur, finishedAt, false)
+		failures = cur.ConsecutiveFailures
+		cur.RecentRuns = append([]AutomationRun{runRec}, cur.RecentRuns...)
+		if len(cur.RecentRuns) > 10 {
+			cur.RecentRuns = cur.RecentRuns[:10]
+		}
+		cur.UpdatedAt = finishedAt
+		_ = m.saveLocked()
+		outTask = cloneAutomationTask(cur)
+	}
+	m.mu.Unlock()
+
+	if notifyOn != "never" {
+		errLevel := "warn"
+		if failures >= 3 {
+			errLevel = "urgent"
+		}
+		detail := fmt.Sprintf("纯脚本执行失败（连续第 %d 次）：%s", failures, errSummary)
+		m.deliverScriptNotice(snap, snap.Name+"异常", detail, errLevel)
+	}
+	m.notifyChanged("script_error", snap.ID)
+	return "", outTask, fmt.Errorf("纯脚本任务执行失败: %s", errSummary)
+}
+
 // RunNow 立即执行指定自动化任务（支持手动测试与定时触发）
 func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (string, *AutomationTask, error) {
 	if trigger == "" {
@@ -931,7 +1374,7 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 	snap := cloneAutomationTask(t)
 	now := m.nowFn().In(m.loc)
 	runID := genAutoID("run")
-	if snap.PrecheckCmd == "" {
+	if snap.PrecheckCmd == "" && !snap.ScriptOnly {
 		t.LastRunAt = now.UnixMilli()
 		t.LastStatus = "running"
 		t.LastError = ""
@@ -949,12 +1392,16 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		m.mu.Unlock()
 	}()
 
+	if snap.ScriptOnly {
+		return m.runScriptOnly(ctx, snap, runID, trigger, now)
+	}
+
 	// 0. 若配置了 0-Token 前置探针：仅当显式输出 PRECHECK_OK_IDLE 且 exit 0 时跳过唤醒 AI；
 	//    命中事件（PRECHECK_TRIGGER）或任何探针失败/超时/缺少成功标记时均唤醒 AI 处理（同错定时 30 分钟冷却防刷屏）。
 	var precheckPrefix string
 	if snap.PrecheckCmd != "" {
 		pTimeout := time.Duration(normalizePrecheckTimeout(snap.PrecheckTimeoutSec)) * time.Second
-		pctx, pcancel := context.WithTimeout(ctx, pTimeout)
+		pctx, pcancel := context.WithTimeout(m.withScriptEnv(ctx, snap), pTimeout)
 		runner := m.precheckRunner
 		if runner == nil {
 			runner = runPrecheckShell
@@ -979,6 +1426,7 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 				cur.LastPrecheckNote = truncatePrecheckRunes(note, 180)
 				cur.PrecheckSkipCount++
 				cur.LastPrecheckErrorWakeAt = 0
+				recordRunOutcomeLocked(cur, nowMs, true)
 				cur.UpdatedAt = nowMs
 				_ = m.saveLocked()
 				outTask = cloneAutomationTask(cur)
@@ -1154,6 +1602,11 @@ func (m *AutomationManager) RunNow(ctx context.Context, id, trigger string) (str
 		}
 		if runErr == nil {
 			cur.RunCount++
+			if completion == nil {
+				recordRunOutcomeLocked(cur, finishedAt, true)
+			}
+		} else {
+			recordRunOutcomeLocked(cur, finishedAt, false)
 		}
 		cur.RecentRuns = append([]AutomationRun{runRec}, cur.RecentRuns...)
 		if len(cur.RecentRuns) > 10 {
@@ -1210,6 +1663,9 @@ func (m *AutomationManager) awaitRun(id, runID string, completion <-chan error) 
 		if errors.Is(err, context.Canceled) {
 			r.Error = "本轮执行已中断"
 		}
+		recordRunOutcomeLocked(t, r.FinishedAt, false)
+	} else {
+		recordRunOutcomeLocked(t, r.FinishedAt, true)
 	}
 	t.LastStatus, t.LastError, t.UpdatedAt = r.Status, r.Error, r.FinishedAt
 	if err := m.saveLocked(); err != nil {
@@ -1303,11 +1759,21 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// runPrecheckShell 在云端本机执行 0-Token 前置探针脚本（限时与限流输出，避免阻塞）
+// runPrecheckShell 在云端本机执行 0-Token 前置探针或纯脚本直投命令（限时与限流输出，避免阻塞）
 func runPrecheckShell(ctx context.Context, cmdStr string) (string, string, int, error) {
 	cmd := exec.CommandContext(ctx, "bash", "-lc", cmdStr)
 	if st, err := os.Stat("/opt/remote-agent-hub/workspace"); err == nil && st.IsDir() {
 		cmd.Dir = "/opt/remote-agent-hub/workspace"
+	}
+	if envMeta, ok := ctx.Value(autoScriptEnvKey{}).(autoScriptEnv); ok {
+		env := append(os.Environ(),
+			"LINK_AUTO_TASK_ID="+envMeta.TaskID,
+			"LINK_AUTO_TASK_NAME="+envMeta.TaskName,
+		)
+		if envMeta.NotepadPath != "" {
+			env = append(env, "LINK_AUTO_NOTEPAD_PATH="+envMeta.NotepadPath)
+		}
+		cmd.Env = env
 	}
 	stdout := &limitedBuffer{max: 8192}
 	stderr := &limitedBuffer{max: 4096}

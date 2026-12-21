@@ -125,7 +125,7 @@
       const policy = {
         assistantId: a.id,
         concurrencyMode: a.concurrencyMode || "parallel",
-        maxConcurrency: a.maxConcurrency || 3,
+        maxConcurrency: a.maxConcurrency || 5,
       };
       if (a.sessionId && a.sessionExists) {
         ids.add(a.sessionId);
@@ -447,7 +447,7 @@
     const concMode = readVal("ast-f-concurrency");
     if (concMode !== null) ui.draft.concurrencyMode = concMode;
     const maxConc = readVal("ast-f-max-conc");
-    if (maxConc !== null) ui.draft.maxConcurrency = Math.max(1, Math.min(5, parseInt(maxConc, 10) || 3));
+    if (maxConc !== null) ui.draft.maxConcurrency = Math.max(1, Math.min(8, parseInt(maxConc, 10) || 5));
     const autoWL = $("ast-f-autoworklog");
     if (autoWL) ui.draft.autoWorklog = Boolean(autoWL.checked);
   }
@@ -817,7 +817,7 @@
       projectDir: bridge()?.getActiveProjectDir?.() || "",
       model: null,
       concurrencyMode: "parallel",
-      maxConcurrency: 3,
+      maxConcurrency: 5,
       autoWorklog: true,
       persona: "",
       memory: "",
@@ -849,7 +849,7 @@
         projectDir: detail.projectDir || "",
         model: detail.model ? { ...detail.model } : null,
         concurrencyMode: detail.concurrencyMode || "parallel",
-        maxConcurrency: detail.maxConcurrency || 3,
+        maxConcurrency: detail.maxConcurrency || 5,
         autoWorklog: detail.autoWorklog !== false,
         persona: detail.persona || "",
         memory: detail.memory || "",
@@ -898,7 +898,7 @@
         nodeId: d.nodeId || "mac",
         projectDir: String(d.projectDir || "").trim(),
         concurrencyMode: d.concurrencyMode || "parallel",
-        maxConcurrency: Math.max(1, Math.min(5, Number(d.maxConcurrency || 3))),
+        maxConcurrency: Math.max(1, Math.min(8, Number(d.maxConcurrency || 5))),
         autoWorklog: d.autoWorklog !== false,
         persona: d.persona != null ? String(d.persona) : undefined,
         memory: d.memory != null ? String(d.memory) : undefined,

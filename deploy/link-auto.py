@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -94,6 +95,25 @@ class HubClient:
     def delete_task(self, task_id: str):
         return self._req("DELETE", f"/hub/api/automations/{task_id}")
 
+    def notepad_list(self, job_id: str):
+        jid = urllib.parse.quote(job_id, safe="")
+        return self._req("GET", f"/hub/api/automations/{jid}/notepad")
+
+    def notepad_get(self, job_id: str, key: str):
+        jid = urllib.parse.quote(job_id, safe="")
+        k = urllib.parse.quote(key, safe="")
+        return self._req("GET", f"/hub/api/automations/{jid}/notepad/{k}")
+
+    def notepad_set(self, job_id: str, key: str, value: str):
+        jid = urllib.parse.quote(job_id, safe="")
+        k = urllib.parse.quote(key, safe="")
+        return self._req("PUT", f"/hub/api/automations/{jid}/notepad/{k}", {"value": value})
+
+    def notepad_delete(self, job_id: str, key: str):
+        jid = urllib.parse.quote(job_id, safe="")
+        k = urllib.parse.quote(key, safe="")
+        return self._req("DELETE", f"/hub/api/automations/{jid}/notepad/{k}")
+
 
 def parse_duration_minutes(spec: str) -> int:
     s = spec.strip().lower()
@@ -137,9 +157,19 @@ def fmt_ts(ms: int) -> str:
 
 
 def build_common_payload(args) -> dict:
+    script_only = bool(getattr(args, "script_only", False))
+    script_cmd = (getattr(args, "script_cmd", "") or "").strip()
+    precheck_cmd = (args.precheck or "").strip()
+    prompt_text = (args.prompt or "").strip()
+    if script_only:
+        if not script_cmd and not precheck_cmd:
+            raise ValueError("启用 --script-only 纯脚本模式时必须指定 --script-cmd 或 --precheck")
+    elif not prompt_text:
+        raise ValueError("非纯脚本任务必须提供 --prompt 执行指令")
+
     payload = {
         "name": args.name.strip(),
-        "prompt": args.prompt.strip(),
+        "prompt": prompt_text,
         "nodeId": args.node.strip(),
         "enabled": True,
     }
@@ -152,10 +182,20 @@ def build_common_payload(args) -> dict:
         payload["sessionMode"] = args.session_mode
     if args.origin_session:
         payload["originSessionId"] = args.origin_session.strip()
-    if args.precheck:
-        payload["precheckCmd"] = args.precheck.strip()
+    if precheck_cmd:
+        payload["precheckCmd"] = precheck_cmd
     if args.precheck_timeout:
         payload["precheckTimeoutSec"] = args.precheck_timeout
+    if script_only:
+        payload["scriptOnly"] = True
+    if script_cmd:
+        payload["scriptCmd"] = script_cmd
+    if getattr(args, "notify_on", ""):
+        payload["notifyOn"] = args.notify_on
+    if getattr(args, "notify_level", ""):
+        payload["notifyLevel"] = args.notify_level
+    if getattr(args, "jitter", 0) and args.jitter > 0:
+        payload["jitterSec"] = int(args.jitter)
     if args.provider and not args.model.strip():
         raise ValueError("指定 --provider 时请同时指定 --model")
     if args.model:
@@ -165,13 +205,18 @@ def build_common_payload(args) -> dict:
 
 def add_common_create_args(p: argparse.ArgumentParser):
     p.add_argument("--name", required=True, help="任务名称（会直接展示在左侧 ⏰ 自动化列表）")
-    p.add_argument("--prompt", required=True, help="到点自动发送给 Agent 的完整执行指令")
+    p.add_argument("--prompt", default="", help="到点自动发送给 Agent 的完整执行指令（--script-only 模式下可留空）")
     p.add_argument("--node", default="mac", help="目标设备 ID、名称或别称（如 mac / win / 家里台式机 / cloud），默认 mac")
     p.add_argument("--dir", default="", help="目标工作目录（建议显式指定）")
     p.add_argument("--session", default="", help="绑定当前会话 ID（传入则自动启用 reuse_session 回到原对话继续）")
     p.add_argument("--origin-session", default="", help="记录派发该自动化的来源会话 ID（用于待办/通知一键回到派发上下文）")
     p.add_argument("--precheck", default="", help="0-Token 前置探针命令（仅输出 PRECHECK_OK_IDLE 时跳过唤醒 AI）")
-    p.add_argument("--precheck-timeout", type=int, default=0, help="前置探针超时秒数（默认 25s）")
+    p.add_argument("--precheck-timeout", type=int, default=0, help="前置探针或纯脚本超时秒数（默认 25s）")
+    p.add_argument("--script-only", action="store_true", help="纯脚本直投模式（0-Token 不拉起 agy，直接运行脚本并按规则投递通知）")
+    p.add_argument("--script-cmd", default="", help="纯脚本直投执行命令（与 --script-only 搭配，未传时自动复用 --precheck）")
+    p.add_argument("--notify-on", choices=["output", "always", "error", "never"], default="", help="纯脚本通知时机（默认 output）")
+    p.add_argument("--notify-level", choices=["info", "warn", "urgent"], default="", help="纯脚本正常通知级别（默认 info）")
+    p.add_argument("--jitter", type=int, default=0, help="随机错峰抖动秒数（0~3600），避免整点并发洪峰")
     p.add_argument(
         "--session-mode",
         default="new_session",
@@ -220,6 +265,30 @@ def main():
         p_act.add_argument("id", help="自动化任务 ID（如 auto_...）")
         p_act.add_argument("--json", action="store_true")
 
+    p_np = sub.add_parser("notepad", help="读写自动化任务轻量游标 KV（用于纯脚本去重与续扫）")
+    np_sub = p_np.add_subparsers(dest="np_cmd", required=True)
+
+    p_np_list = np_sub.add_parser("list", help="列出指定任务的全部游标键值对")
+    p_np_list.add_argument("job_id", help="自动化任务 ID（如 auto_...）")
+    p_np_list.add_argument("--json", action="store_true")
+
+    p_np_get = np_sub.add_parser("get", help="读取指定任务的某个游标键")
+    p_np_get.add_argument("job_id", help="自动化任务 ID")
+    p_np_get.add_argument("key", help="游标键名")
+    p_np_get.add_argument("--default", default="", help="键不存在时返回的默认值")
+    p_np_get.add_argument("--json", action="store_true")
+
+    p_np_set = np_sub.add_parser("set", help="写入或更新指定任务的游标键值")
+    p_np_set.add_argument("job_id", help="自动化任务 ID")
+    p_np_set.add_argument("key", help="游标键名")
+    p_np_set.add_argument("value", help="游标值")
+    p_np_set.add_argument("--json", action="store_true")
+
+    p_np_del = np_sub.add_parser("delete", help="删除指定任务的单个游标键")
+    p_np_del.add_argument("job_id", help="自动化任务 ID")
+    p_np_del.add_argument("key", help="游标键名")
+    p_np_del.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     password = load_env_value("OPENCODE_SERVER_PASSWORD")
     if not password:
@@ -241,12 +310,63 @@ def main():
             for t in tasks:
                 st = "启用" if t.get("enabled") else "暂停"
                 sid = t.get("sessionId") or "-"
+                extras = []
+                if t.get("scriptOnly"):
+                    extras.append("纯脚本0-Token")
+                if t.get("jitterSec"):
+                    extras.append(f"jitter={t['jitterSec']}s")
+                if t.get("consecutiveFailures"):
+                    extras.append(f"fails={t['consecutiveFailures']}")
+                if t.get("cooldownUntil"):
+                    extras.append(f"cooldown={fmt_ts(t['cooldownUntil'])}")
+                extra_str = (" | " + " ".join(extras)) if extras else ""
                 print(
                     f"{t.get('id')} | [{st}] {t.get('name')} | kind={t.get('scheduleKind')} "
                     f"| next={fmt_ts(t.get('nextRunAt', 0))} | mode={t.get('sessionMode')} ({sid}) "
-                    f"| runs={t.get('runCount', 0)} | last={t.get('lastStatus') or '-'}"
+                    f"| runs={t.get('runCount', 0)} | last={t.get('lastStatus') or '-'}{extra_str}"
                 )
             return
+
+        if args.cmd == "notepad":
+            if args.np_cmd == "list":
+                res = client.notepad_list(args.job_id)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return
+                entries = res.get("entries") or {}
+                if not entries:
+                    print(f"任务 {args.job_id} 当前暂无游标记录。")
+                    return
+                for k, v in sorted(entries.items()):
+                    val = v.get("value", "") if isinstance(v, dict) else str(v)
+                    ts = fmt_ts(v.get("updatedAt", 0)) if isinstance(v, dict) else "-"
+                    print(f"{k}={val}  (updated={ts})")
+                return
+            if args.np_cmd == "get":
+                res = client.notepad_get(args.job_id, args.key)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    return
+                if res.get("found"):
+                    print(res.get("value", ""))
+                else:
+                    print(args.default)
+                return
+            if args.np_cmd == "set":
+                res = client.notepad_set(args.job_id, args.key, args.value)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    print(f"已更新游标: {args.job_id}/{args.key}={args.value}")
+                return
+            if args.np_cmd == "delete":
+                res = client.notepad_delete(args.job_id, args.key)
+                if args.json:
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                else:
+                    status = "已删除" if res.get("deleted") else "键不存在"
+                    print(f"{status}: {args.job_id}/{args.key}")
+                return
 
         if args.cmd in ("once", "interval", "daily", "cron"):
             payload = build_common_payload(args)

@@ -396,22 +396,32 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化云端自动化调度器失败: %v", err)
 	}
+	notepadPath := envOr("AGENTHUB_AUTOMATION_NOTEPAD_PATH", filepath.Join(filepath.Dir(favPath), "data", "automation-notepad.json"))
+	if err := automations.SetNotepadPath(notepadPath); err != nil {
+		log.Fatalf("初始化自动化游标存储失败: %v", err)
+	}
 	todos, err := NewTodoManager(todoPath, brain)
 	if err != nil {
 		log.Fatalf("初始化待办与通知管理器失败: %v", err)
 	}
+	automations.SetTodos(todos)
 	assistants, err := NewAssistantManager(assistantsPath, assistantsDir, brain)
 	if err != nil {
 		log.Fatalf("初始化专属 AI 助理管理器失败: %v", err)
 	}
 	assistants.SetWorkspaceDeps(todos, automations)
 	assistants.SetNodes(nodes)
+	ftsBin := envOr("LINK_FTS_BIN", defaultFTSBinPath)
+	ftsDB := envOr("LINK_FTS_DB", filepath.Join(filepath.Dir(favPath), "data", "search_index.sqlite3"))
+	ftsIndexer := NewFTSIndexer(ftsBin, ftsDB, chatsDir, assistantsDir, assistantsPath)
+	assistants.SetFTSIndexer(ftsIndexer)
 	if _, cerr := assistants.EnsureChiefAssistant(); cerr != nil {
 		log.Printf("[assistants] 初始化终极随身总管失败: %v", cerr)
 	}
 	var voiceHub *VoiceHub
 	if hub, ok := brain.(*CLIHub); ok {
 		hub.SetAssistants(assistants)
+		hub.SetFTSIndexer(ftsIndexer)
 		hub.SetArchive(archive)
 		hub.SetPruneProtector(func() map[string]struct{} {
 			protected := make(map[string]struct{})
@@ -459,6 +469,7 @@ func main() {
 		hub.PruneHiddenSessions(time.Now())
 		go hub.StartHiddenSessionCleaner(autoCtx)
 	}
+	ftsIndexer.TriggerFullSync()
 	go automations.Start(autoCtx)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -794,6 +805,65 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sessionId": sessionID, "automation": task})
+	}))
+
+	// 云端自动化任务轻量游标 KV（Notepad）：供纯脚本巡检/探针持久化记录上次检查到的 ID 或时间戳
+	mux.HandleFunc("GET /hub/api/automations/{id}/notepad", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		entries, err := automations.Notepad().List(id)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"jobId": id, "entries": entries})
+	}))
+	mux.HandleFunc("GET /hub/api/automations/{id}/notepad/{key}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		key := r.PathValue("key")
+		entry, found, err := automations.Notepad().Get(id, key)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"jobId":     id,
+			"key":       key,
+			"found":     found,
+			"value":     entry.Value,
+			"updatedAt": entry.UpdatedAt,
+		})
+	}))
+	mux.HandleFunc("PUT /hub/api/automations/{id}/notepad/{key}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		key := r.PathValue("key")
+		var req struct {
+			Value string `json:"value"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		entry, err := automations.Notepad().Set(id, key, req.Value)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    true,
+			"jobId": id,
+			"key":   key,
+			"entry": entry,
+		})
+	}))
+	mux.HandleFunc("DELETE /hub/api/automations/{id}/notepad/{key}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		key := r.PathValue("key")
+		deleted, err := automations.Notepad().Delete(id, key)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "jobId": id, "key": key, "deleted": deleted})
 	}))
 
 	// 个人待办事项与重要通知管理（云端持久化，支持前端交互与 AI/自动化 CLI 写入）

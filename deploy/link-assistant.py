@@ -102,7 +102,7 @@ def cmd_list(args, cli: HubClient):
     for it in items:
         mode = "并行" if it.get("concurrencyMode") == "parallel" else "排队"
         print(
-            f"- {it.get('slug')} ({it.get('name')}): 模式={mode}(上限{it.get('maxConcurrency', 3)}) "
+            f"- {it.get('slug')} ({it.get('name')}): 模式={mode}(上限{it.get('maxConcurrency', 5)}) "
             f"| 活跃任务={it.get('activeTaskCount', 0)} 排队={it.get('queuedCount', 0)} "
             f"| 待办={it.get('openTodoCount', 0)} 巡检={it.get('activeAutoCount', 0)}"
         )

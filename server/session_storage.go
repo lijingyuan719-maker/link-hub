@@ -513,6 +513,7 @@ func (a *CLIHub) PruneHiddenSessions(now time.Time) []string {
 	a.mu.Lock()
 	protector := a.pruneProtector
 	archive := a.archive
+	fts := a.fts
 	maxAge := a.hiddenMaxAge
 	if maxAge <= 0 {
 		maxAge = defaultHiddenRetentionAge
@@ -609,6 +610,9 @@ func (a *CLIHub) PruneHiddenSessions(now time.Time) []string {
 		if t.jsonPath != "" {
 			_ = os.Remove(t.jsonPath)
 			a.pruneEmptyDirs(filepath.Dir(t.jsonPath))
+			if fts != nil {
+				fts.NotifySessionSaved(t.jsonPath)
+			}
 		}
 		_ = os.Remove(a.checkpointPath(t.id))
 		if archive != nil {

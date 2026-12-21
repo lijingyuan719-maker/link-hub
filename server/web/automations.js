@@ -216,6 +216,10 @@
       runAtLocal: toDateTimeLocalValue(Date.now() + 30 * 60 * 1000),
       cronExpr: "0 9 * * 1-5",
       sessionMode: "new_session",
+      scriptOnly: false,
+      scriptCmd: "",
+      notifyOn: "output",
+      jitterSec: 0,
     };
     if (prefill) {
       Object.assign(base, prefill);
@@ -265,26 +269,43 @@
         ? `上次异常 · 下次 ${formatTs(t.nextRunAt)}`
         : `下次 ${formatTs(t.nextRunAt)}`);
 
-    const precheckSummary = t.precheckCmd
+    const inCooldown = Boolean(t.cooldownUntil && t.cooldownUntil > Date.now());
+    const precheckSummary = t.scriptOnly
       ? (t.lastPrecheckAt
         ? (t.lastPrecheckStatus === "error"
-          ? `探针异常(${formatTs(t.lastPrecheckAt)}): ${t.lastPrecheckNote || "失败"}`
-          : `0-Token探针 ${formatTs(t.lastPrecheckAt)} · 已省 ${t.precheckSkipCount || 0} 次`)
-        : "0-Token探针已启用")
-      : "";
+          ? `纯脚本异常(${formatTs(t.lastPrecheckAt)}): ${t.lastPrecheckNote || "失败"}`
+          : `纯脚本0-Token ${formatTs(t.lastPrecheckAt)}`)
+        : "纯脚本 0-Token")
+      : (t.precheckCmd
+        ? (t.lastPrecheckAt
+          ? (t.lastPrecheckStatus === "error"
+            ? `探针异常(${formatTs(t.lastPrecheckAt)}): ${t.lastPrecheckNote || "失败"}`
+            : `0-Token探针 ${formatTs(t.lastPrecheckAt)} · 已省 ${t.precheckSkipCount || 0} 次`)
+          : "0-Token探针已启用")
+        : "");
+
+    const cooldownSummary = inCooldown
+      ? `冷却至 ${formatTs(t.cooldownUntil)}（连败 ${t.consecutiveFailures || 0} 次）`
+      : (t.consecutiveFailures > 0 ? `连续失败 ${t.consecutiveFailures} 次` : "");
 
     const subParts = [
       esc(formatScheduleLabel(t)),
+      t.jitterSec > 0 ? esc(`错峰 0~${t.jitterSec}s`) : "",
       `<span class="${t.lastStatus === "error" && t.enabled ? "auto-err-text" : ""}">${esc(nextText)}</span>`,
       esc(locLabel),
       precheckSummary ? `<span class="${t.lastPrecheckStatus === "error" ? "auto-err-text" : ""}">${esc(precheckSummary)}</span>` : "",
+      cooldownSummary ? `<span class="auto-err-text">${esc(cooldownSummary)}</span>` : "",
     ].filter(Boolean);
 
     const detailMeta = [
       `目标：${shortNodeName(t.nodeId)}${t.projectDir ? ` (${t.projectDir})` : ""}`,
-      t.sessionMode === "reuse_session" ? "复用会话" : "每次新会话",
-      t.model && t.model.id ? `模型：${t.model.id}` : "",
-      t.precheckCmd ? `0-Token 探针：${t.lastPrecheckNote || "已配置"}（累计跳过 ${t.precheckSkipCount || 0} 次）` : "",
+      t.scriptOnly ? "纯脚本直投（0-Token 不启动 AI）" : (t.sessionMode === "reuse_session" ? "复用会话" : "每次新会话"),
+      t.model && t.model.id && !t.scriptOnly ? `模型：${t.model.id}` : "",
+      t.jitterSec > 0 ? `错峰抖动：0~${t.jitterSec} 秒` : "",
+      t.scriptOnly
+        ? `脚本命令：${t.scriptCmd || t.precheckCmd || "未配置"}`
+        : (t.precheckCmd ? `0-Token 探针：${t.lastPrecheckNote || "已配置"}（累计跳过 ${t.precheckSkipCount || 0} 次）` : ""),
+      cooldownSummary || "",
     ].filter(Boolean).join(" · ");
 
     const runsHtml = runs.length
@@ -292,7 +313,7 @@
           <div class="auto-run-row">
             <span class="auto-run-dot ${r.status === "ok" ? "ok" : (r.status === "error" ? "err" : "run")}"></span>
             <span class="auto-run-time">${esc(formatTs(r.startedAt))}</span>
-            <span class="auto-run-msg" title="${esc(r.error || "")}">${r.trigger === "manual" ? "手动" : "定时"} · ${esc(runLabel(r))}${r.error ? "：" + esc(r.error) : ""}</span>
+            <span class="auto-run-msg" title="${esc(r.error || r.note || "")}">${r.trigger === "manual" ? "手动" : "定时"} · ${esc(runLabel(r))}${r.error ? "：" + esc(r.error) : (r.note ? " · " + esc(r.note) : "")}</span>
             ${r.sessionId ? `<button type="button" class="auto-link-btn" data-auto-open-sess="${esc(r.sessionId)}">查看会话</button>` : ""}
           </div>
         `).join("")
@@ -321,7 +342,7 @@
         ${isExpanded ? `
           <div class="auto-row-expand">
             <div class="auto-detail-meta">${esc(detailMeta)}</div>
-            <div class="auto-detail-prompt">${esc(t.prompt)}</div>
+            <div class="auto-detail-prompt">${esc(t.scriptOnly ? (t.scriptCmd || t.precheckCmd || t.prompt || "") : t.prompt)}</div>
             <div class="auto-runs-box">
               <div class="auto-runs-title">最近记录（${runs.length}）</div>
               ${runsHtml}
@@ -498,6 +519,23 @@
                 <button type="button" class="auto-seg-btn ${d.sessionMode === "reuse_session" ? "active" : ""}" data-auto-smode="reuse_session">复用固定会话</button>
               </div>
             </div>
+            <div class="auto-form-grid">
+              <div class="auto-field">
+                <label class="auto-label">错峰抖动（秒，0~3600）</label>
+                <input id="auto-f-jitter" type="number" min="0" max="3600" class="auto-input auto-num-input" value="${Number(d.jitterSec) || 0}" />
+              </div>
+              <div class="auto-field">
+                <label class="auto-label">纯脚本直投模式</label>
+                <label class="auto-inline-row" style="gap:8px;cursor:pointer;padding-top:6px;">
+                  <input id="auto-f-script-only" type="checkbox" ${d.scriptOnly ? "checked" : ""} />
+                  <span>0-Token 仅运行脚本不拉起 AI</span>
+                </label>
+              </div>
+            </div>
+            <div class="auto-field">
+              <label class="auto-label">纯脚本命令（启用纯脚本模式时必填）</label>
+              <input id="auto-f-script-cmd" type="text" class="auto-input auto-mono" placeholder="例如：python3 /opt/remote-agent-hub/workspace/probes/check.py" value="${esc(d.scriptCmd || "")}" />
+            </div>
           </div>
         </details>
       </div>
@@ -515,6 +553,9 @@
     const intEl = bodyEl.querySelector("#auto-f-interval");
     const runAtEl = bodyEl.querySelector("#auto-f-runat");
     const cronEl = bodyEl.querySelector("#auto-f-cron");
+    const jitterEl = bodyEl.querySelector("#auto-f-jitter");
+    const scriptOnlyEl = bodyEl.querySelector("#auto-f-script-only");
+    const scriptCmdEl = bodyEl.querySelector("#auto-f-script-cmd");
     if (nameEl) ui.draft.name = nameEl.value;
     if (nodeEl) ui.draft.nodeId = nodeEl.value;
     if (dirEl) ui.draft.projectDir = dirEl.value;
@@ -524,6 +565,9 @@
     if (intEl) ui.draft.intervalMins = parseInt(intEl.value, 10) || 60;
     if (runAtEl) ui.draft.runAtLocal = runAtEl.value;
     if (cronEl) ui.draft.cronExpr = cronEl.value;
+    if (jitterEl) ui.draft.jitterSec = Math.max(0, Math.min(3600, parseInt(jitterEl.value, 10) || 0));
+    if (scriptOnlyEl) ui.draft.scriptOnly = Boolean(scriptOnlyEl.checked);
+    if (scriptCmdEl) ui.draft.scriptCmd = scriptCmdEl.value;
   }
 
   function render() {
@@ -567,6 +611,9 @@
       intervalMins: Number(d.intervalMins) || 60,
       cronExpr: (d.cronExpr || "").trim(),
       sessionMode: d.sessionMode || "new_session",
+      scriptOnly: Boolean(d.scriptOnly),
+      scriptCmd: (d.scriptCmd || "").trim(),
+      jitterSec: Math.max(0, Math.min(3600, Number(d.jitterSec) || 0)),
     };
     if (d.modelId) {
       const m = (bridge()?.getModels?.() || []).find((x) => x.id === d.modelId);
@@ -738,6 +785,8 @@
           toast("已触发运行", "success");
           closeModal();
           await bridge()?.openSessionById?.(res.sessionId);
+        } else if (res.automation && res.automation.scriptOnly) {
+          toast(`纯脚本执行完成：${res.automation.lastPrecheckNote || "成功"}`, "success");
         } else if (res.automation && res.automation.lastPrecheckStatus === "idle") {
           toast(`探针核验无新事件，已 0-Token 跳过（${res.automation.lastPrecheckNote || "空闲"}）`, "info");
         } else {

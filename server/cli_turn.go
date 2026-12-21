@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	maxGlobalParallelSubTurns  = 5
-	maxSessionBackgroundTasks  = 3
+	maxGlobalParallelSubTurns  = 8
+	maxSessionBackgroundTasks  = 5
 	maxPendingParallelDigests  = 8
 	maxQueuedPromptsPerSession = 16
 )
@@ -640,17 +640,19 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	}, nil
 }
 
-// checkBackgroundTaskCapacityLocked 校验单助理并发上限与全局并发上限；注意遵守「助理锁与会话锁不反向嵌套」规则。
+// checkBackgroundTaskCapacityLocked 校验单助理并发上限、全局并发上限及动态内存水位护栏；
+// 注意遵守「助理锁与会话锁不反向嵌套」且「持锁期间不阻塞等待内存回收」规则。
 // 调用方必须已持有 a.mu；返回 nil 时仍持有 a.mu（且已确认 rec 仍有效），返回非 nil 错误时已释放 a.mu。
 func (a *CLIHub) checkBackgroundTaskCapacityLocked(sessionID string, rec *cliSessionRecord) error {
 	sessionLimit := maxSessionBackgroundTasks
-	if a.assistants != nil && rec.AssistantID != "" {
+	expectedAssistantID := rec.AssistantID
+	if a.assistants != nil && expectedAssistantID != "" {
 		// 助理列表持有助理锁时也会读取会话，不能反向嵌套两把锁。
-		assistantID, manager := rec.AssistantID, a.assistants
+		manager := a.assistants
 		a.mu.Unlock()
-		mode, limit := manager.DispatchPolicy(assistantID)
+		mode, limit := manager.DispatchPolicy(expectedAssistantID)
 		a.mu.Lock()
-		if current := a.sessions[sessionID]; current != rec || current.AssistantID != assistantID {
+		if current := a.sessions[sessionID]; current != rec || current.AssistantID != expectedAssistantID {
 			a.mu.Unlock()
 			return errors.New("会话或绑定助理已变化，未启动后台任务")
 		}
@@ -661,6 +663,26 @@ func (a *CLIHub) checkBackgroundTaskCapacityLocked(sessionID string, rec *cliSes
 	}
 	if sessionLimit > maxGlobalParallelSubTurns {
 		sessionLimit = maxGlobalParallelSubTurns
+	}
+	if len(a.subTurns[sessionID]) >= sessionLimit {
+		a.mu.Unlock()
+		return fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", sessionLimit)
+	}
+	if a.totalActiveParallelLocked() >= maxGlobalParallelSubTurns {
+		a.mu.Unlock()
+		return fmt.Errorf("云端全局后台任务已达上限（%d 个），请稍后再派发", maxGlobalParallelSubTurns)
+	}
+
+	// 动态内存水位护栏：在锁外检查 Linux /proc/meminfo MemAvailable，低于 380 MiB 先驱逐空闲 agy 进程，
+	// 回收后仍低于 260 MiB 则温和限流保护语音引擎与系统稳定，随后重新加锁复核并发配额防并发竞态。
+	a.mu.Unlock()
+	if err := a.checkBackgroundMemoryGuard(); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	if current := a.sessions[sessionID]; current != rec || current.AssistantID != expectedAssistantID {
+		a.mu.Unlock()
+		return errors.New("会话或绑定助理已变化，未启动后台任务")
 	}
 	if len(a.subTurns[sessionID]) >= sessionLimit {
 		a.mu.Unlock()

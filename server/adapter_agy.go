@@ -12,9 +12,16 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// 空闲 agy 常驻池上限：仅保留 1 个最热窗口秒响、空闲超 5 分钟回收，腾出约 200~350 MiB 给活跃并发任务
+	agyMaxIdleWorkers = 1
+	agyIdleWorkerTTL  = 5 * time.Minute
 )
 
 // agyRuntime 只负责 Antigravity 的进程、流式协议、模型与配额。
@@ -125,11 +132,65 @@ func (a *agyRuntime) warm(id string, model *ModelRef) bool {
 	return w != nil && w.isAlive() && w.modelID == model.ID
 }
 
+// evictIdleWorkersLocked 在持有 a.mu 的前提下清理已退出进程，并按最近活跃时间从旧到新回收超出 maxKeep 的空闲进程。
+// 返回待在锁外关闭的进程切片及本次被回收的存活空闲进程数量。
+func (a *agyRuntime) evictIdleWorkersLocked(maxKeep int) ([]*agyWorker, int) {
+	if maxKeep < 0 {
+		maxKeep = 0
+	}
+	var toClose []*agyWorker
+	type idleEntry struct {
+		sid      string
+		lastUsed time.Time
+		w        *agyWorker
+	}
+	var idles []idleEntry
+	for sid, w := range a.workers {
+		if w == nil || !w.isAlive() {
+			if w != nil {
+				toClose = append(toClose, w)
+			}
+			delete(a.workers, sid)
+			continue
+		}
+		if !w.busy {
+			idles = append(idles, idleEntry{sid: sid, lastUsed: w.lastUsed, w: w})
+		}
+	}
+	liveEvicted := 0
+	if len(idles) > maxKeep {
+		sort.Slice(idles, func(i, j int) bool {
+			if !idles[i].lastUsed.Equal(idles[j].lastUsed) {
+				return idles[i].lastUsed.Before(idles[j].lastUsed)
+			}
+			return idles[i].sid < idles[j].sid
+		})
+		drop := len(idles) - maxKeep
+		for i := 0; i < drop; i++ {
+			toClose = append(toClose, idles[i].w)
+			delete(a.workers, idles[i].sid)
+			liveEvicted++
+		}
+	}
+	return toClose, liveEvicted
+}
+
+// EvictIdleWorkers 主动回收空闲常驻 agy 进程，仅保留最近活跃的 maxKeep 个（传 0 回收全部空闲进程），不中断运行中任务。
+func (a *agyRuntime) EvictIdleWorkers(maxKeep int) int {
+	a.mu.Lock()
+	toClose, liveEvicted := a.evictIdleWorkersLocked(maxKeep)
+	a.mu.Unlock()
+	for _, w := range toClose {
+		w.close()
+	}
+	return liveEvicted
+}
+
 func (a *agyRuntime) reapIdleWorkers() {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 	for range ticker.C {
-		cutoff := time.Now().Add(-10 * time.Minute)
+		cutoff := time.Now().Add(-agyIdleWorkerTTL)
 		var toClose []*agyWorker
 		a.mu.Lock()
 		for sid, w := range a.workers {
@@ -138,6 +199,8 @@ func (a *agyRuntime) reapIdleWorkers() {
 				delete(a.workers, sid)
 			}
 		}
+		extra, _ := a.evictIdleWorkersLocked(agyMaxIdleWorkers)
+		toClose = append(toClose, extra...)
 		a.mu.Unlock()
 		for _, w := range toClose {
 			w.close()
@@ -307,7 +370,7 @@ func (s *workerStderrWriter) Write(p []byte) (int, error) {
 
 func (a *agyRuntime) acquireWorker(sessionID, convID, modelID string) (*agyWorker, error) {
 	var stale *agyWorker
-	var evictOldest *agyWorker
+	var evictList []*agyWorker
 
 	a.mu.Lock()
 	if cur, ok := a.workers[sessionID]; ok {
@@ -320,34 +383,15 @@ func (a *agyRuntime) acquireWorker(sessionID, convID, modelID string) (*agyWorke
 		stale = cur
 		delete(a.workers, sessionID)
 	}
-	// 常驻热进程最多保留 2 个空闲进程，兼顾常用窗口秒热与 4G 云主机内存余量（不驱逐正在运行中的并发子任务）
-	idleCount := 0
-	for _, wk := range a.workers {
-		if !wk.busy {
-			idleCount++
-		}
-	}
-	if idleCount >= 2 {
-		var oldestID string
-		var oldestTime time.Time
-		for sid, wk := range a.workers {
-			if !wk.busy && (oldestID == "" || wk.lastUsed.Before(oldestTime)) {
-				oldestID = sid
-				oldestTime = wk.lastUsed
-			}
-		}
-		if oldestID != "" {
-			evictOldest = a.workers[oldestID]
-			delete(a.workers, oldestID)
-		}
-	}
+	// 空闲热进程池收紧至 agyMaxIdleWorkers（默认 1 个），仅保留最热主窗口秒响，腾出内存给活跃并发子任务
+	evictList, _ = a.evictIdleWorkersLocked(agyMaxIdleWorkers)
 	a.mu.Unlock()
 
 	if stale != nil {
 		stale.close()
 	}
-	if evictOldest != nil {
-		evictOldest.close()
+	for _, ew := range evictList {
+		ew.close()
 	}
 
 	w, err := a.startWorker(convID, modelID)
@@ -376,6 +420,7 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 			keepAlive = true
 		}
 		shouldClose := !keepAlive || !turnCompletedCleanly
+		var extraEvict []*agyWorker
 		a.mu.Lock()
 		if w != nil {
 			w.busy = false
@@ -384,12 +429,18 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 				if a.workers[workerKey] == w {
 					delete(a.workers, workerKey)
 				}
+			} else {
+				// 归还空闲热池时同步收紧上限，确保稳态下仅保留最热的 agyMaxIdleWorkers 个空闲进程
+				extraEvict, _ = a.evictIdleWorkersLocked(agyMaxIdleWorkers)
 			}
 		}
 
 		a.mu.Unlock()
 		if w != nil && shouldClose {
 			w.close()
+		}
+		for _, ew := range extraEvict {
+			ew.close()
 		}
 	}()
 

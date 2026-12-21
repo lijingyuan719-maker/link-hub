@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -45,9 +46,13 @@ type CLIHub struct {
 	lastCheckpoint   map[string]time.Time
 	turnDone         map[string]chan struct{}
 	steering         map[string]bool
-	subTurns         map[string]map[string]*activeSubTurn
-	finishedSubTurns map[string][]*finishedSubTurn // sessionID -> 近期已完成后台任务轻量元数据（按完成时间倒序，最多保留 20 条）
-	queuedTurns      map[string][]*queuedPromptItem
+	subTurns          map[string]map[string]*activeSubTurn
+	finishedSubTurns  map[string][]*finishedSubTurn // sessionID -> 近期已完成后台任务轻量元数据（按完成时间倒序，最多保留 20 条）
+	queuedTurns       map[string][]*queuedPromptItem
+	memAvailFn        func() (int64, bool) // 可选注入：读取系统可用内存 MiB（默认读 Linux /proc/meminfo）
+	memEvictSettle    time.Duration        // 可选注入：驱逐空闲进程后等待 OS 回收页缓存的时长
+	memEvictSettleSet bool
+	fts               *FTSIndexer          // 可选注入：云端双 FTS5 中英文跨窗检索索引器
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
@@ -193,6 +198,13 @@ func (a *CLIHub) SetUploadStore(u *TempUploadStore) {
 // SetAssistants 绑定专属助理管理器，用于对话首轮与续聊自动注入助理人设与长期记忆
 func (a *CLIHub) SetAssistants(m *AssistantManager) {
 	a.assistants = m
+}
+
+// SetFTSIndexer 绑定云端双 FTS5 中英文跨窗检索索引器
+func (a *CLIHub) SetFTSIndexer(fts *FTSIndexer) {
+	a.mu.Lock()
+	a.fts = fts
+	a.mu.Unlock()
 }
 
 // SetVoiceObserver 绑定随身语音中枢观察器，用于捕获首句口语计划与任务完成一句话回报
@@ -475,10 +487,16 @@ func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
 	if prev, ok := a.paths[rec.ID]; ok && prev != target {
 		_ = os.Remove(prev)
 		a.pruneEmptyDirs(filepath.Dir(prev))
+		if a.fts != nil {
+			a.fts.NotifySessionSaved(prev)
+		}
 	}
 	a.paths[rec.ID] = target
 	a.touchLRULocked(rec.ID)
 	a.evictColdSessionsLocked(rec.ID)
+	if a.fts != nil {
+		a.fts.NotifySessionSaved(target)
+	}
 	return nil
 }
 
@@ -935,11 +953,14 @@ func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 	delete(a.activeTurns, id)
 	delete(a.mainTurnMeta, id)
 	a.removeLRULocked(id)
+	var deletedPath string
 	if prev, ok := a.paths[id]; ok {
+		deletedPath = prev
 		_ = os.Remove(prev)
 		a.pruneEmptyDirs(filepath.Dir(prev))
 		delete(a.paths, id)
 	}
+	fts := a.fts
 	_ = os.Remove(a.checkpointPath(id))
 	delete(a.sessions, id)
 	a.mu.Unlock()
@@ -947,6 +968,9 @@ func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 		fn()
 	}
 	a.discard(id)
+	if fts != nil && deletedPath != "" {
+		fts.NotifySessionSaved(deletedPath)
+	}
 	a.publishSSE("session.list.changed", map[string]any{"sessionID": id, "action": "deleted"})
 	return nil
 }
@@ -1984,6 +2008,7 @@ func (a *CLIHub) FlushActiveTurnsOnShutdown() {
 }
 
 // SearchAssistantMessages 在指定助理的所有主/历史会话消息中按关键词检索命中片段，供前端检索与 AI 自查使用。
+// 优先通过云端双 FTS5（unicode61 + trigram）索引毫秒级命中；若索引不可用或查询异常，明确记录日志并平滑回退原生扫描。
 func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []string, query string, limit int) []AssistantSearchHit {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -1992,6 +2017,22 @@ func (a *CLIHub) SearchAssistantMessages(assistantID string, extraSessionIDs []s
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
+
+	a.mu.Lock()
+	fts := a.fts
+	a.mu.Unlock()
+	if fts != nil && fts.Available() {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultFTSSearchTimout)
+		hits, err := fts.Search(ctx, assistantID, extraSessionIDs, q, "session", limit)
+		cancel()
+		if err == nil {
+			return hits
+		}
+		if !errors.Is(err, ErrFTSUnavailable) {
+			log.Printf("[fts] link-fts 跨窗检索失败，已回退原生扫描 (assistant=%s, query=%q): %v", assistantID, q, err)
+		}
+	}
+
 	terms := strings.Fields(strings.ToLower(q))
 	if len(terms) == 0 {
 		return nil

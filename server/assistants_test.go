@@ -201,8 +201,8 @@ func TestAssistantWorklogSearchAndWorkspace(t *testing.T) {
 	}
 	mgr.SetWorkspaceDeps(todos, autos)
 
-	// 验证预置并发策略：日常办公默认 parallel，Link 开发默认 queue
-	if mode, maxC := mgr.DispatchPolicy("ast_office"); mode != "parallel" || maxC != 3 {
+	// 验证预置并发策略：日常办公默认 parallel（新默认上限 5），Link 开发默认 queue
+	if mode, maxC := mgr.DispatchPolicy("ast_office"); mode != "parallel" || maxC != defaultAssistantMaxConcurrency {
 		t.Fatalf("ast_office 默认并发策略错误: mode=%s max=%d", mode, maxC)
 	}
 	if mode, _ := mgr.DispatchPolicy("ast_link_dev"); mode != "queue" {

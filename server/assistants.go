@@ -21,11 +21,14 @@ import (
 )
 
 const (
-	maxAssistantFileBytes    = 24 * 1024  // 单份 persona.md / memory.md 注入上限（防止误塞大文件撑爆上下文）
-	maxAssistantWorklogDisk  = 256 * 1024 // worklog.md 磁盘滚动保留上限
-	maxAssistantWorklogView  = 16 * 1024  // 界面展示的近期工作日志上限
-	maxAssistantWorklogBrief = 3200       // 注入上下文的近期工作日志摘要上限
-	maxAssistantHistorySize  = 30
+	maxAssistantFileBytes          = 24 * 1024  // 单份 persona.md / memory.md 注入上限（防止误塞大文件撑爆上下文）
+	maxAssistantWorklogDisk        = 256 * 1024 // worklog.md 磁盘滚动保留上限
+	maxAssistantWorklogView        = 16 * 1024  // 界面展示的近期工作日志上限
+	maxAssistantWorklogBrief       = 3200       // 注入上下文的近期工作日志摘要上限
+	maxAssistantHistorySize        = 30
+	assistantStoreVersion          = 2 // v2 起单助理默认并发上限提升至 5、支持最高 8
+	defaultAssistantMaxConcurrency = 5
+	maxAssistantMaxConcurrency     = maxGlobalParallelSubTurns
 )
 
 // Assistant 表示一个绑定独立人设、长期记忆文件与常驻主对话窗口的专属业务 AI 助理。
@@ -40,7 +43,7 @@ type Assistant struct {
 	ProjectDir      string    `json:"projectDir"`
 	Model           *ModelRef `json:"model,omitempty"`
 	ConcurrencyMode string    `json:"concurrencyMode,omitempty"` // parallel（默认多线并派） | queue（默认串行排队，适合代码开发）
-	MaxConcurrency  int       `json:"maxConcurrency,omitempty"`  // 单助理最大并发任务数（1..5，默认 3）
+	MaxConcurrency  int       `json:"maxConcurrency,omitempty"`  // 单助理最大并发任务数（1..8，默认 5）
 	AutoWorklog     *bool     `json:"autoWorklog,omitempty"`     // 完成后自动写入 worklog.md（默认 true）
 	SessionID       string    `json:"sessionId,omitempty"`
 	HistoryIDs      []string  `json:"historyIds,omitempty"`
@@ -169,6 +172,7 @@ type AssistantManager struct {
 	nodes         *NodeManager
 	todos         *TodoManager
 	automations   *AutomationManager
+	fts           *FTSIndexer
 
 	mu        sync.RWMutex
 	worklogMu sync.Mutex
@@ -233,6 +237,22 @@ func (m *AssistantManager) SetNodes(nodes *NodeManager) {
 	m.mu.Unlock()
 }
 
+// SetFTSIndexer 挂载云端双 FTS5 索引器，在 memory.md / worklog.md 更新时异步同步索引。
+func (m *AssistantManager) SetFTSIndexer(fts *FTSIndexer) {
+	m.mu.Lock()
+	m.fts = fts
+	m.mu.Unlock()
+}
+
+func (m *AssistantManager) notifyDocSaved(path string) {
+	m.mu.RLock()
+	fts := m.fts
+	m.mu.RUnlock()
+	if fts != nil {
+		fts.NotifyDocSaved(path)
+	}
+}
+
 func (m *AssistantManager) resolveNodeLocked(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -274,10 +294,10 @@ func normalizeConcurrencyMode(raw, fallback string) string {
 
 func normalizeMaxConcurrency(n int) int {
 	if n <= 0 {
-		return 3
+		return defaultAssistantMaxConcurrency
 	}
-	if n > 5 {
-		return 5
+	if n > maxAssistantMaxConcurrency {
+		return maxAssistantMaxConcurrency
 	}
 	return n
 }
@@ -386,6 +406,7 @@ func (m *AssistantManager) loadOrSeed() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	migrated := false
 	for _, item := range payload.Items {
 		if item == nil || strings.TrimSpace(item.ID) == "" {
 			continue
@@ -399,10 +420,20 @@ func (m *AssistantManager) loadOrSeed() error {
 			item.Avatar = "🤖"
 		}
 		item.ConcurrencyMode = normalizeConcurrencyMode(item.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
+		// v1 注册表中的旧默认值 3 在未人工下调场景下平滑放开至新默认 5；用户显式配置的其它值（含 >5 至 8）原样保留
+		if payload.Version < assistantStoreVersion && item.MaxConcurrency == 3 {
+			item.MaxConcurrency = defaultAssistantMaxConcurrency
+			migrated = true
+		}
 		item.MaxConcurrency = normalizeMaxConcurrency(item.MaxConcurrency)
 		m.items[item.ID] = item
 		// 仅确保目录存在，不覆盖已有 Markdown 文件
 		_ = os.MkdirAll(filepath.Join(m.assistantsDir, item.Slug), 0700)
+	}
+	if migrated {
+		if err := m.saveLocked(); err != nil {
+			log.Printf("[assistants] 迁移 v2 默认并发上限落盘失败: %v", err)
+		}
 	}
 	return nil
 }
@@ -563,7 +594,7 @@ func (m *AssistantManager) seedDefaults() error {
 			NodeID:          normalizeAssistantNode(sp.NodeID),
 			ProjectDir:      sp.ProjectDir,
 			ConcurrencyMode: defaultConcurrencyMode(sp.ID, sp.Slug),
-			MaxConcurrency:  3,
+			MaxConcurrency:  defaultAssistantMaxConcurrency,
 			AutoWorklog:     &autoLog,
 			SortOrder:       idx + 1,
 			CreatedAt:       now,
@@ -680,7 +711,7 @@ func (m *AssistantManager) saveLocked() error {
 		}
 		return list[i].CreatedAt < list[j].CreatedAt
 	})
-	raw, err := json.MarshalIndent(assistantDiskPayload{Version: 1, Items: list}, "", "  ")
+	raw, err := json.MarshalIndent(assistantDiskPayload{Version: assistantStoreVersion, Items: list}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -742,7 +773,7 @@ func (m *AssistantManager) DispatchPolicy(assistantID string) (string, int) {
 	defer m.mu.RUnlock()
 	item, ok := m.findByIDOrSlugLocked(assistantID)
 	if !ok {
-		return "queue", 3
+		return "queue", defaultAssistantMaxConcurrency
 	}
 	mode := normalizeConcurrencyMode(item.ConcurrencyMode, defaultConcurrencyMode(item.ID, item.Slug))
 	maxConc := normalizeMaxConcurrency(item.MaxConcurrency)
@@ -1010,7 +1041,7 @@ func (m *AssistantManager) Create(in AssistantInput) (*AssistantDetail, error) {
 	if in.ConcurrencyMode != nil {
 		concMode = normalizeConcurrencyMode(*in.ConcurrencyMode, concMode)
 	}
-	maxConc := 3
+	maxConc := defaultAssistantMaxConcurrency
 	if in.MaxConcurrency != nil {
 		maxConc = normalizeMaxConcurrency(*in.MaxConcurrency)
 	}
@@ -1064,6 +1095,7 @@ func (m *AssistantManager) Create(in AssistantInput) (*AssistantDetail, error) {
 	}
 	m.mu.Unlock()
 
+	m.notifyDocSaved(m.memoryPath(slug))
 	m.publishChanged("created", id)
 	return m.GetDetail(id)
 }
@@ -1144,11 +1176,18 @@ func (m *AssistantManager) Update(ctx context.Context, id string, in AssistantIn
 	newName := item.Name
 	newNode := item.NodeID
 	newDir := item.ProjectDir
+	memPathUpdated := ""
+	if in.Memory != nil {
+		memPathUpdated = m.memoryPath(item.Slug)
+	}
 	if err := m.saveLocked(); err != nil {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("保存助理注册表失败: %w", err)
 	}
 	m.mu.Unlock()
+	if memPathUpdated != "" {
+		m.notifyDocSaved(memPathUpdated)
+	}
 
 	// 若主对话存在，且修改了名称或默认电脑/工作目录，则同步更新主会话属性以便立即生效
 	if boundSessionID != "" && m.brain != nil && m.host != nil {
@@ -1414,6 +1453,7 @@ func (m *AssistantManager) AppendWorklog(assistantID, sessionID, userText, answe
 		log.Printf("[assistants] 写入自动工作日志失败 (%s): %v", slug, err)
 		return
 	}
+	m.notifyDocSaved(wPath)
 	m.publishChanged("worklog-updated", id)
 }
 
