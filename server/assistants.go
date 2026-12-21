@@ -1571,7 +1571,7 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 	memoryText := readTrimmedCapped(mPath, maxAssistantFileBytes)
 	worklogBrief := readTailLinesCapped(wPath, 12, maxAssistantWorklogBrief)
 
-	sum := sha256.Sum256([]byte("v2\x00" + name + "\x00" + role + "\x00" + concMode + "\x00" + personaText + "\x00" + memoryText + "\x00" + worklogBrief))
+	sum := sha256.Sum256([]byte("v3\x00" + name + "\x00" + role + "\x00" + concMode + "\x00" + personaText + "\x00" + memoryText + "\x00" + worklogBrief))
 	hash := hex.EncodeToString(sum[:8])
 
 	var base strings.Builder
@@ -1604,11 +1604,12 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 		"     `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<4~14字简短任务名>\" --prompt \"<写清完整背景、目标路径/对象、约束与验收标准>\"`\n"+
 		"   - 派发成功后，**立即用 1～2 句自然助理口吻向用户确认已安排妥当**（例如“收到，XX 已交后台推进，办完第一时间向你汇报，有别的事随时说”），**马上结束本轮把前台空出来**！\n"+
 		"   - *(例外：仅当用户明确要求单步交互调试、或同一代码仓同一批文件避免并发写入冲突时才在前台串行；超过 5 分钟的定时巡检/长等待仍用 `link-auto`。)*\n"+
-		"4. **全局掌控与真人助理感**：\n"+
-		"   - 若上下文存在 `<ACTIVE_BACKGROUND_WORKERS>`，随时掌握正在后台并跑的各任务状态；用户追问进展时直接自然汇报，用户要求停掉某项时执行 `link-assistant cancel %s <taskId>`。\n"+
+		"4. **全局掌控、原脉络传话与真人助理感**：\n"+
+		"   - 若上下文存在 `<ACTIVE_BACKGROUND_WORKERS>` 或 `<RECENT_FINISHED_BACKGROUND_WORKERS>`，随时掌握正在后台并跑及刚完成的任务状态；也可执行 `link-assistant tasks %s` 查询运行中与近期已完成可续接的 `taskId`。\n"+
+		"   - **优先中途传话/续接，不要动不动 `cancel` 重派**：当用户对正在运行或刚完成的后台任务提出补充、调整方向、顺便多查一项或追问时，直接执行 `cd /opt/remote-agent-hub/workspace && link-assistant send %s <taskId> \"<用户的补充或追问>\"`，让该后台专员在原上下文中接着完成（既不丢进度也不重头来）；仅当用户明确要求彻底放弃某项任务时，才执行 `link-assistant cancel %s <taskId>`。\n"+
 		"   - 主动自查历史档案（绝不推给用户翻旧窗口）：先执行 `link-assistant search %s \"<关键词>\"` 或读取 `%s`，找到后直给结论。\n"+
 		"   - 长期记忆位于腾讯云服务器本地路径 `%s`（用云端文件工具直接读写），重要新基线/决策主动沉淀；跨天事项用 `link-todo` 记账。\n",
-		slug, slug, slug, wPath, mPath))
+		slug, slug, slug, slug, slug, wPath, mPath))
 
 	var wb strings.Builder
 	wb.WriteString(base.String())
@@ -1618,7 +1619,7 @@ func (m *AssistantManager) BuildPromptContext(assistantID string) (AssistantProm
 		"3. 交付像真人助理汇报：开头先给明确结论、关键结果/产物路径与待拍板项，简洁清晰，不要堆砌冗长工具过程流水账；有重要新基线可顺手写入腾讯云 `%s`。\n",
 		name, mPath))
 
-	brief := fmt.Sprintf("[专属助理 · 前台总助模式]: 继续以「%s」身份统筹前台。铁律：① 15秒内轻事直接秒答；② 预计 >15秒的多步重活或并发多事项，禁止锁死前台，直接跑 `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<任务名>\" --prompt \"<完整目标与验收口径>\"` 派后台并行，简短确认后立刻释放前台；③ 查旧事用 `link-assistant search %s \"关键词\"`，新基线写腾讯云 `%s`。\n", name, slug, slug, mPath)
+	brief := fmt.Sprintf("[专属助理 · 前台总助模式]: 继续以「%s」身份统筹前台。铁律：① 15秒内轻事直接秒答；② 预计 >15秒的多步重活或并发多事项，禁止锁死前台，直接跑 `cd /opt/remote-agent-hub/workspace && link-assistant dispatch %s --title \"<任务名>\" --prompt \"<完整目标与验收口径>\"` 派后台并行，简短确认后立刻释放前台；③ 对运行中或刚完成的后台任务提补充/修改/追问时，优先用 `link-assistant send %s <taskId> \"<补充内容>\"` 原脉络传话（不要轻易 `cancel` 重派，可用 `link-assistant tasks %s` 查 `taskId`）；④ 查旧事用 `link-assistant search %s \"关键词\"`，新基线写腾讯云 `%s`。\n", name, slug, slug, slug, slug, mPath)
 
 	return AssistantPromptContext{
 		ID:            id,
@@ -1842,18 +1843,75 @@ func (m *AssistantManager) RegisterRoutes(mux *http.ServeMux, auth *AuthManager,
 			return
 		}
 		tasks := make([]HubActiveTask, 0)
-		if sid != "" && m.host != nil {
-			if hs, _, ok := m.host.GetSessionInfo(sid); ok {
-				for _, t := range hs.ActiveTasks {
-					if t.Parallel {
-						tasks = append(tasks, t)
+		recentFinished := make([]HubFinishedTask, 0)
+		if sid != "" {
+			if m.host != nil {
+				if hs, _, ok := m.host.GetSessionInfo(sid); ok {
+					for _, t := range hs.ActiveTasks {
+						if t.Parallel {
+							tasks = append(tasks, t)
+						}
 					}
 				}
 			}
+			if hub, ok := m.brain.(*CLIHub); ok {
+				recentFinished = hub.RecentFinishedBackgroundTasks(sid)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"sessionId": sid,
-			"tasks":     tasks,
+			"sessionId":      sid,
+			"tasks":          tasks,
+			"recentFinished": recentFinished,
+		})
+	}))
+
+	mux.HandleFunc("POST /hub/api/assistants/{id}/tasks/{taskId}/send", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		idOrSlug := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		hub, ok := m.brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持向后台任务追加消息"})
+			return
+		}
+		var req struct {
+			Message string `json:"message"`
+			Prompt  string `json:"prompt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		msg := firstNonEmptyString(req.Message, req.Prompt)
+		m.mu.RLock()
+		item, found := m.findByIDOrSlugLocked(idOrSlug)
+		var sid string
+		if found {
+			sid = item.SessionID
+		}
+		m.mu.RUnlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("未找到专属助理: %s", idOrSlug)})
+			return
+		}
+		if sid == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "该助理尚未开启会话"})
+			return
+		}
+		res, _, err := hub.SendToBackgroundTask(r.Context(), sid, taskID, msg)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrBackgroundTaskNotFound) || strings.Contains(err.Error(), "会话不存在") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"sessionId": res.SessionID,
+			"taskId":    res.TaskID,
+			"mode":      res.Mode,
+			"task":      res.Task,
 		})
 	}))
 

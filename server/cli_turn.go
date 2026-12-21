@@ -18,6 +18,17 @@ const (
 	maxQueuedPromptsPerSession = 16
 )
 
+// ErrBackgroundTaskNotFound 表示指定的后台任务既不在运行中，也不在近期已完成可续接缓存中。
+var ErrBackgroundTaskNotFound = errors.New("后台任务不存在或已过期")
+
+// BackgroundTaskSendResult 表示向运行中或刚完成的后台任务追加消息后的回执。
+type BackgroundTaskSendResult struct {
+	SessionID string        `json:"sessionId"`
+	TaskID    string        `json:"taskId"`
+	Mode      string        `json:"mode"` // steered（运行中插话） | resumed（刚完成原脉络续接）
+	Task      HubActiveTask `json:"task"`
+}
+
 type turnRequest struct {
 	onStart      func(HubActiveTask) // 已成功落盘、引擎启动前绑定本轮回调
 	text         string
@@ -49,7 +60,8 @@ type cliTurn struct {
 	sessionID, assistantID string
 	workerKey              string
 	ephemeral              bool
-	silentStream           bool // 后台派发子任务静默运行，不在主聊天流刷字，完成后整卡交付
+	shouldKeepWorker       func() bool // 仅在 ephemeral 正常结束但已有挂起插话待续跑时返回 true，免去冷重启
+	silentStream           bool        // 后台派发子任务静默运行，不在主聊天流刷字，完成后整卡交付
 	taskID                 string
 	taskLabel              string
 	replyToID              string
@@ -616,6 +628,39 @@ func (a *CLIHub) startMainTurnLocked(rec *cliSessionRecord, req turnRequest, exi
 	}, nil
 }
 
+// checkBackgroundTaskCapacityLocked 校验单助理并发上限与全局并发上限；注意遵守「助理锁与会话锁不反向嵌套」规则。
+// 调用方必须已持有 a.mu；返回 nil 时仍持有 a.mu（且已确认 rec 仍有效），返回非 nil 错误时已释放 a.mu。
+func (a *CLIHub) checkBackgroundTaskCapacityLocked(sessionID string, rec *cliSessionRecord) error {
+	sessionLimit := maxSessionBackgroundTasks
+	if a.assistants != nil && rec.AssistantID != "" {
+		// 助理列表持有助理锁时也会读取会话，不能反向嵌套两把锁。
+		assistantID, manager := rec.AssistantID, a.assistants
+		a.mu.Unlock()
+		mode, limit := manager.DispatchPolicy(assistantID)
+		a.mu.Lock()
+		if current := a.sessions[sessionID]; current != rec || current.AssistantID != assistantID {
+			a.mu.Unlock()
+			return errors.New("会话或绑定助理已变化，未启动后台任务")
+		}
+		sessionLimit = limit
+		if mode == "queue" {
+			sessionLimit = 1
+		}
+	}
+	if sessionLimit > maxGlobalParallelSubTurns {
+		sessionLimit = maxGlobalParallelSubTurns
+	}
+	if len(a.subTurns[sessionID]) >= sessionLimit {
+		a.mu.Unlock()
+		return fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", sessionLimit)
+	}
+	if a.totalActiveParallelLocked() >= maxGlobalParallelSubTurns {
+		a.mu.Unlock()
+		return fmt.Errorf("云端全局后台任务已达上限（%d 个），请稍后再派发", maxGlobalParallelSubTurns)
+	}
+	return nil
+}
+
 // DispatchBackgroundTask 由主助理自主调用，派发一个独立后台子任务静默执行（不阻塞前台主助理继续和用户对话），
 // 完成后将精炼交付卡片写入主对话并把摘要回灌主助理上下文。
 func (a *CLIHub) DispatchBackgroundTask(ctx context.Context, sessionID, title, prompt, overrideNode, overrideDir string, model *ModelRef) (HubActiveTask, <-chan error, error) {
@@ -638,32 +683,8 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 		a.mu.Unlock()
 		return HubActiveTask{}, nil, fmt.Errorf("会话不存在: %s", sessionID)
 	}
-	sessionLimit := maxSessionBackgroundTasks
-	if a.assistants != nil && rec.AssistantID != "" {
-		// 助理列表持有助理锁时也会读取会话，不能反向嵌套两把锁。
-		assistantID, manager := rec.AssistantID, a.assistants
-		a.mu.Unlock()
-		mode, limit := manager.DispatchPolicy(assistantID)
-		a.mu.Lock()
-		if current := a.sessions[sessionID]; current != rec || current.AssistantID != assistantID {
-			a.mu.Unlock()
-			return HubActiveTask{}, nil, errors.New("会话或绑定助理已变化，未派发任务")
-		}
-		sessionLimit = limit
-		if mode == "queue" {
-			sessionLimit = 1
-		}
-	}
-	if sessionLimit > maxGlobalParallelSubTurns {
-		sessionLimit = maxGlobalParallelSubTurns
-	}
-	if len(a.subTurns[sessionID]) >= sessionLimit {
-		a.mu.Unlock()
-		return HubActiveTask{}, nil, fmt.Errorf("当前助理后台任务已达上限（%d 个），请等待部分完成后再派发", sessionLimit)
-	}
-	if a.totalActiveParallelLocked() >= maxGlobalParallelSubTurns {
-		a.mu.Unlock()
-		return HubActiveTask{}, nil, fmt.Errorf("云端全局后台任务已达上限（%d 个），请稍后再派发", maxGlobalParallelSubTurns)
+	if err := a.checkBackgroundTaskCapacityLocked(sessionID, rec); err != nil {
+		return HubActiveTask{}, nil, err
 	}
 
 	ref := model
@@ -725,12 +746,20 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 	if a.subTurns[sessionID] == nil {
 		a.subTurns[sessionID] = make(map[string]*activeSubTurn)
 	}
-	a.subTurns[sessionID][taskID] = &activeSubTurn{
-		meta:   meta,
-		msg:    liveMsg,
-		cancel: cancel,
-		done:   doneCh,
+	st := &activeSubTurn{
+		meta:          meta,
+		msg:           liveMsg,
+		cancel:        cancel,
+		done:          doneCh,
+		nodeID:        nodeID,
+		projectDir:    projectDir,
+		assistantID:   boundAssistantID,
+		model:         useModel,
+		providerID:    useModel.ProviderID,
+		userText:      title + "：" + prompt,
+		initialPrompt: prompt,
 	}
+	a.subTurns[sessionID][taskID] = st
 	if err := a.saveLocked(rec); err != nil {
 		delete(a.subTurns[sessionID], taskID)
 		cancel()
@@ -752,40 +781,438 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 	})
 
 	resultCh := make(chan error, 1)
-	t := &cliTurn{
-		hub:          a,
-		sessionID:    sessionID,
-		assistantID:  assistantMsgID,
-		workerKey:    sessionID + "#" + taskID,
-		ephemeral:    true,
-		silentStream: true,
-		taskID:       taskID,
-		taskLabel:    meta.Label,
-		userText:     title + "：" + prompt,
-		model:        useModel,
-	}
-	go func() {
-		defer cancel()
-		prefix, _ := a.buildPromptPrefixWithRole(subCtx, sessionID, boundAssistantID, nodeID, projectDir, prompt, promptInjectState{}, true, true)
-		var promptBody strings.Builder
-		if recentBridge := handoff(recentCopy, ""); recentBridge != "" {
-			promptBody.WriteString(recentBridge)
-		}
-		promptBody.WriteString(fmt.Sprintf("[后台委派任务：%s]\n请立即独立完成下面这项任务，完成后直接输出精炼、结构化、可直接向用户交付的结论（先给结论与关键数据/产物路径，避免冗长流水账）。\n\n%s", meta.Label, prompt))
+	go a.runSubTurnLoop(engine, sessionID, taskID, sessionID+"#"+taskID, prompt, subCtx, cancel, recentCopy, nil, resultCh)
+	return meta, resultCh, nil
+}
 
-		t.prompt = prefix + promptBody.String()
-		var result cliResult
-		if subCtx.Err() == nil {
-			result = engine.run(subCtx, t)
+// SendToBackgroundTask 向指定后台任务追加补充/调整指令：
+// (a) 任务正在运行：优雅插话（合并并发连发、保留上下文与磁盘状态、不触发取消/失败卡片），最终全部完成后只交付一张结果卡并释放临时进程；
+// (b) 任务已结束但仍在近期完成缓存中：基于原引擎会话 ID（或显式上轮结论衔接）拉起原脉络继续执行，完成后照旧释放临时进程；
+// (c) 任务不存在：返回 ErrBackgroundTaskNotFound。
+func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, message string) (BackgroundTaskSendResult, <-chan error, error) {
+	var res BackgroundTaskSendResult
+	taskID = strings.TrimSpace(taskID)
+	message = strings.TrimSpace(message)
+	if taskID == "" {
+		return res, nil, fmt.Errorf("%w: 缺少 taskId", ErrBackgroundTaskNotFound)
+	}
+	if message == "" {
+		return res, nil, errors.New("补充消息不能为空")
+	}
+
+	a.mu.Lock()
+	rec, ok := a.sessions[sessionID]
+	if !ok {
+		a.mu.Unlock()
+		return res, nil, fmt.Errorf("会话不存在: %s", sessionID)
+	}
+	if rec.Archived {
+		a.mu.Unlock()
+		return res, nil, errors.New("对话已归档，无法向后台任务追加消息")
+	}
+
+	now := time.Now().UnixMilli()
+
+	// 分支 (a)：目标后台任务仍在运行中 -> 优雅插话并合并并发连发
+	if subs := a.subTurns[sessionID]; subs != nil {
+		if st := subs[taskID]; st != nil {
+			if len(st.pendingSteers) >= maxQueuedPromptsPerSession {
+				a.mu.Unlock()
+				return res, nil, fmt.Errorf("该后台任务待采纳补充消息已达上限（%d 条），请稍候", maxQueuedPromptsPerSession)
+			}
+			st.pendingSteers = append(st.pendingSteers, pendingSubSteer{
+				message:    message,
+				enqueuedAt: now,
+			})
+			st.steering = true
+			st.meta.LiveState = &HubLiveState{
+				Kind:           "thinking",
+				Title:          "Thinking",
+				Detail:         "已收到补充指令，正在采纳并继续",
+				LastActivityAt: now,
+			}
+			cancelFn := st.cancel
+			doneCh := st.done
+			meta := st.meta
+			meta.LiveState = cloneHubLiveState(st.meta.LiveState)
+			hasMain := a.turnDone[sessionID] != nil || a.activeTurns[sessionID] != nil
+			busyStartedAt := a.earliestBusyStartedLocked(sessionID)
+			activeTasks := a.activeTasksLocked(sessionID)
+			queuedItems := a.queuedItemsLocked(sessionID)
+			a.mu.Unlock()
+
+			a.publishSSE("session.status", map[string]any{
+				"sessionID":     sessionID,
+				"busy":          hasMain,
+				"busyStartedAt": busyStartedAt,
+				"activeTasks":   activeTasks,
+				"queuedItems":   queuedItems,
+			})
+			if cancelFn != nil {
+				cancelFn()
+			}
+			waitCh := make(chan error, 1)
+			go func() {
+				if doneCh != nil {
+					<-doneCh
+				}
+				waitCh <- nil
+				close(waitCh)
+			}()
+			res = BackgroundTaskSendResult{
+				SessionID: sessionID,
+				TaskID:    taskID,
+				Mode:      "steered",
+				Task:      meta,
+			}
+			return res, waitCh, nil
 		}
-		if subCtx.Err() != nil {
-			result.err = context.Canceled
+	}
+
+	// 分支 (b)：不在运行中，检查近期完成缓存（最近 20 条轻量元数据，零常驻进程）
+	var fin *finishedSubTurn
+	for _, item := range a.finishedSubTurns[sessionID] {
+		if item != nil && item.TaskID == taskID {
+			cp := *item
+			if item.Model != nil {
+				mc := *item.Model
+				cp.Model = &mc
+			}
+			fin = &cp
+			break
 		}
-		err := a.finishSubTurn(t, result)
-		resultCh <- err
+	}
+	if fin == nil {
+		a.mu.Unlock()
+		return res, nil, fmt.Errorf("%w: %s", ErrBackgroundTaskNotFound, taskID)
+	}
+
+	if err := a.checkBackgroundTaskCapacityLocked(sessionID, rec); err != nil {
+		return res, nil, err
+	}
+	// 容量检查期间锁曾短暂释放，复核一次同 taskID 是否刚被其他请求拉起
+	if subs := a.subTurns[sessionID]; subs != nil && subs[taskID] != nil {
+		a.mu.Unlock()
+		return a.SendToBackgroundTask(ctx, sessionID, taskID, message)
+	}
+
+	ref := fin.Model
+	if ref == nil || ref.ID == "" {
+		ref = rec.Model
+	}
+	useModel, engine, err := a.resolveModel(ref)
+	if err != nil {
+		a.mu.Unlock()
+		return res, nil, err
+	}
+
+	nodeID := strings.TrimSpace(fin.NodeID)
+	if nodeID == "" {
+		nodeID = rec.NodeID
+	}
+	projectDir := fin.ProjectDir
+	if strings.TrimSpace(projectDir) == "" {
+		projectDir = rec.ProjectDir
+	}
+	boundAssistantID := strings.TrimSpace(fin.AssistantID)
+	if boundAssistantID == "" {
+		boundAssistantID = rec.AssistantID
+	}
+	// 若切到了与原完成任务不同的引擎，不复用旧引擎 threadID，改为显式衔接上轮结论
+	resumeThreadID := strings.TrimSpace(fin.ThreadID)
+	if fin.ProviderID != "" && fin.ProviderID != useModel.ProviderID {
+		resumeThreadID = ""
+	}
+
+	assistantMsgID := newSessionID()
+	subCtx, cancel := context.WithCancel(context.Background())
+	doneCh := make(chan struct{})
+	label := strings.TrimSpace(fin.Label)
+	if label == "" {
+		label = buildPromptPreview(message, nil, 20)
+	}
+	meta := HubActiveTask{
+		TaskID:             taskID,
+		AssistantMessageID: assistantMsgID,
+		Label:              truncateRunes(label, 24),
+		StartedAt:          now,
+		Parallel:           true,
+		LiveState: &HubLiveState{
+			Kind:           "thinking",
+			Title:          "Thinking",
+			Detail:         "正在续接原任务脉络",
+			LastActivityAt: now,
+		},
+	}
+	liveMsg := &HubMessage{
+		ID:        assistantMsgID,
+		Role:      "assistant",
+		CreatedAt: now,
+		Model:     useModel,
+		Parts:     []HubPart{},
+		TaskID:    taskID,
+		TaskLabel: meta.Label,
+	}
+	if a.subTurns[sessionID] == nil {
+		a.subTurns[sessionID] = make(map[string]*activeSubTurn)
+	}
+	combinedUserText := label + "（续接）：" + message
+	st := &activeSubTurn{
+		meta:          meta,
+		msg:           liveMsg,
+		cancel:        cancel,
+		done:          doneCh,
+		nodeID:        nodeID,
+		projectDir:    projectDir,
+		assistantID:   boundAssistantID,
+		model:         useModel,
+		providerID:    useModel.ProviderID,
+		threadID:      resumeThreadID,
+		userText:      combinedUserText,
+		initialPrompt: message,
+	}
+	a.subTurns[sessionID][taskID] = st
+	if err := a.saveLocked(rec); err != nil {
+		delete(a.subTurns[sessionID], taskID)
+		cancel()
+		a.mu.Unlock()
+		return res, nil, fmt.Errorf("后台任务续接落盘失败: %w", err)
+	}
+	activeTasks := a.activeTasksLocked(sessionID)
+	queuedItems := a.queuedItemsLocked(sessionID)
+	a.mu.Unlock()
+
+	a.publishSSE("session.task.started", map[string]any{
+		"sessionID":   sessionID,
+		"task":        meta,
+		"resumed":     true,
+		"activeTasks": activeTasks,
+		"queuedItems": queuedItems,
+	})
+
+	resultCh := make(chan error, 1)
+	go a.runSubTurnLoop(engine, sessionID, taskID, sessionID+"#"+taskID, message, subCtx, cancel, nil, fin, resultCh)
+	res = BackgroundTaskSendResult{
+		SessionID: sessionID,
+		TaskID:    taskID,
+		Mode:      "resumed",
+		Task:      meta,
+	}
+	return res, resultCh, nil
+}
+
+// runSubTurnLoop 统一驱动后台专员的执行与中途插话续跑闭环：
+// 只要中途有追加消息，就优雅中断当前步并在同一 taskID / workerKey / 原生 threadID 上无缝续跑；
+// 全部完成后只交付唯一一张最终结果卡，并销毁 ephemeral 进程释放云端内存。
+func (a *CLIHub) runSubTurnLoop(
+	engine cliEngine,
+	sessionID, taskID, workerKey, initialPrompt string,
+	initialCtx context.Context,
+	initialCancel context.CancelFunc,
+	recentCopy []HubMessage,
+	resumeFrom *finishedSubTurn,
+	resultCh chan error,
+) {
+	var finalErr error
+	defer func() {
+		a.discardWorker(workerKey)
+		resultCh <- finalErr
 		close(resultCh)
 	}()
-	return meta, resultCh, nil
+
+	curCtx := initialCtx
+	curCancel := initialCancel
+	curPrompt := initialPrompt
+	firstRound := true
+	var lastPartialText string
+
+	for {
+		a.mu.Lock()
+		var st *activeSubTurn
+		if subs := a.subTurns[sessionID]; subs != nil {
+			st = subs[taskID]
+		}
+		if st == nil {
+			a.mu.Unlock()
+			curCancel()
+			finalErr = context.Canceled
+			return
+		}
+		curMeta := st.meta
+		curThreadID := st.threadID
+		curNodeID := st.nodeID
+		curProjectDir := st.projectDir
+		curAssistantID := st.assistantID
+		curModel := st.model
+		curUserText := st.userText
+		origPrompt := st.initialPrompt
+		a.mu.Unlock()
+
+		t := &cliTurn{
+			hub:          a,
+			sessionID:    sessionID,
+			assistantID:  curMeta.AssistantMessageID,
+			workerKey:    workerKey,
+			ephemeral:    true,
+			silentStream: true,
+			taskID:       taskID,
+			taskLabel:    curMeta.Label,
+			userText:     curUserText,
+			threadID:     curThreadID,
+			model:        curModel,
+			shouldKeepWorker: func() bool {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if subs := a.subTurns[sessionID]; subs != nil {
+					if cur := subs[taskID]; cur != nil {
+						return cur.steering || len(cur.pendingSteers) > 0
+					}
+				}
+				return false
+			},
+		}
+
+		if firstRound {
+			prefix, _ := a.buildPromptPrefixWithRole(curCtx, sessionID, curAssistantID, curNodeID, curProjectDir, curPrompt, promptInjectState{}, true, true)
+			var promptBody strings.Builder
+			if resumeFrom != nil {
+				if curThreadID != "" {
+					promptBody.WriteString(fmt.Sprintf(
+						"[后台任务「%s」原脉络续接]\n你刚才已完成该后台任务的上一阶段（原会话上下文与磁盘修改均已保留）。现在用户追加了以下补充/追问，请直接基于既有成果继续处理，不要重头重做已完成部分，完成后直接输出精炼、结构化的最终交付结果：\n\n%s",
+						curMeta.Label, curPrompt,
+					))
+				} else {
+					prevGoal := strings.TrimSpace(resumeFrom.UserText)
+					if prevGoal == "" {
+						prevGoal = curMeta.Label
+					}
+					prevOut := strings.TrimSpace(resumeFrom.LastDelivery)
+					if prevOut == "" {
+						prevOut = "（上轮未产出文本结论，请先核查目标磁盘/状态）"
+					}
+					promptBody.WriteString(fmt.Sprintf(
+						"[后台任务「%s」原脉络续接（未捕获原引擎会话 ID，以下显式附上原任务目标与上轮交付结论供你无缝衔接）]\n- 原任务目标：%s\n- 上轮交付结论：%s\n\n[用户本次追加的补充/追问]\n请直接基于以上既有成果和当前磁盘状态继续处理，不要重头重做已完成部分，完成后直接输出精炼、结构化的最终交付结果：\n\n%s",
+						curMeta.Label, truncateRunes(prevGoal, 800), truncateRunes(prevOut, 2400), curPrompt,
+					))
+				}
+			} else {
+				if recentBridge := handoff(recentCopy, ""); recentBridge != "" {
+					promptBody.WriteString(recentBridge)
+				}
+				promptBody.WriteString(fmt.Sprintf("[后台委派任务：%s]\n请立即独立完成下面这项任务，完成后直接输出精炼、结构化、可直接向用户交付的结论（先给结论与关键数据/产物路径，避免冗长流水账）。\n\n%s", curMeta.Label, curPrompt))
+			}
+			t.prompt = prefix + promptBody.String()
+		} else if curThreadID == "" {
+			// 上一轮尚未捕获原生会话 ID 即被插话打断：必须重新带上角色前缀并保留原始目标，绝不静默丢上下文
+			prefix, _ := a.buildPromptPrefixWithRole(curCtx, sessionID, curAssistantID, curNodeID, curProjectDir, curPrompt, promptInjectState{}, true, true)
+			t.prompt = prefix + curPrompt
+		} else {
+			t.prompt = curPrompt
+		}
+
+		var result cliResult
+		submitted := false
+		if curCtx.Err() == nil {
+			submitted = true
+			result = engine.run(curCtx, t)
+		}
+		if curCtx.Err() != nil {
+			result.err = context.Canceled
+		}
+		curCancel()
+
+		if partTxt := strings.TrimSpace(extractPartsPlainText(result.parts)); partTxt != "" {
+			lastPartialText = partTxt
+		}
+
+		// 持锁决策：是否有中途插话需要无缝续跑，还是彻底落盘交付唯一最终结果卡
+		a.mu.Lock()
+		rec := a.sessions[sessionID]
+		var curSt *activeSubTurn
+		if subs := a.subTurns[sessionID]; subs != nil {
+			curSt = subs[taskID]
+		}
+		if curSt != nil && strings.TrimSpace(result.threadID) != "" {
+			curSt.threadID = strings.TrimSpace(result.threadID)
+		}
+
+		if rec != nil && !rec.Archived && curSt != nil && len(curSt.pendingSteers) > 0 {
+			batch := curSt.pendingSteers
+			curSt.pendingSteers = nil
+			curSt.steering = false
+			curSt.steerCount++
+			steerNum := curSt.steerCount
+
+			var sb strings.Builder
+			if !submitted {
+				sb.WriteString("[原始后台任务要求（尚未开始执行，请与下方补充一并完成）]:\n")
+				if strings.TrimSpace(origPrompt) != "" {
+					sb.WriteString(origPrompt)
+				} else {
+					sb.WriteString(curPrompt)
+				}
+				sb.WriteString("\n\n")
+			} else if curSt.threadID == "" {
+				sb.WriteString("[原后台任务目标与已产出进展（未捕获原引擎会话 ID，以下显式附上上下文避免丢失进度）]:\n")
+				if strings.TrimSpace(origPrompt) != "" {
+					sb.WriteString("- 原任务要求：")
+					sb.WriteString(truncateRunes(origPrompt, 800))
+					sb.WriteByte('\n')
+				}
+				if lastPartialText != "" {
+					sb.WriteString("- 已产出部分内容：")
+					sb.WriteString(truncateRunes(lastPartialText, 1600))
+					sb.WriteByte('\n')
+				}
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(fmt.Sprintf("[你在执行后台任务「%s」中途收到了用户的补充/调整指令（你刚才已产生的上下文与磁盘修改均已保留，请立即采纳并接着完成，不要重头再来）]:\n", curSt.meta.Label))
+			var briefParts []string
+			for i, item := range batch {
+				tStr := time.UnixMilli(item.enqueuedAt).Format("15:04:05")
+				sb.WriteString(fmt.Sprintf("%d. (%s) %s\n", i+1, tStr, item.message))
+				briefParts = append(briefParts, item.message)
+			}
+
+			if joined := strings.Join(briefParts, "；"); joined != "" {
+				curSt.userText = truncateRunes(curSt.userText+" | 补充："+joined, 1200)
+			}
+			nextCtx, nextCancel := context.WithCancel(context.Background())
+			curSt.cancel = nextCancel
+			if curSt.msg != nil {
+				curSt.msg.Parts = []HubPart{}
+			}
+			nowMs := time.Now().UnixMilli()
+			curSt.meta.LiveState = &HubLiveState{
+				Kind:           "thinking",
+				Title:          "Thinking",
+				Detail:         fmt.Sprintf("已采纳补充（第 %d 次），继续执行中", steerNum),
+				LastActivityAt: nowMs,
+			}
+			hasMain := a.turnDone[sessionID] != nil || a.activeTurns[sessionID] != nil
+			busyStartedAt := a.earliestBusyStartedLocked(sessionID)
+			activeTasks := a.activeTasksLocked(sessionID)
+			queuedItems := a.queuedItemsLocked(sessionID)
+			a.mu.Unlock()
+
+			a.publishSSE("session.status", map[string]any{
+				"sessionID":     sessionID,
+				"busy":          hasMain,
+				"busyStartedAt": busyStartedAt,
+				"activeTasks":   activeTasks,
+				"queuedItems":   queuedItems,
+			})
+			curCtx = nextCtx
+			curCancel = nextCancel
+			curPrompt = sb.String()
+			firstRound = false
+			continue
+		}
+
+		// 彻底收尾并交付唯一一张最终结果卡（finishSubTurnLocked 内部负责释放 a.mu）
+		finalErr = a.finishSubTurnLocked(t, result)
+		return
+	}
 }
 
 func (a *CLIHub) setActiveTurn(sessionID string, msg *HubMessage) {
@@ -1034,10 +1461,10 @@ func (a *CLIHub) finishTurn(t *cliTurn, result cliResult, next promptInjectState
 	return err
 }
 
-func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
+// finishSubTurnLocked 在调用方已持有 a.mu 的前提下完成后台任务最终交付、记录近期完成缓存、清理活跃表并释放 a.mu。
+func (a *CLIHub) finishSubTurnLocked(t *cliTurn, result cliResult) error {
 	id := t.sessionID
 	taskID := t.taskID
-	a.mu.Lock()
 	obs := a.voiceObs
 	delete(a.lastCheckpoint, t.assistantID)
 	rec := a.sessions[id]
@@ -1054,11 +1481,15 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 	var voiceRawAnswer string
 	var boundAstID string
 	var deliveredMsg *HubMessage
+	var lastDelivery string
+	now := time.Now().UnixMilli()
+
+	status := "succeeded"
 	if rec == nil || st == nil {
 		err = context.Canceled
+		status = "interrupted"
 	} else {
 		boundAstID = rec.AssistantID
-		now := time.Now().UnixMilli()
 		var savedAssistant HubMessage
 		if err == nil && len(result.parts) == 0 {
 			err = errors.New("后台没有返回交付内容")
@@ -1078,8 +1509,14 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 			rec.Messages = append(rec.Messages, savedAssistant)
 			cp := cloneHubMessage(&savedAssistant)
 			deliveredMsg = &cp
+			lastDelivery = extractMessagePlainText(savedAssistant)
 		}
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				status = "interrupted"
+			} else {
+				status = "failed"
+			}
 			note := fmt.Sprintf("后台任务「%s」执行失败：%s", t.taskLabel, err.Error())
 			if errors.Is(err, context.Canceled) {
 				note = fmt.Sprintf("已取消后台任务「%s」", t.taskLabel)
@@ -1096,8 +1533,11 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 			rec.addDigest(truncateRunes(note, 360))
 			cp := errMsg
 			deliveredMsg = &cp
+			if lastDelivery == "" {
+				lastDelivery = note
+			}
 		} else {
-			ansText := extractMessagePlainText(savedAssistant)
+			ansText := lastDelivery
 			if ansText != "" {
 				digest := fmt.Sprintf("(%s) 后台任务「%s」已完成 → 结论：%s",
 					time.Now().Format("15:04"),
@@ -1111,15 +1551,42 @@ func (a *CLIHub) finishSubTurn(t *cliTurn, result cliResult) error {
 				}
 			}
 		}
+
+		// 将本次已完成后台任务的纯轻量元数据存入近期完成缓存（零常驻进程，支持用户随后按原脉络追问续接）
+		finalThreadID := strings.TrimSpace(result.threadID)
+		if finalThreadID == "" {
+			finalThreadID = strings.TrimSpace(st.threadID)
+		}
+		providerID := st.providerID
+		if providerID == "" && t.model != nil {
+			providerID = t.model.ProviderID
+		}
+		a.recordFinishedSubTurnLocked(id, &finishedSubTurn{
+			TaskID:       taskID,
+			SessionID:    id,
+			AssistantID:  st.assistantID,
+			Label:        t.taskLabel,
+			NodeID:       st.nodeID,
+			ProjectDir:   st.projectDir,
+			Model:        st.model,
+			ProviderID:   providerID,
+			ThreadID:     finalThreadID,
+			Status:       status,
+			StartedAt:    st.meta.StartedAt,
+			FinishedAt:   now,
+			LastDelivery: truncateRunes(lastDelivery, 4000),
+			UserText:     truncateRunes(st.userText, 1200),
+		})
+
 		rec.UpdatedAt = now
 		if saveErr := a.saveLocked(rec); saveErr != nil && err == nil {
 			err = fmt.Errorf("后台任务落盘失败: %w", saveErr)
+			status = "failed"
 		}
 	}
 
 	activeTasks := a.activeTasksLocked(id)
 	queuedItems := a.queuedItemsLocked(id)
-	status := "succeeded"
 	if errors.Is(err, context.Canceled) {
 		status = "interrupted"
 	} else if err != nil {
@@ -1166,6 +1633,9 @@ func (a *CLIHub) cancelTaskIfCurrent(id, taskID, expectedMessageID string) error
 		}
 	} else if subs := a.subTurns[id]; subs != nil {
 		if st := subs[taskID]; st != nil && (expectedMessageID == "" || st.meta.AssistantMessageID == expectedMessageID) {
+			// 明确主动取消时清空挂起的插话补充队列，防止被误当作插话续跑
+			st.steering = false
+			st.pendingSteers = nil
 			cancelFn = st.cancel
 		}
 	}

@@ -27,27 +27,63 @@ type CLIHub struct {
 	assistants   *AssistantManager
 	voiceObs     voiceTurnObserver
 
-	mu             sync.Mutex
-	sessions       map[string]*cliSessionRecord
-	paths          map[string]string // sessionID -> .json 文件路径
-	cancels        map[string]context.CancelFunc
-	activeTurns    map[string]*HubMessage
-	mainTurnMeta   map[string]*HubActiveTask
-	lastCheckpoint map[string]time.Time
-	turnDone       map[string]chan struct{}
-	steering       map[string]bool
-	subTurns       map[string]map[string]*activeSubTurn
-	queuedTurns    map[string][]*queuedPromptItem
+	mu               sync.Mutex
+	sessions         map[string]*cliSessionRecord
+	paths            map[string]string // sessionID -> .json 文件路径
+	cancels          map[string]context.CancelFunc
+	activeTurns      map[string]*HubMessage
+	mainTurnMeta     map[string]*HubActiveTask
+	lastCheckpoint   map[string]time.Time
+	turnDone         map[string]chan struct{}
+	steering         map[string]bool
+	subTurns         map[string]map[string]*activeSubTurn
+	finishedSubTurns map[string][]*finishedSubTurn // sessionID -> 近期已完成后台任务轻量元数据（按完成时间倒序，最多保留 20 条）
+	queuedTurns      map[string][]*queuedPromptItem
 
 	sseMu   sync.Mutex
 	sseSubs map[chan []byte]struct{}
 }
 
+const maxFinishedSubTurnsPerSession = 20
+
+type pendingSubSteer struct {
+	message    string
+	enqueuedAt int64
+}
+
 type activeSubTurn struct {
-	meta   HubActiveTask
-	msg    *HubMessage
-	cancel context.CancelFunc
-	done   chan struct{}
+	meta          HubActiveTask
+	msg           *HubMessage
+	cancel        context.CancelFunc
+	done          chan struct{}
+	nodeID        string
+	projectDir    string
+	assistantID   string
+	model         *ModelRef
+	providerID    string
+	threadID      string
+	userText      string
+	initialPrompt string            // 首轮原始指令（仅用于尚未进入引擎即被插话取消时的保底合并）
+	steering      bool              // 正因中途追加消息而优雅中断当前轮，准备在原上下文续跑
+	pendingSteers []pendingSubSteer // 中途追发/并发连发的补充指令队列
+	steerCount    int               // 累计续跑次数
+}
+
+type finishedSubTurn struct {
+	TaskID       string    `json:"taskId"`
+	SessionID    string    `json:"sessionId,omitempty"`
+	AssistantID  string    `json:"assistantId,omitempty"`
+	Label        string    `json:"label,omitempty"`
+	NodeID       string    `json:"nodeId,omitempty"`
+	ProjectDir   string    `json:"projectDir,omitempty"`
+	Model        *ModelRef `json:"model,omitempty"`
+	ProviderID   string    `json:"providerId,omitempty"`
+	ThreadID     string    `json:"threadId,omitempty"`
+	Status       string    `json:"status"` // succeeded | failed | interrupted
+	StartedAt    int64     `json:"startedAt,omitempty"`
+	FinishedAt   int64     `json:"finishedAt"`
+	LastDelivery string    `json:"lastDelivery,omitempty"`
+	UserText     string    `json:"userText,omitempty"`
 }
 
 type queuedPromptItem struct {
@@ -87,25 +123,27 @@ type cliSessionRecord struct {
 	PendingForkContext     string                  `json:"pendingForkContext,omitempty"`
 	digestSerial           uint64                  // 仅比较同一进程内主线启动前后的交付次数，避免滚动窗口错删新结果。
 	PendingParallelDigest  []string                `json:"pendingParallelDigest,omitempty"`
+	RecentFinishedTasks    []finishedSubTurn       `json:"recentFinishedTasks,omitempty"`
 	Messages               []HubMessage            `json:"messages"`
 }
 
 func newCLIHub(primary string, engine cliEngine, workspaceDir, chatsDir string, nodes *NodeManager) *CLIHub {
 	a := &CLIHub{
 		primary: primary, engines: map[string]cliEngine{primary: engine},
-		workspaceDir: workspaceDir,
-		chatsDir:     filepath.Clean(chatsDir),
-		nodes:        nodes,
-		sessions:     make(map[string]*cliSessionRecord),
-		paths:        make(map[string]string),
-		cancels:      make(map[string]context.CancelFunc),
-		activeTurns:  make(map[string]*HubMessage),
-		mainTurnMeta: make(map[string]*HubActiveTask),
-		turnDone:     make(map[string]chan struct{}),
-		steering:     make(map[string]bool),
-		subTurns:     make(map[string]map[string]*activeSubTurn),
-		queuedTurns:  make(map[string][]*queuedPromptItem),
-		sseSubs:      make(map[chan []byte]struct{}),
+		workspaceDir:     workspaceDir,
+		chatsDir:         filepath.Clean(chatsDir),
+		nodes:            nodes,
+		sessions:         make(map[string]*cliSessionRecord),
+		paths:            make(map[string]string),
+		cancels:          make(map[string]context.CancelFunc),
+		activeTurns:      make(map[string]*HubMessage),
+		mainTurnMeta:     make(map[string]*HubActiveTask),
+		turnDone:         make(map[string]chan struct{}),
+		steering:         make(map[string]bool),
+		subTurns:         make(map[string]map[string]*activeSubTurn),
+		finishedSubTurns: make(map[string][]*finishedSubTurn),
+		queuedTurns:      make(map[string][]*queuedPromptItem),
+		sseSubs:          make(map[chan []byte]struct{}),
 	}
 	_ = os.MkdirAll(a.chatsDir, 0700)
 	a.loadFromDisk()
@@ -246,6 +284,17 @@ func (a *CLIHub) discard(id string) {
 	}
 }
 
+func (a *CLIHub) discardWorker(workerKey string) {
+	type workerDiscarder interface {
+		discardWorker(string)
+	}
+	for _, engine := range a.engines {
+		if d, ok := engine.(workerDiscarder); ok {
+			d.discardWorker(workerKey)
+		}
+	}
+}
+
 func (a *CLIHub) loadFromDisk() {
 	_ = filepath.WalkDir(a.chatsDir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
@@ -272,6 +321,26 @@ func (a *CLIHub) loadFromDisk() {
 		}
 		a.sessions[rec.ID] = &rec
 		a.paths[rec.ID] = p
+		if len(rec.RecentFinishedTasks) > 0 {
+			list := make([]*finishedSubTurn, 0, len(rec.RecentFinishedTasks))
+			for i := range rec.RecentFinishedTasks {
+				cp := rec.RecentFinishedTasks[i]
+				if cp.TaskID == "" {
+					continue
+				}
+				if cp.Model != nil {
+					mc := *cp.Model
+					cp.Model = &mc
+				}
+				list = append(list, &cp)
+				if len(list) >= maxFinishedSubTurnsPerSession {
+					break
+				}
+			}
+			if len(list) > 0 {
+				a.finishedSubTurns[rec.ID] = list
+			}
+		}
 		a.recoverInterrupted(&rec)
 		return nil
 	})
@@ -314,6 +383,22 @@ func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
 	snapshot.ActiveTasks = a.activeTasksLocked(rec.ID)
 	snapshot.QueuedItems = a.queuedItemsLocked(rec.ID)
 	snapshot.QueuedCount = len(snapshot.QueuedItems)
+	if fins := a.finishedSubTurns[rec.ID]; len(fins) > 0 {
+		snapshot.RecentFinishedTasks = make([]finishedSubTurn, 0, len(fins))
+		for _, f := range fins {
+			if f == nil {
+				continue
+			}
+			cp := *f
+			if f.Model != nil {
+				mc := *f.Model
+				cp.Model = &mc
+			}
+			snapshot.RecentFinishedTasks = append(snapshot.RecentFinishedTasks, cp)
+		}
+	} else {
+		snapshot.RecentFinishedTasks = nil
+	}
 	b, err := json.MarshalIndent(&snapshot, "", "  ")
 	if err != nil {
 		return err
@@ -721,10 +806,15 @@ func (a *CLIHub) SetSessionArchived(ctx context.Context, id string, archived boo
 			cancelFns = append(cancelFns, fn)
 		}
 		for _, st := range a.subTurns[id] {
-			if st != nil && st.cancel != nil {
-				cancelFns = append(cancelFns, st.cancel)
+			if st != nil {
+				st.steering = false
+				st.pendingSteers = nil
+				if st.cancel != nil {
+					cancelFns = append(cancelFns, st.cancel)
+				}
 			}
 		}
+		delete(a.finishedSubTurns, id)
 		delete(a.queuedTurns, id)
 		rec.Busy = false
 		rec.BusyStartedAt = 0
@@ -765,6 +855,7 @@ func (a *CLIHub) DeleteSession(ctx context.Context, id string) error {
 		}
 	}
 	delete(a.subTurns, id)
+	delete(a.finishedSubTurns, id)
 	delete(a.queuedTurns, id)
 	delete(a.activeTurns, id)
 	delete(a.mainTurnMeta, id)
@@ -847,11 +938,70 @@ func (a *CLIHub) GetMessages(ctx context.Context, id string) ([]HubMessage, erro
 	return out, nil
 }
 
-// ActiveBackgroundWorkersPrompt 返回当前会话正在后台静默执行的派发子任务列表，供主助理实时感知与调度。
+// recordFinishedSubTurnLocked 将已完成/取消/失败的后台任务轻量元数据写入近期完成缓存（最新在前，上限 20 条，不持有任何进程）。
+func (a *CLIHub) recordFinishedSubTurnLocked(sessionID string, item *finishedSubTurn) {
+	if sessionID == "" || item == nil || strings.TrimSpace(item.TaskID) == "" {
+		return
+	}
+	cp := *item
+	if item.Model != nil {
+		mc := *item.Model
+		cp.Model = &mc
+	}
+	existing := a.finishedSubTurns[sessionID]
+	next := make([]*finishedSubTurn, 0, len(existing)+1)
+	next = append(next, &cp)
+	for _, prev := range existing {
+		if prev == nil || prev.TaskID == cp.TaskID {
+			continue
+		}
+		next = append(next, prev)
+		if len(next) >= maxFinishedSubTurnsPerSession {
+			break
+		}
+	}
+	a.finishedSubTurns[sessionID] = next
+}
+
+// RecentFinishedBackgroundTasks 返回指定会话近期已完成的后台任务摘要列表（按完成时间倒序）。
+func (a *CLIHub) RecentFinishedBackgroundTasks(sessionID string) []HubFinishedTask {
+	a.mu.Lock()
+	fins := a.finishedSubTurns[sessionID]
+	if len(fins) == 0 {
+		a.mu.Unlock()
+		return []HubFinishedTask{}
+	}
+	out := make([]HubFinishedTask, 0, len(fins))
+	for _, f := range fins {
+		if f == nil {
+			continue
+		}
+		out = append(out, HubFinishedTask{
+			TaskID:     f.TaskID,
+			Label:      f.Label,
+			Status:     f.Status,
+			StartedAt:  f.StartedAt,
+			FinishedAt: f.FinishedAt,
+			NodeID:     f.NodeID,
+			ProjectDir: f.ProjectDir,
+			Summary:    truncateRunes(strings.Join(strings.Fields(strings.TrimSpace(f.LastDelivery)), " "), 120),
+			HasThread:  strings.TrimSpace(f.ThreadID) != "",
+		})
+	}
+	a.mu.Unlock()
+	return out
+}
+
+// ActiveBackgroundWorkersPrompt 返回当前会话正在后台静默执行的派发子任务及近期已完成可续接任务列表，供主助理实时感知与调度。
 func (a *CLIHub) ActiveBackgroundWorkersPrompt(sessionID string) string {
 	a.mu.Lock()
 	subs := a.subTurns[sessionID]
-	if len(subs) == 0 {
+	fins := a.finishedSubTurns[sessionID]
+	var boundAstID string
+	if rec := a.sessions[sessionID]; rec != nil {
+		boundAstID = rec.AssistantID
+	}
+	if len(subs) == 0 && len(fins) == 0 {
 		a.mu.Unlock()
 		return ""
 	}
@@ -867,28 +1017,64 @@ func (a *CLIHub) ActiveBackgroundWorkersPrompt(sessionID string) string {
 		}
 		tasks = append(tasks, cp)
 	}
-	a.mu.Unlock()
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].StartedAt < tasks[j].StartedAt })
-	var b strings.Builder
-	b.WriteString("\n<ACTIVE_BACKGROUND_WORKERS note=\"以下由你派发的后台子任务正在并行运行；用户若追问进度可直接汇报，若要求取消可调用 link-assistant cancel\">\n")
-	now := time.Now().UnixMilli()
-	for _, t := range tasks {
-		sec := (now - t.StartedAt) / 1000
-		if sec < 0 {
-			sec = 0
+	recent := make([]finishedSubTurn, 0, 5)
+	for _, f := range fins {
+		if f == nil {
+			continue
 		}
-		step := ""
-		if t.LiveState != nil && strings.TrimSpace(t.LiveState.Detail) != "" && t.LiveState.Kind != "thinking" {
-			step = "，当前状态: " + t.LiveState.Detail
-			if t.LiveState.Kind == "subagent" && t.LiveState.SubagentSteps > 0 {
-				step += fmt.Sprintf("（第 %d 步）", t.LiveState.SubagentSteps)
-			}
-		} else if t.CurrentStep != "" {
-			step = "，当前步骤: " + t.CurrentStep
+		recent = append(recent, *f)
+		if len(recent) >= 5 {
+			break
 		}
-		b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 已运行 %ds%s\n", t.TaskID, t.Label, sec, step))
 	}
-	b.WriteString("</ACTIVE_BACKGROUND_WORKERS>\n")
+	astMgr := a.assistants
+	a.mu.Unlock()
+
+	slug := "<slug>"
+	if boundAstID != "" && astMgr != nil {
+		if s := astMgr.SlugByID(boundAstID); s != "" {
+			slug = s
+		}
+	}
+
+	var b strings.Builder
+	if len(tasks) > 0 {
+		sort.Slice(tasks, func(i, j int) bool { return tasks[i].StartedAt < tasks[j].StartedAt })
+		b.WriteString(fmt.Sprintf("\n<ACTIVE_BACKGROUND_WORKERS note=\"以下由你派发的后台子任务正在并行运行；用户若追问进度可直接汇报，若对某任务提出补充、修改或加做请优先执行 `link-assistant send %s <taskId> \\\"<补充说明>\\\"` 在原上下文中传话（切勿动不动 cancel 重派），仅明确要彻底放弃时才执行 `link-assistant cancel %s <taskId>`\">\n", slug, slug))
+		now := time.Now().UnixMilli()
+		for _, t := range tasks {
+			sec := (now - t.StartedAt) / 1000
+			if sec < 0 {
+				sec = 0
+			}
+			step := ""
+			if t.LiveState != nil && strings.TrimSpace(t.LiveState.Detail) != "" && t.LiveState.Kind != "thinking" {
+				step = "，当前状态: " + t.LiveState.Detail
+				if t.LiveState.Kind == "subagent" && t.LiveState.SubagentSteps > 0 {
+					step += fmt.Sprintf("（第 %d 步）", t.LiveState.SubagentSteps)
+				}
+			} else if t.CurrentStep != "" {
+				step = "，当前步骤: " + t.CurrentStep
+			}
+			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 已运行 %ds%s\n", t.TaskID, t.Label, sec, step))
+		}
+		b.WriteString("</ACTIVE_BACKGROUND_WORKERS>\n")
+	}
+	if len(recent) > 0 {
+		b.WriteString(fmt.Sprintf("\n<RECENT_FINISHED_BACKGROUND_WORKERS note=\"以下为近期已完成的后台任务，若用户紧接着对其中某项提出追问、补充或顺便再改一下，请优先执行 `link-assistant send %s <taskId> \\\"<追问或补充>\\\"` 按原脉络续接（无需重新 dispatch）\">\n", slug))
+		for _, f := range recent {
+			stLabel := "已完成"
+			switch f.Status {
+			case "failed":
+				stLabel = "失败"
+			case "interrupted":
+				stLabel = "已取消"
+			}
+			finTime := time.UnixMilli(f.FinishedAt).Format("15:04")
+			b.WriteString(fmt.Sprintf("- taskId=%s | 标题=%s | 状态=%s | 完成于 %s\n", f.TaskID, f.Label, stLabel, finTime))
+		}
+		b.WriteString("</RECENT_FINISHED_BACKGROUND_WORKERS>\n")
+	}
 	return b.String()
 }
 

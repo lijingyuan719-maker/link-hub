@@ -3516,6 +3516,132 @@
     return t && t.currentStep ? t.currentStep : "";
   }
 
+  let bgTaskSendTarget = null;
+  let bgTaskSending = false;
+
+  function ensureBgTaskSendDrawer() {
+    let drawer = $("ctb-send-drawer");
+    if (drawer) return drawer;
+    const bar = $("concurrent-task-bar");
+    if (!bar || !bar.parentNode) return null;
+    drawer = document.createElement("form");
+    drawer.id = "ctb-send-drawer";
+    drawer.className = "ctb-send-drawer hidden";
+    drawer.innerHTML = `
+      <span class="ctb-send-tag" id="ctb-send-tag"></span>
+      <input type="text" id="ctb-send-input" class="ctb-send-input" placeholder="补充要求或调整方向，回车立即传给该后台专员…" autocomplete="off" />
+      <button type="submit" id="ctb-send-submit" class="ctb-send-submit">发送</button>
+      <button type="button" id="ctb-send-close" class="ctb-chip-x" title="关闭" aria-label="关闭补充输入框">✕</button>
+    `;
+    bar.insertAdjacentElement("afterend", drawer);
+    drawer.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      submitBgTaskSend();
+    });
+    const closeBtn = drawer.querySelector("#ctb-send-close");
+    if (closeBtn) closeBtn.addEventListener("click", () => closeBgTaskSendDrawer());
+    const inp = drawer.querySelector("#ctb-send-input");
+    if (inp) {
+      inp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeBgTaskSendDrawer();
+        }
+      });
+    }
+    return drawer;
+  }
+
+  function closeBgTaskSendDrawer() {
+    bgTaskSendTarget = null;
+    bgTaskSending = false;
+    const drawer = $("ctb-send-drawer");
+    if (drawer) {
+      drawer.classList.add("hidden");
+      const inp = drawer.querySelector("#ctb-send-input");
+      if (inp) {
+        inp.value = "";
+        inp.disabled = false;
+      }
+      const btn = drawer.querySelector("#ctb-send-submit");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "发送";
+      }
+    }
+    renderConcurrentTaskBar();
+  }
+
+  function openBgTaskSendDrawer(sessionId, taskId, label) {
+    if (!sessionId || !taskId) return;
+    if (bgTaskSendTarget && bgTaskSendTarget.sessionId === sessionId && bgTaskSendTarget.taskId === taskId) {
+      closeBgTaskSendDrawer();
+      return;
+    }
+    const drawer = ensureBgTaskSendDrawer();
+    if (!drawer) return;
+    bgTaskSendTarget = { sessionId, taskId, label: label || "后台任务" };
+    const tag = drawer.querySelector("#ctb-send-tag");
+    if (tag) tag.textContent = `给「${bgTaskSendTarget.label}」传话`;
+    drawer.classList.remove("hidden");
+    renderConcurrentTaskBar();
+    const inp = drawer.querySelector("#ctb-send-input");
+    if (inp) {
+      inp.disabled = false;
+      inp.focus();
+    }
+  }
+
+  async function submitBgTaskSend() {
+    if (bgTaskSending || !bgTaskSendTarget) return;
+    const drawer = $("ctb-send-drawer");
+    const inp = drawer ? drawer.querySelector("#ctb-send-input") : null;
+    const btn = drawer ? drawer.querySelector("#ctb-send-submit") : null;
+    const message = inp ? inp.value.trim() : "";
+    if (!message) {
+      if (inp) inp.focus();
+      return;
+    }
+    const target = { ...bgTaskSendTarget };
+    bgTaskSending = true;
+    if (inp) inp.disabled = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "发送中…";
+    }
+    try {
+      const res = await api(`/hub/api/sessions/${encodeURIComponent(target.sessionId)}/tasks/${encodeURIComponent(target.taskId)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      });
+      if (res && res.task && state.currentSessionId === target.sessionId) {
+        const idx = (state.activeTasks || []).findIndex((t) => t && t.taskId === target.taskId);
+        if (idx >= 0) {
+          state.activeTasks[idx] = res.task;
+        } else {
+          state.activeTasks = [...(state.activeTasks || []), res.task];
+        }
+      }
+      closeBgTaskSendDrawer();
+      const toastMsg = res && res.mode === "resumed"
+        ? `已按原脉络续接「${target.label}」`
+        : `已向「${target.label}」发送补充，将保留上下文继续执行`;
+      showToast(toastMsg, "success", 2600);
+      scheduleLoadSessions();
+    } catch (err) {
+      bgTaskSending = false;
+      if (inp) {
+        inp.disabled = false;
+        inp.focus();
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "发送";
+      }
+      showToast(err.message || "发送补充指令失败", "error");
+    }
+  }
+
   function renderConcurrentTaskBar() {
     const bar = $("concurrent-task-bar");
     if (!bar) return;
@@ -3533,12 +3659,18 @@
       const stepText = formatBgTaskStepLabel(t);
       const stepHtml = stepText ? `<span class="ctb-step">${esc(stepText)}</span>` : "";
       const tip = stepText ? `${label} · ${stepText}` : label;
+      const isActiveSend = Boolean(
+        bgTaskSendTarget &&
+        bgTaskSendTarget.sessionId === state.currentSessionId &&
+        bgTaskSendTarget.taskId === t.taskId
+      );
       return `
         <div class="ctb-chip is-parallel" title="${esc(tip)}">
           <span class="ctb-dot" aria-hidden="true">●</span>
           <span class="ctb-label">${esc(label)}</span>
           ${stepHtml}
           <span class="ctb-timer" data-started-at="${Number(t.startedAt || 0)}">${esc(dur)}</span>
+          <button type="button" class="ctb-chip-send${isActiveSend ? " is-active" : ""}" data-send-task="${esc(t.taskId)}" data-send-label="${esc(label)}" title="向此后台任务追加补充指令" aria-label="向此后台任务传话">补充</button>
           <button type="button" class="ctb-chip-x" data-cancel-task="${esc(t.taskId)}" title="取消此后台任务" aria-label="取消后台任务">✕</button>
         </div>
       `;
@@ -4100,6 +4232,7 @@
     saveCurrentDraft();
     state.currentSessionId = id;
     if (isSwitching) {
+      closeBgTaskSendDrawer();
       state.loadingMoreHistory = false;
       state.busySendOverride = "";
       const curS = currentSession();
@@ -7001,11 +7134,19 @@
       }
       const sid = state.currentSessionId;
       if (!sid) return;
+      const sendTaskBtn = e.target.closest("[data-send-task]");
+      if (sendTaskBtn) {
+        openBgTaskSendDrawer(sid, sendTaskBtn.dataset.sendTask, sendTaskBtn.dataset.sendLabel || "后台任务");
+        return;
+      }
       const cancelTaskBtn = e.target.closest("[data-cancel-task]");
       if (cancelTaskBtn) {
         const taskId = cancelTaskBtn.dataset.cancelTask;
         try {
           await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
+          if (bgTaskSendTarget && bgTaskSendTarget.taskId === taskId) {
+            closeBgTaskSendDrawer();
+          }
           showToast("已请求取消该后台任务", "info", 2000);
         } catch (err) {
           showToast(err.message || "取消任务失败", "error");

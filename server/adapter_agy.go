@@ -101,6 +101,23 @@ func (a *agyRuntime) discard(id string) {
 		w.close()
 	}
 }
+
+// discardWorker 仅关闭并移除指定 workerKey 对应的单个常驻进程，不影响同一会话的其他并发任务。
+func (a *agyRuntime) discardWorker(workerKey string) {
+	workerKey = strings.TrimSpace(workerKey)
+	if workerKey == "" {
+		return
+	}
+	a.mu.Lock()
+	w := a.workers[workerKey]
+	if w != nil {
+		delete(a.workers, workerKey)
+	}
+	a.mu.Unlock()
+	if w != nil {
+		w.close()
+	}
+}
 func (a *agyRuntime) warm(id string, model *ModelRef) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -354,7 +371,11 @@ func (a *agyRuntime) run(ctx context.Context, t *cliTurn) cliResult {
 	var w *agyWorker
 	var turnCompletedCleanly bool
 	defer func() {
-		shouldClose := ephemeral || !turnCompletedCleanly
+		keepAlive := !ephemeral
+		if !keepAlive && turnCompletedCleanly && t.shouldKeepWorker != nil && t.shouldKeepWorker() {
+			keepAlive = true
+		}
+		shouldClose := !keepAlive || !turnCompletedCleanly
 		a.mu.Lock()
 		if w != nil {
 			w.busy = false
@@ -735,6 +756,8 @@ readLoop:
 	a.mu.Lock()
 	if newConvID != "" {
 		w.convID = newConvID
+	} else if w.convID != "" {
+		newConvID = w.convID
 	}
 
 	a.mu.Unlock()

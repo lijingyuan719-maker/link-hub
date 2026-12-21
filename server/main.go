@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1471,6 +1472,40 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc("POST /hub/api/sessions/{id}/tasks/{taskId}/send", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		hub, ok := brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持向后台任务追加消息"})
+			return
+		}
+		var req struct {
+			Message string `json:"message"`
+			Prompt  string `json:"prompt"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+			return
+		}
+		msg := firstNonEmptyString(req.Message, req.Prompt)
+		res, _, err := hub.SendToBackgroundTask(r.Context(), id, taskID, msg)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrBackgroundTaskNotFound) || strings.Contains(err.Error(), "会话不存在") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"sessionId": res.SessionID,
+			"taskId":    res.TaskID,
+			"mode":      res.Mode,
+			"task":      res.Task,
+		})
 	}))
 	mux.HandleFunc("GET /hub/api/sessions/{id}/tasks/{taskId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

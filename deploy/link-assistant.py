@@ -176,21 +176,51 @@ def cmd_tasks(args, cli: HubClient):
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return
     tasks = data.get("tasks") or []
-    if not tasks:
-        print("当前没有正在运行的后台任务。")
+    recent = data.get("recentFinished") or []
+    if not tasks and not recent:
+        print("当前没有正在运行或近期完成的后台任务。")
         return
-    for t in tasks:
-        ls = t.get("liveState") or {}
-        if isinstance(ls, dict) and ls.get("detail") and ls.get("kind") != "thinking":
-            extra = ls.get("detail")
-            if ls.get("kind") == "subagent" and ls.get("subagentSteps"):
-                extra = f"{extra}（第 {ls.get('subagentSteps')} 步）"
-            step = f" · 状态: {extra}"
-        elif t.get("currentStep"):
-            step = f" · 当前步骤: {t.get('currentStep')}"
-        else:
-            step = ""
-        print(f"- {t.get('taskId')} | {t.get('label')} (始于 {fmt_ts(t.get('startedAt') or 0)}{step})")
+    if tasks:
+        print(f"运行中的后台任务（{len(tasks)} 个，可直接用 link-assistant send {args.assistant} <taskId> \"<补充>\" 中途传话）：")
+        for t in tasks:
+            ls = t.get("liveState") or {}
+            if isinstance(ls, dict) and ls.get("detail") and ls.get("kind") != "thinking":
+                extra = ls.get("detail")
+                if ls.get("kind") == "subagent" and ls.get("subagentSteps"):
+                    extra = f"{extra}（第 {ls.get('subagentSteps')} 步）"
+                step = f" · 状态: {extra}"
+            elif t.get("currentStep"):
+                step = f" · 当前步骤: {t.get('currentStep')}"
+            else:
+                step = ""
+            print(f"- {t.get('taskId')} | {t.get('label')} (始于 {fmt_ts(t.get('startedAt') or 0)}{step})")
+    else:
+        print("当前没有正在运行的后台任务。")
+    if recent:
+        if tasks:
+            print()
+        print(f"近期已完成可续接任务（{len(recent)} 个，可用 link-assistant send {args.assistant} <taskId> \"<追问/补充>\" 原脉络续接）：")
+        status_map = {"succeeded": "已完成", "failed": "失败", "interrupted": "已取消"}
+        for f in recent[:10]:
+            st = status_map.get(f.get("status"), f.get("status") or "-")
+            summary = f" · {f.get('summary')}" if f.get("summary") else ""
+            print(f"- {f.get('taskId')} | {f.get('label')} [{st} · {fmt_ts(f.get('finishedAt') or 0)}]{summary}")
+
+
+def cmd_send(args, cli: HubClient):
+    slug = urllib.parse.quote(args.assistant)
+    tid = urllib.parse.quote(args.task_id)
+    data = cli._req("POST", f"/hub/api/assistants/{slug}/tasks/{tid}/send", {"message": args.message})
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    t = data.get("task") or {}
+    label = t.get("label") or args.task_id
+    mode = data.get("mode") or "steered"
+    if mode == "resumed":
+        print(f"已按原脉络续接后台任务: taskId={args.task_id} | 标题={label} | 完成后会自动汇报到主对话。")
+    else:
+        print(f"已向运行中的后台任务发送补充指令: taskId={args.task_id} | 标题={label} | 将保留上下文采纳并继续完成。")
 
 
 def cmd_cancel(args, cli: HubClient):
@@ -226,9 +256,15 @@ def main():
     p_disp.add_argument("--dir", default="", help="可选覆盖工作目录")
     p_disp.add_argument("--json", action="store_true")
 
-    p_tasks = sub.add_parser("tasks", help="查看该助理正在运行的后台任务列表")
+    p_tasks = sub.add_parser("tasks", help="查看该助理正在运行及近期已完成可续接的后台任务列表")
     p_tasks.add_argument("assistant", help="助理 slug 或 ID")
     p_tasks.add_argument("--json", action="store_true")
+
+    p_send = sub.add_parser("send", help="向运行中或刚完成的后台任务原脉络追加补充/追问指令")
+    p_send.add_argument("assistant", help="助理 slug 或 ID")
+    p_send.add_argument("task_id", help="后台任务 taskId")
+    p_send.add_argument("message", help="补充说明、调整方向或追问内容")
+    p_send.add_argument("--json", action="store_true")
 
     p_cancel = sub.add_parser("cancel", help="取消指定后台任务")
     p_cancel.add_argument("assistant", help="助理 slug 或 ID")
@@ -247,6 +283,8 @@ def main():
             cmd_dispatch(args, cli)
         elif args.cmd == "tasks":
             cmd_tasks(args, cli)
+        elif args.cmd == "send":
+            cmd_send(args, cli)
         elif args.cmd == "cancel":
             cmd_cancel(args, cli)
     except Exception as exc:

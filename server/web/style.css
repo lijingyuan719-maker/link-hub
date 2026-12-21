@@ -7837,6 +7837,24 @@ body.diagram-modal-open { overflow: hidden; }
   cursor: pointer;
 }
 .ctb-chip-act:hover { background: var(--accent); color: #fff; }
+.ctb-chip-send {
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  background: transparent;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.ctb-chip-send:hover,
+.ctb-chip-send.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
 .ctb-chip-x {
   border: none;
   background: transparent;
@@ -7854,6 +7872,64 @@ body.diagram-modal-open { overflow: hidden; }
 .ctb-chip-x:hover {
   background: rgba(239, 68, 68, 0.14);
   color: #ef4444;
+}
+.ctb-send-drawer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto 6px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--bg-card);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: var(--shadow-sm);
+}
+.ctb-send-drawer.hidden { display: none; }
+.ctb-send-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctb-send-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+.ctb-send-input:focus {
+  border-color: var(--accent);
+  background: var(--bg-card);
+}
+.ctb-send-submit {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 600;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ctb-send-submit:hover { filter: brightness(1.06); }
+.ctb-send-submit:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .busy-mode-btn {
@@ -8220,6 +8296,13 @@ body.diagram-modal-open { overflow: hidden; }
     padding: 5px 8px;
   }
   .ctb-label { max-width: 105px; }
+  .ctb-send-drawer {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .ctb-send-tag { max-width: 100%; }
+  .ctb-send-input { min-width: 150px; }
   .reply-quote-text { max-width: 220px; }
   .ast-modal-card {
     width: 96vw;

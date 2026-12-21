@@ -60,6 +60,19 @@ type HubActiveTask struct {
 	Parallel           bool          `json:"parallel,omitempty"`
 }
 
+// HubFinishedTask 表示近期已完成的后台派发子任务摘要（纯轻量元数据，无常驻进程，支持按 taskId 原脉络续接）
+type HubFinishedTask struct {
+	TaskID     string `json:"taskId"`
+	Label      string `json:"label,omitempty"`
+	Status     string `json:"status"` // succeeded | failed | interrupted
+	StartedAt  int64  `json:"startedAt,omitempty"`
+	FinishedAt int64  `json:"finishedAt"`
+	NodeID     string `json:"nodeId,omitempty"`
+	ProjectDir string `json:"projectDir,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	HasThread  bool   `json:"hasThread,omitempty"`
+}
+
 // HubQueuedPrompt 表示会话忙时排队等待顺序执行的待发指令摘要
 type HubQueuedPrompt struct {
 	QueueID       string `json:"queueId"`
