@@ -44,7 +44,15 @@ type CLIHub struct {
 	sseSubs map[chan []byte]struct{}
 }
 
-const maxFinishedSubTurnsPerSession = 20
+const (
+	maxFinishedSubTurnsPerSession     = 20
+	maxTaskDetailToolOutputRunes      = 2000
+	maxTaskDetailToolInputStringRunes = 600
+	maxTaskDetailReasoningRunes       = 4000
+	maxTaskDetailTextRunes            = 24000
+	maxTaskDetailParts                = 80
+	maxTaskDetailSteerHistory         = 20
+)
 
 type pendingSubSteer struct {
 	message    string
@@ -63,27 +71,34 @@ type activeSubTurn struct {
 	providerID    string
 	threadID      string
 	userText      string
-	initialPrompt string            // 首轮原始指令（仅用于尚未进入引擎即被插话取消时的保底合并）
-	steering      bool              // 正因中途追加消息而优雅中断当前轮，准备在原上下文续跑
-	pendingSteers []pendingSubSteer // 中途追发/并发连发的补充指令队列
-	steerCount    int               // 累计续跑次数
+	initialPrompt string                   // 当前阶段首轮指令（用于尚未进入引擎即被插话取消时的保底合并）
+	displayPrompt string                   // 原始委派任务目标（供详情抽屉展示，续接时仍保留最初目标）
+	steering      bool                     // 正因中途追加消息而优雅中断当前轮，准备在原上下文续跑
+	pendingSteers []pendingSubSteer        // 中途追发/并发连发的补充指令队列
+	steerHistory  []HubBackgroundTaskSteer // 已采纳的中途追加/续接指令历史（用于详情抽屉展示）
+	priorParts    []HubPart                // 此前轮次（插话切换或续接前）的精简轨迹（仅详情展示用）
+	steerCount    int                      // 累计续跑次数
 }
 
 type finishedSubTurn struct {
-	TaskID       string    `json:"taskId"`
-	SessionID    string    `json:"sessionId,omitempty"`
-	AssistantID  string    `json:"assistantId,omitempty"`
-	Label        string    `json:"label,omitempty"`
-	NodeID       string    `json:"nodeId,omitempty"`
-	ProjectDir   string    `json:"projectDir,omitempty"`
-	Model        *ModelRef `json:"model,omitempty"`
-	ProviderID   string    `json:"providerId,omitempty"`
-	ThreadID     string    `json:"threadId,omitempty"`
-	Status       string    `json:"status"` // succeeded | failed | interrupted
-	StartedAt    int64     `json:"startedAt,omitempty"`
-	FinishedAt   int64     `json:"finishedAt"`
-	LastDelivery string    `json:"lastDelivery,omitempty"`
-	UserText     string    `json:"userText,omitempty"`
+	TaskID        string                   `json:"taskId"`
+	SessionID     string                   `json:"sessionId,omitempty"`
+	AssistantID   string                   `json:"assistantId,omitempty"`
+	MessageID     string                   `json:"messageId,omitempty"`
+	Label         string                   `json:"label,omitempty"`
+	NodeID        string                   `json:"nodeId,omitempty"`
+	ProjectDir    string                   `json:"projectDir,omitempty"`
+	Model         *ModelRef                `json:"model,omitempty"`
+	ProviderID    string                   `json:"providerId,omitempty"`
+	ThreadID      string                   `json:"threadId,omitempty"`
+	Status        string                   `json:"status"` // succeeded | failed | interrupted
+	StartedAt     int64                    `json:"startedAt,omitempty"`
+	FinishedAt    int64                    `json:"finishedAt"`
+	LastDelivery  string                   `json:"lastDelivery,omitempty"`
+	InitialPrompt string                   `json:"initialPrompt,omitempty"`
+	UserText      string                   `json:"userText,omitempty"`
+	SteerHistory  []HubBackgroundTaskSteer `json:"steerHistory,omitempty"`
+	LastParts     []HubPart                `json:"-"` // 仅内存保留，避免膨胀会话 JSON；重启后成功任务回退读取 rec.Messages
 }
 
 type queuedPromptItem struct {
@@ -332,6 +347,8 @@ func (a *CLIHub) loadFromDisk() {
 					mc := *cp.Model
 					cp.Model = &mc
 				}
+				cp.SteerHistory = cloneBgSteers(cp.SteerHistory)
+				cp.LastParts = nil
 				list = append(list, &cp)
 				if len(list) >= maxFinishedSubTurnsPerSession {
 					break
@@ -394,6 +411,8 @@ func (a *CLIHub) saveLocked(rec *cliSessionRecord) error {
 				mc := *f.Model
 				cp.Model = &mc
 			}
+			cp.SteerHistory = cloneBgSteers(f.SteerHistory)
+			cp.LastParts = nil
 			snapshot.RecentFinishedTasks = append(snapshot.RecentFinishedTasks, cp)
 		}
 	} else {
@@ -948,6 +967,10 @@ func (a *CLIHub) recordFinishedSubTurnLocked(sessionID string, item *finishedSub
 		mc := *item.Model
 		cp.Model = &mc
 	}
+	cp.SteerHistory = cloneBgSteers(item.SteerHistory)
+	if len(item.LastParts) > 0 {
+		cp.LastParts = sanitizePartsForTaskDetail(item.LastParts)
+	}
 	existing := a.finishedSubTurns[sessionID]
 	next := make([]*finishedSubTurn, 0, len(existing)+1)
 	next = append(next, &cp)
@@ -1085,6 +1108,7 @@ func (a *CLIHub) GetActiveTaskSnapshot(sessionID, taskID string) (*HubActiveTask
 	if subs := a.subTurns[sessionID]; subs != nil {
 		if st := subs[taskID]; st != nil {
 			meta := st.meta
+			meta.LiveState = cloneHubLiveState(st.meta.LiveState)
 			if st.msg != nil {
 				meta.CurrentStep = latestToolHintFromParts(st.msg.Parts)
 				cp := cloneHubMessage(st.msg)
@@ -1094,6 +1118,425 @@ func (a *CLIHub) GetActiveTaskSnapshot(sessionID, taskID string) (*HubActiveTask
 		}
 	}
 	return nil, nil, false
+}
+
+func cloneBgSteers(src []HubBackgroundTaskSteer) []HubBackgroundTaskSteer {
+	if len(src) == 0 {
+		return []HubBackgroundTaskSteer{}
+	}
+	start := 0
+	if len(src) > maxTaskDetailSteerHistory {
+		start = len(src) - maxTaskDetailSteerHistory
+	}
+	out := make([]HubBackgroundTaskSteer, 0, len(src)-start)
+	for _, it := range src[start:] {
+		out = append(out, HubBackgroundTaskSteer{
+			Message:    truncateRunes(strings.TrimSpace(it.Message), 400),
+			EnqueuedAt: it.EnqueuedAt,
+			Applied:    it.Applied,
+		})
+	}
+	return out
+}
+
+func truncateDetailString(s string, maxRunes int, suffix string) string {
+	if maxRunes <= 0 || s == "" {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes]) + suffix
+}
+
+func sanitizeToolInputForDetail(raw any, depth int) any {
+	if raw == nil {
+		return nil
+	}
+	if depth > 4 {
+		return "…"
+	}
+	switch v := raw.(type) {
+	case string:
+		return truncateDetailString(v, maxTaskDetailToolInputStringRunes, "…")
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, val := range v {
+			if k == "plan" {
+				if ps, ok := val.(string); ok {
+					out[k] = truncateDetailString(ps, 4000, "\n…（方案已截断）")
+					continue
+				}
+			}
+			out[k] = sanitizeToolInputForDetail(val, depth+1)
+		}
+		return out
+	case []any:
+		limit := len(v)
+		if limit > 30 {
+			limit = 30
+		}
+		out := make([]any, 0, limit)
+		for i := 0; i < limit; i++ {
+			out = append(out, sanitizeToolInputForDetail(v[i], depth+1))
+		}
+		return out
+	case []map[string]any:
+		limit := len(v)
+		if limit > 30 {
+			limit = 30
+		}
+		out := make([]map[string]any, 0, limit)
+		for i := 0; i < limit; i++ {
+			if m, ok := sanitizeToolInputForDetail(v[i], depth+1).(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	case []string:
+		limit := len(v)
+		if limit > 30 {
+			limit = 30
+		}
+		out := make([]string, 0, limit)
+		for i := 0; i < limit; i++ {
+			out = append(out, truncateDetailString(v[i], 300, "…"))
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// sanitizePartsForTaskDetail 深拷贝并安全截断后台任务详情中的 Parts，防止超长工具输出撑大轮询响应并消除并发读写竞态。
+func sanitizePartsForTaskDetail(parts []HubPart) []HubPart {
+	if len(parts) == 0 {
+		return []HubPart{}
+	}
+	start := 0
+	if len(parts) > maxTaskDetailParts {
+		start = len(parts) - maxTaskDetailParts
+	}
+	out := make([]HubPart, 0, len(parts)-start)
+	for _, p := range parts[start:] {
+		cp := HubPart{
+			Type:     p.Type,
+			ToolID:   p.ToolID,
+			ToolName: p.ToolName,
+			Status:   p.Status,
+		}
+		if len(p.SubTools) > 0 {
+			cp.SubTools = append([]string(nil), p.SubTools...)
+		}
+		switch p.Type {
+		case "tool":
+			cp.Input = sanitizeToolInputForDetail(p.Input, 0)
+			cp.Output = truncateDetailString(p.Output, maxTaskDetailToolOutputRunes, "\n…（输出已截断）")
+			cp.DetailOmitted = false
+		case "reasoning":
+			cp.Text = truncateDetailString(p.Text, maxTaskDetailReasoningRunes, "\n…（思考已截断）")
+		case "text":
+			txt := p.Text
+			if strings.Contains(txt, "<voice_") {
+				cleaned := cleanVoiceTagsForDisplay([]HubPart{{Type: "text", Text: txt}})
+				if len(cleaned) > 0 {
+					txt = cleaned[0].Text
+				}
+			}
+			cp.Text = truncateDetailString(txt, maxTaskDetailTextRunes, "\n…（正文已截断）")
+		default:
+			cp.Text = truncateDetailString(p.Text, maxTaskDetailTextRunes, "…")
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// finalizeToolPartStatuses 将历史/已结束轮次中仍处于 running 状态的工具收敛为终态，避免前端抽屉长期显示旋转图标。
+func finalizeToolPartStatuses(parts []HubPart, terminalToolStatus string) []HubPart {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]HubPart, len(parts))
+	for i, p := range parts {
+		out[i] = p
+		if len(p.SubTools) > 0 {
+			out[i].SubTools = append([]string(nil), p.SubTools...)
+		}
+		if out[i].Type == "tool" && out[i].Status == "running" {
+			out[i].Status = terminalToolStatus
+		}
+	}
+	return out
+}
+
+func normalizeBgDetailStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "running":
+		return "running"
+	case "succeeded", "completed":
+		return "completed"
+	case "interrupted", "canceled", "cancelled":
+		return "canceled"
+	case "failed", "error":
+		return "failed"
+	default:
+		return "completed"
+	}
+}
+
+func terminalLiveStateForDetail(status, errNote string, finishedAt int64) *HubLiveState {
+	switch status {
+	case "canceled":
+		return &HubLiveState{
+			Kind:           "canceled",
+			Title:          "已取消",
+			Detail:         "该后台任务已取消",
+			LastActivityAt: finishedAt,
+		}
+	case "failed":
+		detail := strings.TrimSpace(errNote)
+		if detail == "" {
+			detail = "后台任务执行失败"
+		}
+		return &HubLiveState{
+			Kind:           "failed",
+			Title:          "执行失败",
+			Detail:         truncateRunes(detail, 120),
+			LastActivityAt: finishedAt,
+		}
+	default:
+		return &HubLiveState{
+			Kind:           "completed",
+			Title:          "已完成",
+			Detail:         "后台任务已完成并交付结果",
+			LastActivityAt: finishedAt,
+		}
+	}
+}
+
+func findTaskMessagesLocked(rec *cliSessionRecord, taskID, preferredMsgID string) (*HubMessage, *HubMessage) {
+	if rec == nil || len(rec.Messages) == 0 {
+		return nil, nil
+	}
+	var astMsg *HubMessage
+	var errMsg *HubMessage
+	if preferredMsgID != "" {
+		for i := len(rec.Messages) - 1; i >= 0; i-- {
+			m := &rec.Messages[i]
+			if m.ID == preferredMsgID {
+				if m.Role == "error" {
+					errMsg = m
+				} else {
+					astMsg = m
+				}
+				break
+			}
+		}
+	}
+	for i := len(rec.Messages) - 1; i >= 0; i-- {
+		m := &rec.Messages[i]
+		if m.TaskID != taskID {
+			continue
+		}
+		if m.Role == "assistant" && astMsg == nil {
+			astMsg = m
+		} else if m.Role == "error" && errMsg == nil {
+			errMsg = m
+		}
+		if astMsg != nil && errMsg != nil {
+			break
+		}
+	}
+	return astMsg, errMsg
+}
+
+// GetBackgroundTaskDetail 返回指定会话中后台任务的实时或已完成详情快照（深拷贝、线程安全）。
+// 依次查找运行中 activeSubTurn、近期完成缓存 finishedSubTurns 及会话已落盘历史消息；均未命中时返回 ErrBackgroundTaskNotFound。
+func (a *CLIHub) GetBackgroundTaskDetail(sessionID, taskID string) (*HubBackgroundTaskDetail, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, fmt.Errorf("%w: 缺少 taskId", ErrBackgroundTaskNotFound)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	rec, ok := a.sessions[sessionID]
+	if !ok {
+		return nil, fmt.Errorf("会话不存在: %s", sessionID)
+	}
+	now := time.Now().UnixMilli()
+
+	// 1. 正在运行的后台子任务
+	if subs := a.subTurns[sessionID]; subs != nil {
+		if st := subs[taskID]; st != nil {
+			elapsed := now - st.meta.StartedAt
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			var combined []HubPart
+			if len(st.priorParts) > 0 {
+				combined = append(combined, st.priorParts...)
+			}
+			var curStep string
+			if st.msg != nil {
+				curStep = latestToolHintFromParts(st.msg.Parts)
+				if len(st.msg.Parts) > 0 {
+					combined = append(combined, st.msg.Parts...)
+				}
+			}
+			steers := cloneBgSteers(st.steerHistory)
+			for _, ps := range st.pendingSteers {
+				steers = append(steers, HubBackgroundTaskSteer{
+					Message:    truncateRunes(strings.TrimSpace(ps.message), 400),
+					EnqueuedAt: ps.enqueuedAt,
+					Applied:    false,
+				})
+			}
+			prompt := truncateRunes(strings.TrimSpace(firstNonEmptyString(st.displayPrompt, st.initialPrompt, st.userText)), 1200)
+			return &HubBackgroundTaskDetail{
+				SessionID:          sessionID,
+				TaskID:             taskID,
+				AssistantMessageID: st.meta.AssistantMessageID,
+				Label:              st.meta.Label,
+				Status:             "running",
+				StartedAt:          st.meta.StartedAt,
+				ElapsedMs:          elapsed,
+				NodeID:             st.nodeID,
+				ProjectDir:         st.projectDir,
+				CurrentStep:        curStep,
+				LiveState:          cloneHubLiveState(st.meta.LiveState),
+				Prompt:             prompt,
+				Steers:             steers,
+				Parts:              sanitizePartsForTaskDetail(combined),
+				CanFollowUp:        !rec.Archived,
+				CanCancel:          true,
+				UpdatedAt:          now,
+			}, nil
+		}
+	}
+
+	// 2. 近期已完成缓存（支持查看刚跑完/失败/取消的任务轨迹并直接续接追问）
+	for _, fin := range a.finishedSubTurns[sessionID] {
+		if fin == nil || fin.TaskID != taskID {
+			continue
+		}
+		status := normalizeBgDetailStatus(fin.Status)
+		astMsg, errMsg := findTaskMessagesLocked(rec, taskID, fin.MessageID)
+
+		var rawParts []HubPart
+		if len(fin.LastParts) > 0 {
+			rawParts = fin.LastParts
+		} else if astMsg != nil && len(astMsg.Parts) > 0 {
+			rawParts = astMsg.Parts
+		} else if errMsg != nil && strings.TrimSpace(errMsg.Text) != "" {
+			rawParts = []HubPart{{Type: "text", Text: errMsg.Text}}
+		} else if strings.TrimSpace(fin.LastDelivery) != "" {
+			rawParts = []HubPart{{Type: "text", Text: fin.LastDelivery}}
+		}
+
+		var errNote string
+		if status != "completed" {
+			if errMsg != nil && strings.TrimSpace(errMsg.Text) != "" {
+				errNote = strings.TrimSpace(errMsg.Text)
+			} else if strings.TrimSpace(fin.LastDelivery) != "" {
+				errNote = strings.TrimSpace(fin.LastDelivery)
+			}
+		}
+
+		elapsed := int64(0)
+		if fin.StartedAt > 0 && fin.FinishedAt >= fin.StartedAt {
+			elapsed = fin.FinishedAt - fin.StartedAt
+		}
+		msgID := fin.MessageID
+		if msgID == "" && astMsg != nil {
+			msgID = astMsg.ID
+		} else if msgID == "" && errMsg != nil {
+			msgID = errMsg.ID
+		}
+		summary := strings.TrimSpace(fin.LastDelivery)
+		if summary == "" && astMsg != nil {
+			summary = extractMessagePlainText(*astMsg)
+		}
+		return &HubBackgroundTaskDetail{
+			SessionID:          sessionID,
+			TaskID:             taskID,
+			AssistantMessageID: msgID,
+			Label:              fin.Label,
+			Status:             status,
+			StartedAt:          fin.StartedAt,
+			FinishedAt:         fin.FinishedAt,
+			ElapsedMs:          elapsed,
+			NodeID:             fin.NodeID,
+			ProjectDir:         fin.ProjectDir,
+			LiveState:          terminalLiveStateForDetail(status, errNote, fin.FinishedAt),
+			Prompt:             truncateRunes(strings.TrimSpace(firstNonEmptyString(fin.InitialPrompt, fin.UserText)), 1200),
+			Steers:             cloneBgSteers(fin.SteerHistory),
+			Parts:              sanitizePartsForTaskDetail(rawParts),
+			Summary:            truncateRunes(summary, 600),
+			Error:              truncateRunes(errNote, 400),
+			CanFollowUp:        !rec.Archived,
+			CanCancel:          false,
+			UpdatedAt:          now,
+		}, nil
+	}
+
+	// 3. 回退检索会话历史已落盘消息（兼容超过近期 20 条上限或重启后遗留历史任务）
+	astMsg, errMsg := findTaskMessagesLocked(rec, taskID, "")
+	if astMsg != nil || errMsg != nil {
+		status := "completed"
+		var finishedAt int64
+		var label, msgID, summary, errNote string
+		var rawParts []HubPart
+		if astMsg != nil {
+			finishedAt = astMsg.CreatedAt
+			label = astMsg.TaskLabel
+			msgID = astMsg.ID
+			rawParts = astMsg.Parts
+			summary = extractMessagePlainText(*astMsg)
+		}
+		if errMsg != nil && (astMsg == nil || errMsg.CreatedAt >= astMsg.CreatedAt) {
+			finishedAt = errMsg.CreatedAt
+			if label == "" {
+				label = errMsg.TaskLabel
+			}
+			if msgID == "" {
+				msgID = errMsg.ID
+			}
+			errNote = strings.TrimSpace(errMsg.Text)
+			if strings.Contains(errNote, "已取消") {
+				status = "canceled"
+			} else {
+				status = "failed"
+			}
+			if len(rawParts) == 0 && errNote != "" {
+				rawParts = []HubPart{{Type: "text", Text: errNote}}
+			}
+		}
+		return &HubBackgroundTaskDetail{
+			SessionID:          sessionID,
+			TaskID:             taskID,
+			AssistantMessageID: msgID,
+			Label:              label,
+			Status:             status,
+			FinishedAt:         finishedAt,
+			ElapsedMs:          0,
+			NodeID:             rec.NodeID,
+			ProjectDir:         rec.ProjectDir,
+			LiveState:          terminalLiveStateForDetail(status, errNote, finishedAt),
+			Steers:             []HubBackgroundTaskSteer{},
+			Parts:              sanitizePartsForTaskDetail(rawParts),
+			Summary:            truncateRunes(summary, 600),
+			Error:              truncateRunes(errNote, 400),
+			CanFollowUp:        !rec.Archived,
+			CanCancel:          false,
+			UpdatedAt:          now,
+		}, nil
+	}
+
+	return nil, fmt.Errorf("%w: %s", ErrBackgroundTaskNotFound, taskID)
 }
 
 func extractMessagePlainText(m HubMessage) string {

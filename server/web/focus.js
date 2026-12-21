@@ -91,6 +91,7 @@ window.LinkFocus = (() => {
     "dialog-modal": "dialog-cancel-btn",
     "client-update-modal": "client-update-close-btn",
     "continue-modal": "continue-close",
+    "bg-task-drawer": "bg-task-close",
   };
   function back() {
     sync();

@@ -1865,6 +1865,41 @@ func (m *AssistantManager) RegisterRoutes(mux *http.ServeMux, auth *AuthManager,
 		})
 	}))
 
+	mux.HandleFunc("GET /hub/api/assistants/{id}/tasks/{taskId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
+		idOrSlug := r.PathValue("id")
+		taskID := r.PathValue("taskId")
+		hub, ok := m.brain.(*CLIHub)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持后台任务详情查询"})
+			return
+		}
+		m.mu.RLock()
+		item, found := m.findByIDOrSlugLocked(idOrSlug)
+		var sid string
+		if found {
+			sid = item.SessionID
+		}
+		m.mu.RUnlock()
+		if !found {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": fmt.Sprintf("未找到专属助理: %s", idOrSlug)})
+			return
+		}
+		if sid == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "该助理尚未开启会话"})
+			return
+		}
+		detail, err := hub.GetBackgroundTaskDetail(sid, taskID)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrBackgroundTaskNotFound) || strings.Contains(err.Error(), "会话不存在") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
+	}))
+
 	mux.HandleFunc("POST /hub/api/assistants/{id}/tasks/{taskId}/send", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		idOrSlug := r.PathValue("id")
 		taskID := r.PathValue("taskId")

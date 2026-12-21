@@ -1515,15 +1515,16 @@ func main() {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "当前大脑适配器不支持后台任务查看"})
 			return
 		}
-		meta, msg, found := hub.GetActiveTaskSnapshot(id, taskID)
-		if !found {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "该后台任务已结束或不存在"})
+		detail, err := hub.GetBackgroundTaskDetail(id, taskID)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, ErrBackgroundTaskNotFound) || strings.Contains(err.Error(), "会话不存在") {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"task":    meta,
-			"message": msg,
-		})
+		writeJSON(w, http.StatusOK, detail)
 	}))
 	mux.HandleFunc("DELETE /hub/api/sessions/{id}/queue/{queueId}", auth.RequireAuth(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")

@@ -73,6 +73,37 @@ type HubFinishedTask struct {
 	HasThread  bool   `json:"hasThread,omitempty"`
 }
 
+// HubBackgroundTaskSteer 表示运行中或续接期间向后台任务追加的一条补充/调整指令
+type HubBackgroundTaskSteer struct {
+	Message    string `json:"message"`
+	EnqueuedAt int64  `json:"enqueuedAt"`
+	Applied    bool   `json:"applied,omitempty"`
+}
+
+// HubBackgroundTaskDetail 表示后台任务的实时或已完成详情快照（供前端抽屉轮询查看执行轨迹、阶段输出与续接状态）
+type HubBackgroundTaskDetail struct {
+	SessionID          string                   `json:"sessionId"`
+	TaskID             string                   `json:"taskId"`
+	AssistantMessageID string                   `json:"assistantMessageId,omitempty"`
+	Label              string                   `json:"label,omitempty"`
+	Status             string                   `json:"status"` // running | completed | failed | canceled
+	StartedAt          int64                    `json:"startedAt,omitempty"`
+	FinishedAt         int64                    `json:"finishedAt,omitempty"`
+	ElapsedMs          int64                    `json:"elapsedMs"`
+	NodeID             string                   `json:"nodeId,omitempty"`
+	ProjectDir         string                   `json:"projectDir,omitempty"`
+	CurrentStep        string                   `json:"currentStep,omitempty"`
+	LiveState          *HubLiveState            `json:"liveState,omitempty"`
+	Prompt             string                   `json:"prompt,omitempty"`
+	Steers             []HubBackgroundTaskSteer `json:"steers"`
+	Parts              []HubPart                `json:"parts"`
+	Summary            string                   `json:"summary,omitempty"`
+	Error              string                   `json:"error,omitempty"`
+	CanFollowUp        bool                     `json:"canFollowUp,omitempty"`
+	CanCancel          bool                     `json:"canCancel,omitempty"`
+	UpdatedAt          int64                    `json:"updatedAt"`
+}
+
 // HubQueuedPrompt 表示会话忙时排队等待顺序执行的待发指令摘要
 type HubQueuedPrompt struct {
 	QueueID       string `json:"queueId"`

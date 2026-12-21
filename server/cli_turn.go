@@ -758,6 +758,7 @@ func (a *CLIHub) dispatchBackgroundTask(ctx context.Context, sessionID, title, p
 		providerID:    useModel.ProviderID,
 		userText:      title + "：" + prompt,
 		initialPrompt: prompt,
+		displayPrompt: prompt,
 	}
 	a.subTurns[sessionID][taskID] = st
 	if err := a.saveLocked(rec); err != nil {
@@ -869,7 +870,7 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 		}
 	}
 
-	// 分支 (b)：不在运行中，检查近期完成缓存（最近 20 条轻量元数据，零常驻进程）
+	// 分支 (b)：不在运行中，先查近期完成缓存（最近 20 条轻量元数据），若已滑出缓存则回退查会话历史落盘消息
 	var fin *finishedSubTurn
 	for _, item := range a.finishedSubTurns[sessionID] {
 		if item != nil && item.TaskID == taskID {
@@ -878,8 +879,50 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 				mc := *item.Model
 				cp.Model = &mc
 			}
+			cp.SteerHistory = cloneBgSteers(item.SteerHistory)
+			if len(item.LastParts) > 0 {
+				cp.LastParts = sanitizePartsForTaskDetail(item.LastParts)
+			}
 			fin = &cp
 			break
+		}
+	}
+	if fin == nil {
+		if astMsg, errMsg := findTaskMessagesLocked(rec, taskID, ""); astMsg != nil || errMsg != nil {
+			fin = &finishedSubTurn{
+				TaskID:      taskID,
+				SessionID:   sessionID,
+				AssistantID: rec.AssistantID,
+				NodeID:      rec.NodeID,
+				ProjectDir:  rec.ProjectDir,
+				Model:       rec.Model,
+				Status:      "succeeded",
+			}
+			if astMsg != nil {
+				fin.MessageID = astMsg.ID
+				fin.Label = astMsg.TaskLabel
+				fin.FinishedAt = astMsg.CreatedAt
+				fin.LastDelivery = truncateRunes(extractMessagePlainText(*astMsg), 4000)
+				if len(astMsg.Parts) > 0 {
+					fin.LastParts = sanitizePartsForTaskDetail(astMsg.Parts)
+				}
+			}
+			if errMsg != nil && (astMsg == nil || errMsg.CreatedAt >= astMsg.CreatedAt) {
+				if fin.Label == "" {
+					fin.Label = errMsg.TaskLabel
+				}
+				if fin.FinishedAt == 0 {
+					fin.FinishedAt = errMsg.CreatedAt
+				}
+				if strings.Contains(errMsg.Text, "已取消") {
+					fin.Status = "interrupted"
+				} else {
+					fin.Status = "failed"
+				}
+				if fin.LastDelivery == "" {
+					fin.LastDelivery = truncateRunes(errMsg.Text, 4000)
+				}
+			}
 		}
 	}
 	if fin == nil {
@@ -957,6 +1000,21 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 		a.subTurns[sessionID] = make(map[string]*activeSubTurn)
 	}
 	combinedUserText := label + "（续接）：" + message
+	steerHist := cloneBgSteers(fin.SteerHistory)
+	steerHist = append(steerHist, HubBackgroundTaskSteer{
+		Message:    truncateRunes(message, 400),
+		EnqueuedAt: now,
+		Applied:    true,
+	})
+	if len(steerHist) > maxTaskDetailSteerHistory {
+		steerHist = steerHist[len(steerHist)-maxTaskDetailSteerHistory:]
+	}
+	priorParts := fin.LastParts
+	if len(priorParts) == 0 {
+		if astMsg, _ := findTaskMessagesLocked(rec, taskID, fin.MessageID); astMsg != nil && len(astMsg.Parts) > 0 {
+			priorParts = sanitizePartsForTaskDetail(astMsg.Parts)
+		}
+	}
 	st := &activeSubTurn{
 		meta:          meta,
 		msg:           liveMsg,
@@ -970,6 +1028,9 @@ func (a *CLIHub) SendToBackgroundTask(ctx context.Context, sessionID, taskID, me
 		threadID:      resumeThreadID,
 		userText:      combinedUserText,
 		initialPrompt: message,
+		displayPrompt: firstNonEmptyString(fin.InitialPrompt, fin.UserText, message),
+		steerHistory:  steerHist,
+		priorParts:    priorParts,
 	}
 	a.subTurns[sessionID][taskID] = st
 	if err := a.saveLocked(rec); err != nil {
@@ -1172,10 +1233,30 @@ func (a *CLIHub) runSubTurnLoop(
 				tStr := time.UnixMilli(item.enqueuedAt).Format("15:04:05")
 				sb.WriteString(fmt.Sprintf("%d. (%s) %s\n", i+1, tStr, item.message))
 				briefParts = append(briefParts, item.message)
+				curSt.steerHistory = append(curSt.steerHistory, HubBackgroundTaskSteer{
+					Message:    truncateRunes(item.message, 400),
+					EnqueuedAt: item.enqueuedAt,
+					Applied:    true,
+				})
+			}
+			if len(curSt.steerHistory) > maxTaskDetailSteerHistory {
+				curSt.steerHistory = curSt.steerHistory[len(curSt.steerHistory)-maxTaskDetailSteerHistory:]
 			}
 
 			if joined := strings.Join(briefParts, "；"); joined != "" {
 				curSt.userText = truncateRunes(curSt.userText+" | 补充："+joined, 1200)
+			}
+			// 将插话切轮前已产出的工具/阶段进展沉淀进 priorParts，供实时详情抽屉完整查看前序轨迹
+			prevRoundParts := result.parts
+			if len(prevRoundParts) == 0 && curSt.msg != nil && len(curSt.msg.Parts) > 0 {
+				prevRoundParts = curSt.msg.Parts
+			}
+			if len(prevRoundParts) > 0 {
+				archived := finalizeToolPartStatuses(sanitizePartsForTaskDetail(prevRoundParts), "interrupted")
+				curSt.priorParts = append(curSt.priorParts, archived...)
+				if len(curSt.priorParts) > maxTaskDetailParts {
+					curSt.priorParts = curSt.priorParts[len(curSt.priorParts)-maxTaskDetailParts:]
+				}
 			}
 			nextCtx, nextCancel := context.WithCancel(context.Background())
 			curSt.cancel = nextCancel
@@ -1552,7 +1633,7 @@ func (a *CLIHub) finishSubTurnLocked(t *cliTurn, result cliResult) error {
 			}
 		}
 
-		// 将本次已完成后台任务的纯轻量元数据存入近期完成缓存（零常驻进程，支持用户随后按原脉络追问续接）
+		// 将本次已完成后台任务的纯轻量元数据存入近期完成缓存（零常驻进程，支持用户随后按原脉络追问续接与详情查看）
 		finalThreadID := strings.TrimSpace(result.threadID)
 		if finalThreadID == "" {
 			finalThreadID = strings.TrimSpace(st.threadID)
@@ -1561,21 +1642,48 @@ func (a *CLIHub) finishSubTurnLocked(t *cliTurn, result cliResult) error {
 		if providerID == "" && t.model != nil {
 			providerID = t.model.ProviderID
 		}
+		deliveredMsgID := savedAssistant.ID
+		if deliveredMsgID == "" && deliveredMsg != nil {
+			deliveredMsgID = deliveredMsg.ID
+		}
+		var combinedParts []HubPart
+		if len(st.priorParts) > 0 {
+			combinedParts = append(combinedParts, st.priorParts...)
+		}
+		if len(savedAssistant.Parts) > 0 {
+			combinedParts = append(combinedParts, savedAssistant.Parts...)
+		} else if len(result.parts) > 0 {
+			combinedParts = append(combinedParts, cleanVoiceTagsForDisplay(result.parts)...)
+		} else if st.msg != nil && len(st.msg.Parts) > 0 {
+			combinedParts = append(combinedParts, st.msg.Parts...)
+		}
+		termToolStatus := "completed"
+		if status == "interrupted" {
+			termToolStatus = "interrupted"
+		} else if status == "failed" {
+			termToolStatus = "error"
+		}
+		combinedParts = finalizeToolPartStatuses(combinedParts, termToolStatus)
+
 		a.recordFinishedSubTurnLocked(id, &finishedSubTurn{
-			TaskID:       taskID,
-			SessionID:    id,
-			AssistantID:  st.assistantID,
-			Label:        t.taskLabel,
-			NodeID:       st.nodeID,
-			ProjectDir:   st.projectDir,
-			Model:        st.model,
-			ProviderID:   providerID,
-			ThreadID:     finalThreadID,
-			Status:       status,
-			StartedAt:    st.meta.StartedAt,
-			FinishedAt:   now,
-			LastDelivery: truncateRunes(lastDelivery, 4000),
-			UserText:     truncateRunes(st.userText, 1200),
+			TaskID:        taskID,
+			SessionID:     id,
+			AssistantID:   st.assistantID,
+			MessageID:     deliveredMsgID,
+			Label:         t.taskLabel,
+			NodeID:        st.nodeID,
+			ProjectDir:    st.projectDir,
+			Model:         st.model,
+			ProviderID:    providerID,
+			ThreadID:      finalThreadID,
+			Status:        status,
+			StartedAt:     st.meta.StartedAt,
+			FinishedAt:    now,
+			LastDelivery:  truncateRunes(lastDelivery, 4000),
+			InitialPrompt: truncateRunes(firstNonEmptyString(st.displayPrompt, st.initialPrompt), 1200),
+			UserText:      truncateRunes(st.userText, 1200),
+			SteerHistory:  cloneBgSteers(st.steerHistory),
+			LastParts:     combinedParts,
 		})
 
 		rec.UpdatedAt = now

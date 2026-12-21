@@ -904,7 +904,9 @@
 
   // 检查前端构建版本：发版重启后自动升级，若用户有输入草稿则提示不丢草稿
   function hasLocalWork() {
-    return state.sendingSessions.size > 0 || window.MeshPilotRDP?.isOpen() ||
+    const bgDraft = $("bg-task-drawer") && !$("bg-task-drawer").classList.contains("hidden") &&
+      Boolean($("bg-task-send-input")?.value?.trim());
+    return state.sendingSessions.size > 0 || bgDraft || window.MeshPilotRDP?.isOpen() ||
       ["auto-foot", "todo-foot"].some((id) => !$(id).classList.contains("hidden") && !$(id).closest(".modal-backdrop").classList.contains("hidden"));
   }
   function handleServerHello(ver) {
@@ -3047,9 +3049,9 @@
       : (lastAssistantIdx >= 0 ? (mIdx === lastAssistantIdx && mIdx > lastUserIdx) : (mIdx === totalMsgs - 1));
     const isLiveTurn = Boolean(m.pending) || (state.streaming && activeTurnMatch && !m.taskId);
 
-    // 仅由主助理后台派发的异步交付卡片，顶部附带极简柔和标签；普通对话不叠加多余引用条
+    // 仅由主助理后台派发的异步交付卡片，顶部附带极简柔和标签（点击可查看执行轨迹与原脉络续接）
     const quoteBarHtml = (m.taskId && m.taskLabel)
-      ? `<div class="bg-deliverable-tag"><span class="bg-deliv-dot">✓</span><span>后台任务完成 · ${esc(m.taskLabel)}</span></div>`
+      ? `<button type="button" class="bg-deliverable-tag is-clickable" data-inspect-task="${esc(m.taskId)}" data-inspect-label="${esc(m.taskLabel)}" title="点击查看完整执行轨迹或续接追问"><span class="bg-deliv-dot">✓</span><span>后台任务完成 · ${esc(m.taskLabel)}</span><span class="bg-deliv-open">详情 ↗</span></button>`
       : "";
 
     // 提取本轮结构化执行节点快照（取最新一次有效 update_steps/update_plan）与已提交的执行方案卡
@@ -3516,129 +3518,635 @@
     return t && t.currentStep ? t.currentStep : "";
   }
 
-  let bgTaskSendTarget = null;
-  let bgTaskSending = false;
+  const bgTaskDrawer = {
+    open: false,
+    sessionId: "",
+    taskId: "",
+    label: "",
+    detail: null,
+    loading: false,
+    error: "",
+    sending: false,
+    canceling: false,
+    pollTimer: null,
+    liveTickTimer: null,
+    fetchSeq: 0,
+    promptExpanded: false,
+    expandedTools: new Set(),
+    lastBodyFingerprint: "",
+    eventsBound: false,
+  };
 
-  function ensureBgTaskSendDrawer() {
-    let drawer = $("ctb-send-drawer");
-    if (drawer) return drawer;
-    const bar = $("concurrent-task-bar");
-    if (!bar || !bar.parentNode) return null;
-    drawer = document.createElement("form");
-    drawer.id = "ctb-send-drawer";
-    drawer.className = "ctb-send-drawer hidden";
-    drawer.innerHTML = `
-      <span class="ctb-send-tag" id="ctb-send-tag"></span>
-      <input type="text" id="ctb-send-input" class="ctb-send-input" placeholder="补充要求或调整方向，回车立即传给该后台专员…" autocomplete="off" />
-      <button type="submit" id="ctb-send-submit" class="ctb-send-submit">发送</button>
-      <button type="button" id="ctb-send-close" class="ctb-chip-x" title="关闭" aria-label="关闭补充输入框">✕</button>
-    `;
-    bar.insertAdjacentElement("afterend", drawer);
-    drawer.addEventListener("submit", (ev) => {
-      ev.preventDefault();
-      submitBgTaskSend();
-    });
-    const closeBtn = drawer.querySelector("#ctb-send-close");
-    if (closeBtn) closeBtn.addEventListener("click", () => closeBgTaskSendDrawer());
-    const inp = drawer.querySelector("#ctb-send-input");
-    if (inp) {
-      inp.addEventListener("keydown", (ev) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          closeBgTaskSendDrawer();
-        }
-      });
-    }
-    return drawer;
+  function formatBgTaskClock(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return "";
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
   }
 
-  function closeBgTaskSendDrawer() {
-    bgTaskSendTarget = null;
-    bgTaskSending = false;
-    const drawer = $("ctb-send-drawer");
-    if (drawer) {
-      drawer.classList.add("hidden");
-      const inp = drawer.querySelector("#ctb-send-input");
-      if (inp) {
-        inp.value = "";
-        inp.disabled = false;
-      }
-      const btn = drawer.querySelector("#ctb-send-submit");
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "发送";
-      }
+  function formatBgTaskDetailElapsed(detail) {
+    if (!detail) return "0.0s";
+    if (detail.status === "running" && detail.startedAt > 0) {
+      return formatDurationSec(Math.max(0, Date.now() - detail.startedAt));
     }
-    renderConcurrentTaskBar();
+    if (detail.elapsedMs > 0) {
+      return formatDurationSec(detail.elapsedMs);
+    }
+    if (detail.startedAt > 0 && detail.finishedAt >= detail.startedAt) {
+      return formatDurationSec(detail.finishedAt - detail.startedAt);
+    }
+    return detail.status === "running" ? "0.0s" : "";
   }
 
-  function openBgTaskSendDrawer(sessionId, taskId, label) {
-    if (!sessionId || !taskId) return;
-    if (bgTaskSendTarget && bgTaskSendTarget.sessionId === sessionId && bgTaskSendTarget.taskId === taskId) {
-      closeBgTaskSendDrawer();
+  function formatBgTaskDetailPhase(detail) {
+    if (!detail) return bgTaskDrawer.loading ? "正在加载实时进展…" : "";
+    if (detail.status === "running") {
+      const ls = detail.liveState;
+      if (ls && ls.kind && ls.kind !== "thinking") {
+        const disp = formatLiveStateDisplay(ls, detail.currentStep || "正在执行中…");
+        return disp.sub ? `${disp.title} ${disp.sub}` : disp.title;
+      }
+      if (ls && ls.detail) return ls.detail;
+      if (detail.currentStep) return `正在执行：${detail.currentStep}`;
+      return "后台专员正在思考与推进…";
+    }
+    const finTime = detail.finishedAt ? formatBgTaskClock(detail.finishedAt) : "";
+    if (detail.status === "canceled") {
+      return finTime ? `已于 ${finTime} 取消` : "该后台任务已取消";
+    }
+    if (detail.status === "failed") {
+      const reason = detail.error || (detail.liveState && detail.liveState.detail) || "执行失败";
+      return finTime ? `${finTime} · ${reason}` : reason;
+    }
+    return finTime ? `已于 ${finTime} 完成并交付结果` : "已完成并交付结果";
+  }
+
+  function stopBgTaskDrawerTimers() {
+    if (bgTaskDrawer.pollTimer) {
+      clearInterval(bgTaskDrawer.pollTimer);
+      bgTaskDrawer.pollTimer = null;
+    }
+    if (bgTaskDrawer.liveTickTimer) {
+      clearInterval(bgTaskDrawer.liveTickTimer);
+      bgTaskDrawer.liveTickTimer = null;
+    }
+  }
+
+  function ensureBgTaskDrawerTimers() {
+    if (!bgTaskDrawer.open) {
+      stopBgTaskDrawerTimers();
       return;
     }
-    const drawer = ensureBgTaskSendDrawer();
-    if (!drawer) return;
-    bgTaskSendTarget = { sessionId, taskId, label: label || "后台任务" };
-    const tag = drawer.querySelector("#ctb-send-tag");
-    if (tag) tag.textContent = `给「${bgTaskSendTarget.label}」传话`;
-    drawer.classList.remove("hidden");
-    renderConcurrentTaskBar();
-    const inp = drawer.querySelector("#ctb-send-input");
-    if (inp) {
-      inp.disabled = false;
-      inp.focus();
+    const isRunning = !bgTaskDrawer.detail || bgTaskDrawer.detail.status === "running";
+    if (!isRunning) {
+      stopBgTaskDrawerTimers();
+      return;
+    }
+    if (!bgTaskDrawer.pollTimer) {
+      bgTaskDrawer.pollTimer = setInterval(() => {
+        if (!bgTaskDrawer.open) {
+          stopBgTaskDrawerTimers();
+          return;
+        }
+        fetchBgTaskDetail(true);
+      }, 2000);
+    }
+    if (!bgTaskDrawer.liveTickTimer) {
+      bgTaskDrawer.liveTickTimer = setInterval(() => {
+        if (!bgTaskDrawer.open || (bgTaskDrawer.detail && bgTaskDrawer.detail.status !== "running")) {
+          stopBgTaskDrawerTimers();
+          return;
+        }
+        const timerEl = $("bg-task-timer");
+        if (timerEl && bgTaskDrawer.detail) {
+          timerEl.textContent = formatBgTaskDetailElapsed(bgTaskDrawer.detail);
+        }
+        const phaseEl = $("bg-task-phase");
+        if (phaseEl && bgTaskDrawer.detail) {
+          phaseEl.textContent = formatBgTaskDetailPhase(bgTaskDrawer.detail);
+        }
+      }, 200);
     }
   }
 
-  async function submitBgTaskSend() {
-    if (bgTaskSending || !bgTaskSendTarget) return;
-    const drawer = $("ctb-send-drawer");
-    const inp = drawer ? drawer.querySelector("#ctb-send-input") : null;
-    const btn = drawer ? drawer.querySelector("#ctb-send-submit") : null;
+  function bindBgTaskDrawerEvents() {
+    if (bgTaskDrawer.eventsBound) return;
+    const drawer = $("bg-task-drawer");
+    if (!drawer) return;
+    bgTaskDrawer.eventsBound = true;
+
+    drawer.addEventListener("click", (ev) => {
+      if (ev.target === drawer) closeBgTaskDrawer();
+    });
+    $("bg-task-close")?.addEventListener("click", () => closeBgTaskDrawer());
+    $("bg-task-cancel-btn")?.addEventListener("click", () => cancelBgTaskFromDrawer());
+    $("bg-task-send-form")?.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      submitBgTaskDrawerSend();
+    });
+    $("bg-task-body")?.addEventListener("click", (ev) => {
+      const goalToggle = ev.target.closest("[data-bg-toggle-goal]");
+      if (goalToggle) {
+        bgTaskDrawer.promptExpanded = !bgTaskDrawer.promptExpanded;
+        renderBgTaskBody(true, true);
+        return;
+      }
+      const toolToggle = ev.target.closest("[data-bg-toggle-tool]");
+      if (toolToggle) {
+        const key = toolToggle.dataset.bgToggleTool;
+        if (!key) return;
+        if (bgTaskDrawer.expandedTools.has(key)) bgTaskDrawer.expandedTools.delete(key);
+        else bgTaskDrawer.expandedTools.add(key);
+        renderBgTaskBody(true, true);
+      }
+    });
+  }
+
+  function renderBgTaskHeader() {
+    const detail = bgTaskDrawer.detail;
+    const status = detail ? detail.status : "running";
+    const titleEl = $("bg-task-title");
+    if (titleEl) {
+      titleEl.textContent = (detail && detail.label) || bgTaskDrawer.label || "后台任务详情";
+    }
+    const badgeEl = $("bg-task-status-badge");
+    if (badgeEl) {
+      const map = {
+        running: { text: "运行中", cls: "is-running" },
+        completed: { text: "已完成", cls: "is-completed" },
+        failed: { text: "执行失败", cls: "is-failed" },
+        canceled: { text: "已取消", cls: "is-canceled" },
+      };
+      const st = map[status] || map.completed;
+      badgeEl.textContent = st.text;
+      badgeEl.className = `bg-task-status ${st.cls}`;
+    }
+    const timerEl = $("bg-task-timer");
+    if (timerEl) {
+      const elapsedStr = formatBgTaskDetailElapsed(detail);
+      timerEl.textContent = elapsedStr;
+      timerEl.classList.toggle("hidden", !elapsedStr);
+    }
+    const phaseEl = $("bg-task-phase");
+    if (phaseEl) {
+      phaseEl.textContent = formatBgTaskDetailPhase(detail);
+    }
+    const nodeMetaEl = $("bg-task-node-meta");
+    if (nodeMetaEl) {
+      const parts = [];
+      if (detail && detail.nodeId) parts.push(nodeDisplayName(detail.nodeId));
+      if (detail && detail.projectDir) parts.push(shortDir(detail.projectDir));
+      if (parts.length > 0) {
+        nodeMetaEl.textContent = parts.join(" · ");
+        nodeMetaEl.classList.remove("hidden");
+      } else {
+        nodeMetaEl.textContent = "";
+        nodeMetaEl.classList.add("hidden");
+      }
+    }
+    const cancelBtn = $("bg-task-cancel-btn");
+    if (cancelBtn) {
+      const showCancel = Boolean(detail && detail.status === "running" && detail.canCancel !== false);
+      cancelBtn.classList.toggle("hidden", !showCancel);
+      cancelBtn.disabled = bgTaskDrawer.canceling;
+      cancelBtn.textContent = bgTaskDrawer.canceling ? "取消中…" : "取消任务";
+    }
+    const inp = $("bg-task-send-input");
+    const submitBtn = $("bg-task-send-btn");
+    const hintEl = $("bg-task-foot-hint");
+    const canFollow = !detail || detail.canFollowUp !== false;
+    if (inp) {
+      inp.disabled = bgTaskDrawer.sending || !canFollow;
+      if (!canFollow) {
+        inp.placeholder = "该会话已归档，仅支持查看历史轨迹";
+      } else if (status === "running") {
+        inp.placeholder = "追加补充指令或调整方向，回车立即传给该后台专员…";
+      } else {
+        inp.placeholder = "继续追问或补充要求，回车按原脉络续接…";
+      }
+    }
+    if (submitBtn) {
+      submitBtn.disabled = bgTaskDrawer.sending || !canFollow;
+      submitBtn.textContent = bgTaskDrawer.sending ? "发送中…" : (status === "running" ? "发送" : "续接");
+    }
+    if (hintEl) {
+      if (!canFollow) {
+        hintEl.textContent = "会话已归档，无法继续追加指令";
+      } else if (status === "running") {
+        hintEl.textContent = "运行中随时插话：保留上下文与已做进度，不会重头开始";
+      } else {
+        hintEl.textContent = "已保留原任务脉络，发送后自动拉起续跑并实时跟踪进展";
+      }
+    }
+  }
+
+  function buildBgTaskToolDetailText(p) {
+    const blocks = [];
+    if (p.input !== undefined && p.input !== null && p.input !== "") {
+      const rawInp = typeof p.input === "string" ? p.input : JSON.stringify(p.input, null, 2);
+      if (rawInp && rawInp !== "{}") {
+        blocks.push("参数:\n" + rawInp);
+      }
+    }
+    if (p.output) {
+      blocks.push("结果:\n" + String(p.output));
+    }
+    return blocks.join("\n\n");
+  }
+
+  function renderBgTaskBody(force = false, preserveScroll = false) {
+    const body = $("bg-task-body");
+    if (!body) return;
+    const detail = bgTaskDrawer.detail;
+    const fp = JSON.stringify({
+      loading: bgTaskDrawer.loading && !detail,
+      error: bgTaskDrawer.error,
+      status: detail?.status || "",
+      prompt: detail?.prompt || "",
+      promptExpanded: bgTaskDrawer.promptExpanded,
+      steers: detail?.steers || [],
+      parts: detail?.parts || [],
+      summary: detail?.summary || "",
+      detailError: detail?.error || "",
+      expanded: [...bgTaskDrawer.expandedTools].sort(),
+    });
+    if (!force && fp === bgTaskDrawer.lastBodyFingerprint) return;
+    bgTaskDrawer.lastBodyFingerprint = fp;
+
+    const prevScrollTop = body.scrollTop;
+    const wasNearBottom = body.scrollHeight > body.clientHeight && (body.scrollHeight - body.scrollTop - body.clientHeight) <= 32;
+
+    if (bgTaskDrawer.loading && !detail) {
+      body.innerHTML = `<div class="bg-td-empty"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span>正在拉取后台任务实时进展…</span></div>`;
+      return;
+    }
+    if (bgTaskDrawer.error && !detail) {
+      body.innerHTML = `<div class="bg-td-error-box">${esc(bgTaskDrawer.error)}</div>`;
+      return;
+    }
+    if (!detail) {
+      body.innerHTML = `<div class="bg-td-empty">暂无任务详情</div>`;
+      return;
+    }
+
+    const sections = [];
+
+    // 1. 初始任务目标（支持折叠展开）
+    if (detail.prompt) {
+      const cleanOneLine = detail.prompt.replace(/\s+/g, " ").trim();
+      const canCollapse = cleanOneLine.length > 84 || detail.prompt.includes("\n");
+      const expanded = bgTaskDrawer.promptExpanded || !canCollapse;
+      const preview = cleanOneLine.length > 88 ? cleanOneLine.slice(0, 88) + "…" : cleanOneLine;
+      sections.push(`
+        <section class="bg-td-section bg-td-goal">
+          <button type="button" class="bg-td-goal-head" ${canCollapse ? `data-bg-toggle-goal="1"` : "disabled"}>
+            <span class="bg-td-sec-label">任务目标</span>
+            ${!expanded ? `<span class="bg-td-goal-preview">${esc(preview)}</span>` : ""}
+            ${canCollapse ? `<span class="bg-td-chevron">${expanded ? "▾" : "▸"}</span>` : ""}
+          </button>
+          ${expanded ? `<div class="bg-td-goal-body">${esc(detail.prompt)}</div>` : ""}
+        </section>
+      `);
+    }
+
+    // 2. 运行中/续接收到过的中途补充指令
+    const steers = Array.isArray(detail.steers) ? detail.steers : [];
+    if (steers.length > 0) {
+      const steerItems = steers.map((s) => {
+        const ts = formatBgTaskClock(s.enqueuedAt);
+        const stateTag = s.applied
+          ? `<span class="bg-td-steer-tag is-applied">已采纳</span>`
+          : `<span class="bg-td-steer-tag is-pending">待采纳</span>`;
+        return `
+          <div class="bg-td-steer-item">
+            <div class="bg-td-steer-meta">${stateTag}${ts ? `<span class="bg-td-steer-time">${esc(ts)}</span>` : ""}</div>
+            <div class="bg-td-steer-msg">${esc(s.message || "")}</div>
+          </div>
+        `;
+      }).join("");
+      sections.push(`
+        <section class="bg-td-section bg-td-steers">
+          <div class="bg-td-sec-head">
+            <span class="bg-td-sec-label">中途补充与续接</span>
+            <span class="bg-td-sec-count">${steers.length} 条</span>
+          </div>
+          <div class="bg-td-steer-list">${steerItems}</div>
+        </section>
+      `);
+    }
+
+    // 3. 提取最新结构化步骤清单 + 时间线轨迹
+    const allParts = Array.isArray(detail.parts) ? detail.parts : [];
+    let latestSteps = null;
+    const promotedStepParts = new Set();
+    for (const p of allParts) {
+      const snap = extractStepsFromPart(p);
+      if (snap) {
+        latestSteps = snap;
+        promotedStepParts.add(p);
+      }
+    }
+    if (latestSteps && latestSteps.steps.length > 0) {
+      const doneCnt = latestSteps.steps.filter((s) => s.status === "done").length;
+      const stepRows = latestSteps.steps.map((s) => {
+        const icon = s.status === "done" ? "✓" : s.status === "in_progress" ? "◌" : s.status === "failed" ? "✕" : "○";
+        const cls = s.status === "done" ? "done" : s.status === "in_progress" ? "run" : s.status === "failed" ? "err" : "pending";
+        return `<div class="bg-td-step-row ${cls}"><span class="bg-td-step-ic">${icon}</span><span class="bg-td-step-txt">${esc(s.title)}</span></div>`;
+      }).join("");
+      sections.push(`
+        <section class="bg-td-section bg-td-steps">
+          <div class="bg-td-sec-head">
+            <span class="bg-td-sec-label">执行进度</span>
+            <span class="bg-td-sec-count">${doneCnt}/${latestSteps.steps.length} 完成</span>
+          </div>
+          <div class="bg-td-step-list">${stepRows}</div>
+        </section>
+      `);
+    }
+
+    const timelineParts = allParts.filter((p) => !promotedStepParts.has(p));
+    const toolParts = timelineParts.filter((p) => p && p.type === "tool");
+    const runningTools = toolParts.filter((p) => p.status === "running").length;
+    const toolMeta = toolParts.length > 0
+      ? `共 ${toolParts.length} 次工具调用${runningTools > 0 ? ` · ${runningTools} 个进行中` : ""}`
+      : (detail.status === "running" ? "等待首个步骤" : "无工具调用");
+
+    let timelineHtml = "";
+    if (timelineParts.length === 0) {
+      if (detail.status === "running") {
+        timelineHtml = `<div class="bg-td-empty is-inline"><span class="live-bars" aria-hidden="true"><i></i><i></i><i></i></span><span>后台专员已启动，正在分析任务并准备第一步…</span></div>`;
+      } else if (detail.summary) {
+        timelineHtml = `<div class="bg-td-text md-body">${renderMarkdown(detail.summary)}</div>`;
+      } else if (!detail.error) {
+        timelineHtml = `<div class="bg-td-empty is-inline">暂无步骤记录</div>`;
+      }
+    } else {
+      timelineHtml = timelineParts.map((p, idx) => {
+        if (!p) return "";
+        if (p.type === "reasoning") {
+          const txt = String(p.text || "").trim();
+          if (!txt) return "";
+          return `
+            <div class="bg-td-thought">
+              <div class="bg-td-thought-tag">思考</div>
+              <div class="bg-td-thought-body">${esc(txt)}</div>
+            </div>
+          `;
+        }
+        if (p.type === "text") {
+          const txt = String(p.text || "").trim();
+          if (!txt) return "";
+          return `<div class="bg-td-text md-body">${renderMarkdown(txt)}</div>`;
+        }
+        if (p.type === "tool") {
+          const info = formatToolStep(p);
+          const key = `${p.toolId || "tool"}-${idx}`;
+          const detailText = buildBgTaskToolDetailText(p);
+          const hasDetail = Boolean(detailText);
+          const open = hasDetail && bgTaskDrawer.expandedTools.has(key);
+          const stMap = {
+            completed: { cls: "done", ic: "✓", label: "" },
+            error: { cls: "err", ic: "✕", label: "失败" },
+            interrupted: { cls: "muted", ic: "–", label: "已中止" },
+            running: { cls: "run", ic: "◌", label: "运行中" },
+          };
+          const st = stMap[p.status] || stMap.run;
+          return `
+            <div class="bg-td-tool ${open ? "is-open" : ""} ${info.dim ? "is-dim" : ""}">
+              <button type="button" class="bg-td-tool-head" ${hasDetail ? `data-bg-toggle-tool="${esc(key)}"` : "disabled"}>
+                <span class="bg-td-tool-ic ${st.cls}">${st.ic}</span>
+                <span class="bg-td-tool-verb">${esc(info.verb)}</span>
+                ${info.target ? `<span class="bg-td-tool-target" title="${esc(info.target)}">${esc(info.target)}</span>` : ""}
+                ${st.label ? `<span class="bg-td-tool-badge ${st.cls}">${st.label}</span>` : ""}
+                ${hasDetail ? `<span class="bg-td-chevron">${open ? "▾" : "▸"}</span>` : ""}
+              </button>
+              ${open ? `<pre class="bg-td-tool-detail">${esc(detailText)}</pre>` : ""}
+            </div>
+          `;
+        }
+        return "";
+      }).filter(Boolean).join("");
+    }
+
+    sections.push(`
+      <section class="bg-td-section bg-td-timeline">
+        <div class="bg-td-sec-head">
+          <span class="bg-td-sec-label">执行轨迹与输出</span>
+          <span class="bg-td-sec-count">${esc(toolMeta)}</span>
+        </div>
+        <div class="bg-td-timeline-list">${timelineHtml}</div>
+      </section>
+    `);
+
+    if (detail.error) {
+      const alreadyShown = timelineParts.some((p) => p && p.type === "text" && String(p.text || "").includes(detail.error));
+      if (!alreadyShown) {
+        sections.push(`<div class="bg-td-error-box">${esc(detail.error)}</div>`);
+      }
+    }
+
+    if (bgTaskDrawer.error) {
+      sections.push(`<div class="bg-td-warn-box">最近刷新异常：${esc(bgTaskDrawer.error)}</div>`);
+    }
+
+    body.innerHTML = sections.join("");
+    if (window.LinkDiagrams) {
+      window.LinkDiagrams.hydrate(body, false);
+    }
+
+    if (preserveScroll) {
+      body.scrollTop = prevScrollTop;
+    } else if (wasNearBottom && detail.status === "running") {
+      body.scrollTop = body.scrollHeight;
+    } else {
+      body.scrollTop = prevScrollTop;
+    }
+  }
+
+  async function fetchBgTaskDetail(silent = false) {
+    if (!bgTaskDrawer.open || !bgTaskDrawer.sessionId || !bgTaskDrawer.taskId) return;
+    const seq = ++bgTaskDrawer.fetchSeq;
+    const sid = bgTaskDrawer.sessionId;
+    const tid = bgTaskDrawer.taskId;
+    if (!silent && !bgTaskDrawer.detail) {
+      bgTaskDrawer.loading = true;
+      renderBgTaskHeader();
+      renderBgTaskBody(true);
+    }
+    try {
+      const data = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(tid)}`);
+      if (!bgTaskDrawer.open || seq !== bgTaskDrawer.fetchSeq || bgTaskDrawer.sessionId !== sid || bgTaskDrawer.taskId !== tid) {
+        return;
+      }
+      bgTaskDrawer.detail = data;
+      if (data && data.label) bgTaskDrawer.label = data.label;
+      bgTaskDrawer.loading = false;
+      bgTaskDrawer.error = "";
+      renderBgTaskHeader();
+      renderBgTaskBody(false);
+      if (data && data.status === "running") {
+        ensureBgTaskDrawerTimers();
+      } else {
+        stopBgTaskDrawerTimers();
+      }
+    } catch (err) {
+      if (!bgTaskDrawer.open || seq !== bgTaskDrawer.fetchSeq) return;
+      bgTaskDrawer.loading = false;
+      bgTaskDrawer.error = err.message || "加载后台任务详情失败";
+      renderBgTaskHeader();
+      renderBgTaskBody(false);
+      if (!bgTaskDrawer.detail) {
+        stopBgTaskDrawerTimers();
+      }
+    }
+  }
+
+  function closeBgTaskDrawer() {
+    if (!bgTaskDrawer.open) return;
+    bgTaskDrawer.open = false;
+    bgTaskDrawer.fetchSeq++;
+    stopBgTaskDrawerTimers();
+    const drawer = $("bg-task-drawer");
+    if (drawer) drawer.classList.add("hidden");
+    renderConcurrentTaskBar();
+  }
+
+  function openBgTaskDrawer(sessionId, taskId, label, opts = {}) {
+    if (!sessionId || !taskId) return;
+    bindBgTaskDrawerEvents();
+    const drawer = $("bg-task-drawer");
+    if (!drawer) return;
+
+    const isSame = bgTaskDrawer.sessionId === sessionId && bgTaskDrawer.taskId === taskId;
+    bgTaskDrawer.open = true;
+    bgTaskDrawer.sessionId = sessionId;
+    bgTaskDrawer.taskId = taskId;
+    bgTaskDrawer.label = label || (isSame ? bgTaskDrawer.label : "后台任务");
+    bgTaskDrawer.error = "";
+    bgTaskDrawer.sending = false;
+    bgTaskDrawer.canceling = false;
+
+    if (!isSame) {
+      bgTaskDrawer.detail = null;
+      bgTaskDrawer.promptExpanded = false;
+      bgTaskDrawer.expandedTools.clear();
+      bgTaskDrawer.lastBodyFingerprint = "";
+      const inp = $("bg-task-send-input");
+      if (inp) inp.value = "";
+      const body = $("bg-task-body");
+      if (body) body.scrollTop = 0;
+
+      // 用当前顶栏 activeTasks 中的元信息做首帧即时填充，避免白屏闪烁
+      const activeMatch = (Array.isArray(state.activeTasks) ? state.activeTasks : [])
+        .find((t) => t && t.taskId === taskId);
+      if (activeMatch && state.currentSessionId === sessionId) {
+        bgTaskDrawer.detail = {
+          sessionId,
+          taskId,
+          label: activeMatch.label || bgTaskDrawer.label,
+          status: "running",
+          startedAt: activeMatch.startedAt || 0,
+          elapsedMs: activeMatch.startedAt ? Math.max(0, Date.now() - activeMatch.startedAt) : 0,
+          currentStep: activeMatch.currentStep || "",
+          liveState: activeMatch.liveState || null,
+          steers: [],
+          parts: [],
+          canFollowUp: true,
+          canCancel: true,
+        };
+      }
+    }
+
+    drawer.classList.remove("hidden");
+    renderBgTaskHeader();
+    renderBgTaskBody(true);
+    renderConcurrentTaskBar();
+    ensureBgTaskDrawerTimers();
+    fetchBgTaskDetail(false);
+
+    if (opts && opts.focusInput) {
+      setTimeout(() => {
+        const inp = $("bg-task-send-input");
+        if (inp && !inp.disabled && bgTaskDrawer.open) inp.focus();
+      }, 40);
+    }
+  }
+
+  async function submitBgTaskDrawerSend() {
+    if (bgTaskDrawer.sending || !bgTaskDrawer.open || !bgTaskDrawer.sessionId || !bgTaskDrawer.taskId) return;
+    const inp = $("bg-task-send-input");
     const message = inp ? inp.value.trim() : "";
     if (!message) {
       if (inp) inp.focus();
       return;
     }
-    const target = { ...bgTaskSendTarget };
-    bgTaskSending = true;
-    if (inp) inp.disabled = true;
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "发送中…";
-    }
+    const sid = bgTaskDrawer.sessionId;
+    const tid = bgTaskDrawer.taskId;
+    const label = (bgTaskDrawer.detail && bgTaskDrawer.detail.label) || bgTaskDrawer.label || "后台任务";
+    bgTaskDrawer.sending = true;
+    renderBgTaskHeader();
     try {
-      const res = await api(`/hub/api/sessions/${encodeURIComponent(target.sessionId)}/tasks/${encodeURIComponent(target.taskId)}/send`, {
+      const res = await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(tid)}/send`, {
         method: "POST",
         body: JSON.stringify({ message }),
       });
-      if (res && res.task && state.currentSessionId === target.sessionId) {
-        const idx = (state.activeTasks || []).findIndex((t) => t && t.taskId === target.taskId);
+      if (inp) inp.value = "";
+      bgTaskDrawer.sending = false;
+      if (res && res.task && state.currentSessionId === sid) {
+        const idx = (state.activeTasks || []).findIndex((t) => t && t.taskId === tid);
         if (idx >= 0) {
           state.activeTasks[idx] = res.task;
         } else {
           state.activeTasks = [...(state.activeTasks || []), res.task];
         }
+        renderConcurrentTaskBar();
+        startLiveTimer();
       }
-      closeBgTaskSendDrawer();
+      if (bgTaskDrawer.open && bgTaskDrawer.sessionId === sid && bgTaskDrawer.taskId === tid) {
+        if (bgTaskDrawer.detail) {
+          bgTaskDrawer.detail = {
+            ...bgTaskDrawer.detail,
+            status: "running",
+            canCancel: true,
+            startedAt: (res && res.task && res.task.startedAt) || bgTaskDrawer.detail.startedAt || Date.now(),
+          };
+        }
+        renderBgTaskHeader();
+        ensureBgTaskDrawerTimers();
+        fetchBgTaskDetail(true);
+      }
       const toastMsg = res && res.mode === "resumed"
-        ? `已按原脉络续接「${target.label}」`
-        : `已向「${target.label}」发送补充，将保留上下文继续执行`;
+        ? `已按原脉络续接「${label}」`
+        : `已向「${label}」发送补充，将保留上下文继续执行`;
       showToast(toastMsg, "success", 2600);
       scheduleLoadSessions();
     } catch (err) {
-      bgTaskSending = false;
-      if (inp) {
-        inp.disabled = false;
-        inp.focus();
-      }
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = "发送";
-      }
+      bgTaskDrawer.sending = false;
+      renderBgTaskHeader();
+      if (inp && bgTaskDrawer.open) inp.focus();
       showToast(err.message || "发送补充指令失败", "error");
+    }
+  }
+
+  async function cancelBgTaskFromDrawer() {
+    if (bgTaskDrawer.canceling || !bgTaskDrawer.open || !bgTaskDrawer.sessionId || !bgTaskDrawer.taskId) return;
+    const sid = bgTaskDrawer.sessionId;
+    const tid = bgTaskDrawer.taskId;
+    bgTaskDrawer.canceling = true;
+    renderBgTaskHeader();
+    try {
+      await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(tid)}/cancel`, { method: "POST" });
+      showToast("已请求取消该后台任务", "info", 2000);
+      setTimeout(() => {
+        if (bgTaskDrawer.open && bgTaskDrawer.sessionId === sid && bgTaskDrawer.taskId === tid) {
+          fetchBgTaskDetail(true);
+        }
+      }, 260);
+    } catch (err) {
+      showToast(err.message || "取消任务失败", "error");
+    } finally {
+      bgTaskDrawer.canceling = false;
+      if (bgTaskDrawer.open) renderBgTaskHeader();
     }
   }
 
@@ -3658,19 +4166,19 @@
       const label = t.label || "后台任务";
       const stepText = formatBgTaskStepLabel(t);
       const stepHtml = stepText ? `<span class="ctb-step">${esc(stepText)}</span>` : "";
-      const tip = stepText ? `${label} · ${stepText}` : label;
-      const isActiveSend = Boolean(
-        bgTaskSendTarget &&
-        bgTaskSendTarget.sessionId === state.currentSessionId &&
-        bgTaskSendTarget.taskId === t.taskId
+      const tip = stepText ? `点击查看实时进展 · ${label} · ${stepText}` : `点击查看实时进展 · ${label}`;
+      const isInspecting = Boolean(
+        bgTaskDrawer.open &&
+        bgTaskDrawer.sessionId === state.currentSessionId &&
+        bgTaskDrawer.taskId === t.taskId
       );
       return `
-        <div class="ctb-chip is-parallel" title="${esc(tip)}">
+        <div class="ctb-chip is-parallel is-clickable${isInspecting ? " is-inspecting" : ""}" data-inspect-task="${esc(t.taskId)}" data-inspect-label="${esc(label)}" title="${esc(tip)}">
           <span class="ctb-dot" aria-hidden="true">●</span>
           <span class="ctb-label">${esc(label)}</span>
           ${stepHtml}
           <span class="ctb-timer" data-started-at="${Number(t.startedAt || 0)}">${esc(dur)}</span>
-          <button type="button" class="ctb-chip-send${isActiveSend ? " is-active" : ""}" data-send-task="${esc(t.taskId)}" data-send-label="${esc(label)}" title="向此后台任务追加补充指令" aria-label="向此后台任务传话">补充</button>
+          <button type="button" class="ctb-chip-send${isInspecting ? " is-active" : ""}" data-send-task="${esc(t.taskId)}" data-send-label="${esc(label)}" title="打开详情并追加补充指令" aria-label="向此后台任务传话">补充</button>
           <button type="button" class="ctb-chip-x" data-cancel-task="${esc(t.taskId)}" title="取消此后台任务" aria-label="取消后台任务">✕</button>
         </div>
       `;
@@ -4232,7 +4740,7 @@
     saveCurrentDraft();
     state.currentSessionId = id;
     if (isSwitching) {
-      closeBgTaskSendDrawer();
+      closeBgTaskDrawer();
       state.loadingMoreHistory = false;
       state.busySendOverride = "";
       const curS = currentSession();
@@ -4350,6 +4858,7 @@
 
   function startNewChat(nodeId, projectDir) {
     $("chat-index").close();
+    closeBgTaskDrawer();
     saveReadingPosition();
     saveCurrentDraft();
     if (typeof nodeId === "string" && nodeId) {
@@ -4740,6 +5249,13 @@
         scheduleRenderMessages(state.autoScrollLocked ? "auto" : "none", null);
       } else if (ev.type === "session.queue.changed") {
         scheduleRenderMessages("none", null);
+      }
+      if (bgTaskDrawer.open && bgTaskDrawer.sessionId === sid) {
+        const hitFinish = ev.type === "session.task.finished" && d.taskID === bgTaskDrawer.taskId;
+        const hitStart = ev.type === "session.task.started" && d.task && d.task.taskId === bgTaskDrawer.taskId;
+        if (hitFinish || hitStart) {
+          fetchBgTaskDetail(true);
+        }
       }
       if (hasActiveParallelTasks()) startLiveTimer();
       else if (!state.streaming && !state.sending) stopLiveTimer();
@@ -7136,7 +7652,7 @@
       if (!sid) return;
       const sendTaskBtn = e.target.closest("[data-send-task]");
       if (sendTaskBtn) {
-        openBgTaskSendDrawer(sid, sendTaskBtn.dataset.sendTask, sendTaskBtn.dataset.sendLabel || "后台任务");
+        openBgTaskDrawer(sid, sendTaskBtn.dataset.sendTask, sendTaskBtn.dataset.sendLabel || "后台任务", { focusInput: true });
         return;
       }
       const cancelTaskBtn = e.target.closest("[data-cancel-task]");
@@ -7144,13 +7660,18 @@
         const taskId = cancelTaskBtn.dataset.cancelTask;
         try {
           await api(`/hub/api/sessions/${encodeURIComponent(sid)}/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
-          if (bgTaskSendTarget && bgTaskSendTarget.taskId === taskId) {
-            closeBgTaskSendDrawer();
+          if (bgTaskDrawer.open && bgTaskDrawer.sessionId === sid && bgTaskDrawer.taskId === taskId) {
+            setTimeout(() => fetchBgTaskDetail(true), 240);
           }
           showToast("已请求取消该后台任务", "info", 2000);
         } catch (err) {
           showToast(err.message || "取消任务失败", "error");
         }
+        return;
+      }
+      const inspectChip = e.target.closest("[data-inspect-task]");
+      if (inspectChip) {
+        openBgTaskDrawer(sid, inspectChip.dataset.inspectTask, inspectChip.dataset.inspectLabel || "后台任务", { focusInput: false });
       }
     });
   }
@@ -7159,6 +7680,12 @@
     if (steerBtn) {
       e.stopPropagation();
       await handleSteerCurrentSession(steerBtn);
+      return;
+    }
+    const inspectTag = e.target.closest("[data-inspect-task]");
+    if (inspectTag && state.currentSessionId) {
+      e.stopPropagation();
+      openBgTaskDrawer(state.currentSessionId, inspectTag.dataset.inspectTask, inspectTag.dataset.inspectLabel || "后台任务", { focusInput: false });
     }
   });
   $("send-btn").addEventListener("click", handleSend);

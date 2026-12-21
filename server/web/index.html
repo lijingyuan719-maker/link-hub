@@ -896,6 +896,39 @@
     </div>
   </div>
 
+  <!-- 后台任务实时详情与续接抽屉 -->
+  <div id="bg-task-drawer" class="modal-backdrop bg-task-backdrop hidden">
+    <div class="bg-task-panel" role="dialog" aria-modal="true" aria-labelledby="bg-task-title">
+      <div class="bg-task-head">
+        <div class="bg-task-head-main">
+          <div class="bg-task-title-row">
+            <span id="bg-task-status-badge" class="bg-task-status is-running">运行中</span>
+            <h3 id="bg-task-title" class="bg-task-title">后台任务详情</h3>
+          </div>
+          <div class="bg-task-meta-row">
+            <span id="bg-task-timer" class="bg-task-timer">0.0s</span>
+            <span id="bg-task-phase" class="bg-task-phase">正在加载实时进展…</span>
+          </div>
+          <div id="bg-task-node-meta" class="bg-task-node-meta hidden"></div>
+        </div>
+        <div class="bg-task-head-actions">
+          <button id="bg-task-cancel-btn" class="btn-danger-ghost bg-task-cancel-btn hidden" type="button">取消任务</button>
+          <button id="bg-task-close" class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="bg-task-body" class="bg-task-body"></div>
+      <form id="bg-task-send-form" class="bg-task-foot">
+        <div class="bg-task-send-row">
+          <input id="bg-task-send-input" class="bg-task-send-input" type="text" placeholder="追加补充指令或调整方向，回车立即传给该后台专员…" autocomplete="off" />
+          <button id="bg-task-send-btn" class="bg-task-send-btn" type="submit">发送</button>
+        </div>
+        <div id="bg-task-foot-hint" class="bg-task-foot-hint">运行中随时插话：保留上下文与已做进度，不会重头开始</div>
+      </form>
+    </div>
+  </div>
+
   <!-- 轻量 Toast 提示容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
